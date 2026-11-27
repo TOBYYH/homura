@@ -148,21 +148,23 @@ template <bool NT, bool Split>
 __global__ __launch_bounds__(kT) void kernel(const float *__restrict__ A_,
                                              const float *__restrict__ B_, hmr_gemm_desc d,
                                              float *__restrict__ parts, int M, int N, int K,
-                                             int lda, int ldb, int64_t batch) {
+                                             int lda, int ldb, int64_t batch, int nbn, int nbm,
+                                             int nz) {
+    if (past_grid(nbn, nbm, nz)) return;
     __shared__ float Bs[kBk][kPitch<NT>];
     const int tx = threadIdx.x, ty = threadIdx.y, t = ty * kBx + tx;
     const int64_t ob = Split ? batch : batch + blockIdx.z;
     const float *__restrict__ A = A_ + ob * d.a_strides[0];
     const float *__restrict__ B = B_ + ob * d.b_strides[0];
     if constexpr (Split) {
-        const int per = (K + int(gridDim.z) * kBk - 1) / (int(gridDim.z) * kBk) * kBk;
+        const int per = (K + nz * kBk - 1) / (nz * kBk) * kBk;
         const int kb = int(blockIdx.z) * per, ke = min(K, kb + per);
         A += kb;
         B += NT ? size_t(kb) : size_t(kb) * ldb;
         K = max(ke - kb, 0);
     }
     constexpr int kGroup = 8;
-    const int nbn = gridDim.x, nbm = gridDim.y, L = blockIdx.y * nbn + blockIdx.x;
+    const int L = int(blockIdx.y) * nbn + int(blockIdx.x);
     const int first = L / (kGroup * nbn) * kGroup, gs = min(kGroup, nbm - first);
     const int r = L - first * nbn;
     const int i0 = (first + r % gs) * kRows, j0 = (r / gs) * kCols;
@@ -365,7 +367,8 @@ template <int L, bool kVec>
 __global__ __launch_bounds__(kT) void kernel(const float *__restrict__ A_,
                                              const float *__restrict__ B_, hmr_gemm_desc d,
                                              int M, int N, int K, int lda, int ldb,
-                                             int64_t batch) {
+                                             int64_t batch, int nbn, int nbm, int nz) {
+    if (past_grid(nbn, nbm, nz)) return;
     __shared__ float As[kBk][kApitch];
     __shared__ float Bs[kBk][kBpitch<L>];
     const int t = threadIdx.x, tx = t % kTx, ty = t / kTx;
@@ -373,7 +376,7 @@ __global__ __launch_bounds__(kT) void kernel(const float *__restrict__ A_,
     const float *__restrict__ A = A_ + ob * d.a_strides[0];
     const float *__restrict__ B = B_ + ob * d.b_strides[0];
     constexpr int kGroup = 8;
-    const int nbn = gridDim.x, nbm = gridDim.y, Lb = blockIdx.y * nbn + blockIdx.x;
+    const int Lb = int(blockIdx.y) * nbn + int(blockIdx.x);
     const int first = Lb / (kGroup * nbn) * kGroup, gs = min(kGroup, nbm - first);
     const int r = Lb - first * nbn;
     const int i0 = (first + r % gs) * kRows, j0 = (r / gs) * kCols;
@@ -419,7 +422,9 @@ template <bool TN, int kM>
 __global__ __launch_bounds__(kT) void kernel(const float *__restrict__ A_,
                                              const float *__restrict__ B_, hmr_gemm_desc d,
                                              float *__restrict__ parts, int M, int N, int K,
-                                             int lda, int ldb, int per, int64_t batch) {
+                                             int lda, int ldb, int per, int64_t batch, int cols,
+                                             int slices, int nz) {
+    if (past_grid(cols, slices, nz)) return;
     constexpr int kC = kChunk<kM>;
     __shared__ float As[kM][kC];
     const int64_t ob = batch + blockIdx.z;
@@ -511,7 +516,8 @@ template <int kM>
 __global__ __launch_bounds__(kT) void kernel(const float *__restrict__ A_,
                                              const float *__restrict__ B_, hmr_gemm_desc d,
                                              int M, int N, int K, int lda, int ldb,
-                                             int64_t batch) {
+                                             int64_t batch, int blocks, int nz) {
+    if (past_grid(blocks, 1, nz)) return;
     const int64_t ob = batch + blockIdx.z;
     const float *__restrict__ A = A_ + ob * d.a_strides[0];
     const float *__restrict__ B = B_ + ob * d.b_strides[0];
@@ -583,6 +589,7 @@ void leading(const hmr_gemm_desc &d, int layout, int64_t &lda, int64_t &ldb) {
 }
 
 int layout_of_path(int32_t path) {
+    if (is_s9(path)) return s9_layout(path);
     switch (path) {
         case HMR_GEMM_S08B_S8A1_NT:
         case HMR_GEMM_S08B_NARROW_NT:
@@ -602,9 +609,10 @@ bool is_narrow(int32_t path) {
            path == HMR_GEMM_S08B_NARROW_TN;
 }
 
-bool is_tiled_128(int32_t path) { return !is_narrow(path); }
+bool is_tiled_128(int32_t path) { return !is_narrow(path) && !is_s9(path); }
 
 int64_t workspace_slices(int32_t path, const hmr_gemm_desc &d) {
+    if (is_s9(path)) return s9_workspace_slices(path, d);
     if (path == HMR_GEMM_S08C_SPLITK_T128 || path == HMR_GEMM_S08B_SPLITK_NT_T128) {
         int s = s8a::splits(d);
         return s > 1 ? s : 0;
@@ -615,6 +623,11 @@ int64_t workspace_slices(int32_t path, const hmr_gemm_desc &d) {
         return slices > 1 ? slices : 0;
     }
     return 0;
+}
+
+void launch_reduce_slices(const float *parts, const hmr_gemm_desc &d, int64_t ob, int M, int N,
+                          int slices, hipStream_t stream) {
+    launch(reduce_slices, dim3(1024), dim3(256), 0, stream, parts, d, ob, M, N, slices);
 }
 
 }  // namespace
@@ -631,8 +644,10 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
     auto aligned = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 4 == 0; };
     if (!aligned(d.a) || !aligned(d.b)) return "factors not aligned to 4 bytes";
     if (is_narrow(path) && d.m > 16) return "M > 16";
-    if (is_tiled_128(path)) {
-        int64_t rows = ceil_div(d.m, 128), cols = ceil_div(d.n, 128), blocks = 0;
+    if (is_tiled_128(path) || is_s9(path)) {
+        int64_t tile_m = 128, tile_n = 128;
+        if (is_s9(path)) s9_tile(path, tile_m, tile_n);
+        int64_t rows = ceil_div(d.m, tile_m), cols = ceil_div(d.n, tile_n), blocks = 0;
         if (rows > kMaxGridYZ) return "more row tiles than its grid holds";
         if (!checked_mul(rows, cols, blocks) || blocks > INT32_MAX) return "more tiles than its grid holds";
     }
@@ -642,6 +657,68 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
 int32_t s_preferred(const hmr_gemm_desc &d, int layout) {
     if (d.dtype != HMR_F32) return -1;
     const bool one = d.batch == 1;
+    // S9v2 dual-FMA kernels (M4 step 5d, rocm-exp V2): measured over M >= 128, N >= 128, K >= 64.
+    // Uncovered smaller shapes stay on the S7/S8 paths below.
+    if (d.m >= 128 && d.n >= 128 && d.k >= 64 && d.m <= kMaxDim && d.n <= kMaxDim &&
+        d.k <= kMaxDim) {
+        const int64_t batches = d.batch > 1 ? d.batch : 1;
+        const int64_t rows_128 = ceil_div(d.m, 128);
+        const int64_t cols_128 = ceil_div(d.n, 128);
+        const int64_t tiles_ph = rows_128 * cols_128;
+        const int64_t tiles_pw = rows_128 * ceil_div(d.n, 256);
+        const int64_t tiles_p = ceil_div(d.m, 256) * cols_128;
+        // On 32 WGPs, wide (128x256 / 256x128) runs 1 block/WGP (32 blocks/wave, 2 half-tile
+        // units per wave) while ph (128x128) steps in 32-block half-tile units. Prefer ph when
+        // wide fits in <= 1 wave (<= 32 blocks, avoiding 32-WGP SPI bimodal collisions such as
+        // 1024^3) or when ph saves > 4% wave steps (25 * steps_ph < 24 * steps_wide, eliminating
+        // tail-wave cliffs such as M=385, N=2049 while keeping wide on large squares like 4097^3;
+        // round 147, R176).
+        const auto prefer_half = [&](int64_t tiles_wide) {
+            constexpr int64_t kCap = INT64_MAX / 64;
+            int64_t bw = 0, bh = 0;
+            if (checked_mul(tiles_wide, batches, bw) && checked_mul(tiles_ph, batches, bh) &&
+                bw <= kCap && bh <= kCap) {
+                if (bw <= 32) return true;
+                const int64_t sw = 2 * ceil_div(bw, 32);
+                const int64_t sh = ceil_div(bh, 32);
+                return 25 * sh < 24 * sw;
+            }
+            return 25 * tiles_ph < 48 * tiles_wide;
+        };
+        const bool single_wave_ph = tiles_ph <= 32 / batches;
+        switch (layout) {
+            case HMR_GEMM_NN:
+                // Split-K beats ph by 14-24% up to N <= 6144 (<= 24 pw tiles = <= 3 waves on
+                // 32 WGPs); at N = 7168 they tie and N >= 8192 favors ph (round 146, R172).
+                if (one && d.m <= 128 && d.n <= 6144 && d.k >= 4096) {
+                    return HMR_GEMM_S09V2_PWS4_BXS_NN;
+                }
+                if (d.n < 256 || d.m <= 128 || prefer_half(tiles_pw)) {
+                    // Single-wave (<= 32 128x128 blocks) NN with N % 4 != 0 and short K pays
+                    // ~1-2 us extra for need_k_guard + edge writeback; keep s08a_s7a5_unal below
+                    // K = 192. Above 32 blocks, s08a spills to a second wave while ph stays faster.
+                    if (single_wave_ph && d.n % 4 != 0 && d.k < 192) return HMR_GEMM_S08A_S7A5_UNAL;
+                    return HMR_GEMM_S09V2_PH_BXS_NN;
+                }
+                return HMR_GEMM_S09V2_PW_BXS_NN;
+            case HMR_GEMM_NT:
+                if (one && d.m <= 128 && d.n <= 6144 && d.k > 4096) {
+                    return HMR_GEMM_S09V2_PWS4_BXS_NT;
+                }
+                if (d.n < 256 || d.m <= 128 || prefer_half(tiles_pw)) {
+                    return HMR_GEMM_S09V2_PH_BXS_NT;
+                }
+                return HMR_GEMM_S09V2_PW_BXS_NT;
+            case HMR_GEMM_TN:
+                if (one && d.m <= 128 && d.n <= 6144 && d.k >= 4096) {
+                    return HMR_GEMM_S09V2_PWS4_B_TN;
+                }
+                if (d.m < 256 || prefer_half(tiles_p)) return HMR_GEMM_S09V2_PH_B_TN;
+                return HMR_GEMM_S09V2_P_B_TN;
+            default:
+                return -1;
+        }
+    }
     // K long and too few column tiles for the GPU: split k (measured at 128 x 4096 x 11008).
     const bool long_k = d.k >= 8000 && ceil_div(d.n, 128) < 64;
     // The narrow paths need enough k: below these bounds the layout's tile path is faster
@@ -695,6 +772,10 @@ int64_t s_workspace(int32_t path, const hmr_gemm_desc &d) {
 }
 
 void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream) {
+    if (is_s9(path)) {
+        s9_launch(path, d, workspace, stream, launch_reduce_slices);
+        return;
+    }
     const int layout = layout_of_path(path);
     int64_t lda64, ldb64;
     leading(d, layout, lda64, ldb64);
@@ -708,19 +789,23 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
         for (int64_t z = 0; z < batches; z += kMaxGridYZ) f(z, std::min(batches - z, kMaxGridYZ));
     };
     const dim3 tiles(static_cast<unsigned>(ceil_div(d.n, 128)), static_cast<unsigned>(ceil_div(d.m, 128)));
+    const int nbn = static_cast<int>(tiles.x), nbm = static_cast<int>(tiles.y);
     auto reduce = [&](int64_t b, int slices) {
-        reduce_slices<<<1024, 256, 0, stream>>>(parts, d, b, M, N, slices);
+        launch(reduce_slices, dim3(1024), dim3(256), 0, stream, parts, d, b, M, N, slices);
     };
     switch (path) {
         case HMR_GEMM_S08A_S7A5_UNAL:
         case HMR_GEMM_S08B_S8A1_NT:
             by_batches([&](int64_t z, int64_t n) {
+                const int nz = static_cast<int>(n);
                 dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(n));
                 dim3 block(s8a::kBx, s8a::kBy);
                 if (path == HMR_GEMM_S08B_S8A1_NT) {
-                    s8a::kernel<true, false><<<grid, block, 0, stream>>>(A, B, d, nullptr, M, N, K, lda, ldb, z);
+                    launch(s8a::kernel<true, false>, grid, block, 0, stream, A, B, d,
+                           static_cast<float *>(nullptr), M, N, K, lda, ldb, z, nbn, nbm, nz);
                 } else {
-                    s8a::kernel<false, false><<<grid, block, 0, stream>>>(A, B, d, nullptr, M, N, K, lda, ldb, z);
+                    launch(s8a::kernel<false, false>, grid, block, 0, stream, A, B, d,
+                           static_cast<float *>(nullptr), M, N, K, lda, ldb, z, nbn, nbm, nz);
                 }
             });
             return;
@@ -732,11 +817,14 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             if (s == 1) {
                 // One slice: S8a-1 / S8b-1 as they are.
                 by_batches([&](int64_t z, int64_t n) {
+                    const int nz = static_cast<int>(n);
                     dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(n));
                     if (nt) {
-                        s8a::kernel<true, false><<<grid, block, 0, stream>>>(A, B, d, nullptr, M, N, K, lda, ldb, z);
+                        launch(s8a::kernel<true, false>, grid, block, 0, stream, A, B, d,
+                               static_cast<float *>(nullptr), M, N, K, lda, ldb, z, nbn, nbm, nz);
                     } else {
-                        s8a::kernel<false, false><<<grid, block, 0, stream>>>(A, B, d, nullptr, M, N, K, lda, ldb, z);
+                        launch(s8a::kernel<false, false>, grid, block, 0, stream, A, B, d,
+                               static_cast<float *>(nullptr), M, N, K, lda, ldb, z, nbn, nbm, nz);
                     }
                 });
                 return;
@@ -744,9 +832,11 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             for (int64_t b = 0; b < batches; ++b) {
                 dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(s));
                 if (nt) {
-                    s8a::kernel<true, true><<<grid, block, 0, stream>>>(A, B, d, parts, M, N, K, lda, ldb, b);
+                    launch(s8a::kernel<true, true>, grid, block, 0, stream, A, B, d, parts, M, N, K,
+                           lda, ldb, b, nbn, nbm, s);
                 } else {
-                    s8a::kernel<false, true><<<grid, block, 0, stream>>>(A, B, d, parts, M, N, K, lda, ldb, b);
+                    launch(s8a::kernel<false, true>, grid, block, 0, stream, A, B, d, parts, M, N,
+                           K, lda, ldb, b, nbn, nbm, s);
                 }
                 reduce(b, s);
             }
@@ -757,9 +847,11 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
         case HMR_GEMM_S08B_S7G1_TN: {
             const bool vec = lda % 4 == 0 && ldb % 4 == 0;
             by_batches([&](int64_t z, int64_t n) {
+                const int nz = static_cast<int>(n);
                 dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(n));
                 auto go = [&](auto kernel) {
-                    kernel<<<grid, s7g::kT, 0, stream>>>(A, B, d, M, N, K, lda, ldb, z);
+                    launch(kernel, grid, dim3(s7g::kT), 0, stream, A, B, d, M, N, K, lda, ldb, z,
+                           nbn, nbm, nz);
                 };
                 if (path == HMR_GEMM_S07G_BK16) {
                     vec ? go(s7g::kernel<HMR_GEMM_NN, true>) : go(s7g::kernel<HMR_GEMM_NN, false>);
@@ -778,8 +870,9 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             const bool tn = path == HMR_GEMM_S08B_NARROW_TN;
             const unsigned cols = static_cast<unsigned>(ceil_div(d.n, narrow::kBn));
             auto go = [&](auto kernel, float *p, unsigned nz, int64_t b) {
-                kernel<<<dim3(cols, static_cast<unsigned>(slices), nz), narrow::kT, 0, stream>>>(
-                    A, B, d, p, M, N, K, lda, ldb, per, b);
+                launch(kernel, dim3(cols, static_cast<unsigned>(slices), nz), dim3(narrow::kT), 0,
+                       stream, A, B, d, p, M, N, K, lda, ldb, per, b, static_cast<int>(cols),
+                       slices, static_cast<int>(nz));
             };
             auto rows = [&](float *p, unsigned nz, int64_t b) {
                 if (tn) {
@@ -810,9 +903,11 @@ void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             const unsigned blocks =
                 static_cast<unsigned>(ceil_div(d.n, narrow_nt::kWaves * narrow_nt::kCpw));
             by_batches([&](int64_t z, int64_t n) {
+                const int nz = static_cast<int>(n);
                 dim3 grid(blocks, 1, static_cast<unsigned>(n));
                 auto go = [&](auto kernel) {
-                    kernel<<<grid, narrow_nt::kT, 0, stream>>>(A, B, d, M, N, K, lda, ldb, z);
+                    launch(kernel, grid, dim3(narrow_nt::kT), 0, stream, A, B, d, M, N, K, lda,
+                           ldb, z, static_cast<int>(blocks), nz);
                 };
                 if (d.m <= 1) go(narrow_nt::kernel<1>);
                 else if (d.m <= 2) go(narrow_nt::kernel<2>);

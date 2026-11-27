@@ -6,6 +6,7 @@
 #include <string>
 
 #include "common.hpp"
+#include "kernel.hpp"
 
 #ifndef HMR_OFFLOAD_ARCHS
 #error "build.rs defines HMR_OFFLOAD_ARCHS as the list of target architectures"
@@ -104,7 +105,10 @@ hmr_status check_device(int device) {
     return HMR_OK;
 }
 
-__global__ void probe_kernel(uint32_t *out) { *out = 0x686d7200u + threadIdx.x + 1; }
+__global__ void probe_kernel(uint32_t *out) {
+    if (blockIdx.x != 0) return;
+    *out = 0x686d7200u + threadIdx.x + 1;
+}
 
 // Runs a one-thread kernel on `stream` and checks what it wrote, to fail early (at context
 // creation) if the code objects can't run on this GPU.
@@ -116,7 +120,7 @@ hmr_status probe(hipStream_t stream) {
     // is left from before (review round 122, R145).
     (void)hipGetLastError();
     hipError_t e = hipSuccess;
-    hipLaunchKernelGGL(probe_kernel, dim3(1), dim3(1), 0, stream, d);
+    launch(probe_kernel, dim3(1), dim3(1), 0, stream, d);
     e = hipGetLastError();
     if (e == hipSuccess) e = hipMemcpyAsync(&value, d, sizeof value, hipMemcpyDeviceToHost, stream);
     if (e == hipSuccess) e = hipStreamSynchronize(stream);

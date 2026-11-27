@@ -75,6 +75,7 @@ inline SortSpace sort_space(uint64_t *ws, int64_t n) {
 // counts[d * tiles + tile] = the number of keys of the tile whose digit (8 bits from `shift`) is d.
 __global__ void radix_count_kernel(const uint64_t *keys, int64_t n, int shift, uint64_t *counts,
                                    int64_t tiles) {
+    if (static_cast<int64_t>(blockIdx.x) >= tiles) return;
     __shared__ uint32_t hist[kRadix];
     int t = threadIdx.x;
     hist[t] = 0;
@@ -92,6 +93,7 @@ __global__ void radix_count_kernel(const uint64_t *keys, int64_t n, int shift, u
 __global__ void radix_scatter_kernel(const uint64_t *keys_in, const uint64_t *vals_in,
                                      uint64_t *keys_out, uint64_t *vals_out, int64_t n, int shift,
                                      const uint64_t *starts, int64_t tiles) {
+    if (static_cast<int64_t>(blockIdx.x) >= tiles) return;
     __shared__ uint64_t next[kRadix];
     __shared__ uint32_t wave_count[kSortWaves][kRadix];
     __shared__ uint32_t round_count[kRadix];
@@ -148,13 +150,12 @@ inline int radix_sort(const SortSpace &sp, uint64_t bound, hipStream_t s) {
     int64_t ncounts = kRadix * sp.tiles;
     for (int p = 0; p < passes; ++p) {
         int shift = 8 * p;
-        hipLaunchKernelGGL(radix_count_kernel, dim3(static_cast<unsigned>(sp.tiles)),
-                           dim3(kSortThreads), 0, s, sp.keys[cur], sp.n, shift, sp.counts,
-                           sp.tiles);
+        launch(radix_count_kernel, dim3(static_cast<unsigned>(sp.tiles)), dim3(kSortThreads), 0, s,
+               sp.keys[cur], sp.n, shift, sp.counts, sp.tiles);
         device_exclusive_scan(sp.counts, ncounts, sp.aux, s);
-        hipLaunchKernelGGL(radix_scatter_kernel, dim3(static_cast<unsigned>(sp.tiles)),
-                           dim3(kSortThreads), 0, s, sp.keys[cur], sp.vals[cur],
-                           sp.keys[1 - cur], sp.vals[1 - cur], sp.n, shift, sp.counts, sp.tiles);
+        launch(radix_scatter_kernel, dim3(static_cast<unsigned>(sp.tiles)), dim3(kSortThreads), 0,
+               s, sp.keys[cur], sp.vals[cur], sp.keys[1 - cur], sp.vals[1 - cur], sp.n, shift,
+               sp.counts, sp.tiles);
         cur = 1 - cur;
     }
     return cur;

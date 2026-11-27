@@ -118,7 +118,7 @@ homura = { version = "0.4", features = ["rocm"] }
 # or, with the models: homura-models = { version = "0.4", features = ["rocm"] }
 ```
 
-Building it needs ROCm with `hipcc` (it is developed with ROCm 10.1). The build looks for ROCm at
+Building it needs ROCm with `hipcc` (it is developed with ROCm 10.2). The build looks for ROCm at
 `ROCM_PATH`, then `hipconfig --rocmpath`, `/opt/rocm` and `/usr`. The supported GPU is gfx1201
 (Radeon AI PRO R9700 and RX 9070 series); `HOMURA_OFFLOAD_ARCH` selects the architectures to
 compile for, `gfx1201` by default. `gfx1200` is accepted too, but has only been compiled for, not

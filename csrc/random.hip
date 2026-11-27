@@ -139,8 +139,9 @@ __device__ inline void int_flags(int64_t tile, uint64_t blocks, uint64_t seed, u
 }
 
 // Pass 1: the number of accepted words of each tile.
-__global__ void int_count_kernel(uint64_t *counts, uint64_t blocks, uint64_t seed,
+__global__ void int_count_kernel(uint64_t *counts, int64_t tiles, uint64_t blocks, uint64_t seed,
                                  uint64_t offset, uint64_t threshold) {
+    if (static_cast<int64_t>(blockIdx.x) >= tiles) return;
     Words4 words;
     uint32_t f0, f1;
     int_flags(blockIdx.x, blocks, seed, offset, threshold, words, f0, f1);
@@ -150,9 +151,10 @@ __global__ void int_count_kernel(uint64_t *counts, uint64_t blocks, uint64_t see
 }
 
 // Pass 3: each accepted word goes to its position among the accepted words, if out has one.
-__global__ void int_write_kernel(int64_t *out, int64_t n, const uint64_t *starts,
+__global__ void int_write_kernel(int64_t *out, int64_t n, const uint64_t *starts, int64_t tiles,
                                  uint64_t blocks, uint64_t seed, uint64_t offset,
                                  uint64_t threshold, int64_t low, uint64_t range) {
+    if (static_cast<int64_t>(blockIdx.x) >= tiles) return;
     Words4 words;
     uint32_t f0, f1;
     int_flags(blockIdx.x, blocks, seed, offset, threshold, words, f0, f1);
@@ -198,8 +200,8 @@ hmr_status hmr_random_uniform(hmr_context_t ctx, const hmr_tensor_desc *out, uin
                 using T = typename hmr::Elem<DT>::T;
                 T *data = static_cast<T *>(out->data) + out->offset;
                 int64_t blocks = (n + (DT == HMR_F64 ? 1 : 3)) / (DT == HMR_F64 ? 2 : 4);
-                hipLaunchKernelGGL((hmr::uniform_kernel<DT>), hmr::blocks_for(blocks),
-                                   dim3(hmr::kThreads), 0, s, data, n, seed, offset, from, to);
+                hmr::launch(hmr::uniform_kernel<DT>, hmr::blocks_for(blocks), dim3(hmr::kThreads),
+                            0, s, data, n, seed, offset, from, to);
                 return true;
             });
         });
@@ -217,8 +219,8 @@ hmr_status hmr_random_normal(hmr_context_t ctx, const hmr_tensor_desc *out, uint
                 constexpr int DT = decltype(t)::value;
                 using T = typename hmr::Elem<DT>::T;
                 T *data = static_cast<T *>(out->data) + out->offset;
-                hipLaunchKernelGGL((hmr::normal_kernel<DT>), hmr::blocks_for((n + 1) / 2),
-                                   dim3(hmr::kThreads), 0, s, data, n, seed, offset, mean, std);
+                hmr::launch(hmr::normal_kernel<DT>, hmr::blocks_for((n + 1) / 2),
+                            dim3(hmr::kThreads), 0, s, data, n, seed, offset, mean, std);
                 return true;
             });
         });
@@ -240,8 +242,8 @@ hmr_status hmr_random_int(hmr_context_t ctx, const hmr_tensor_desc *out, uint64_
         auto *data = static_cast<int64_t *>(out->data) + out->offset;
         return hmr::launch_on(ctx, "randint", [&](hipStream_t s) {
             if (threshold == 0) {
-                hipLaunchKernelGGL(hmr::int_direct_kernel, hmr::blocks_for(n), dim3(hmr::kThreads),
-                                   0, s, data, n, seed, offset, low, range);
+                hmr::launch(hmr::int_direct_kernel, hmr::blocks_for(n), dim3(hmr::kThreads), 0, s,
+                            data, n, seed, offset, low, range);
                 return true;
             }
             int64_t tiles =
@@ -250,13 +252,12 @@ hmr_status hmr_random_int(hmr_context_t ctx, const hmr_tensor_desc *out, uint64_
             auto *counts = static_cast<uint64_t *>(workspace);
             uint64_t *starts = counts + tiles;
             uint64_t *total = starts + tiles;
-            hipLaunchKernelGGL(hmr::int_count_kernel, dim3(static_cast<unsigned>(tiles)),
-                               dim3(hmr::kTile), 0, s, counts, blocks, seed, offset, threshold);
-            hipLaunchKernelGGL(hmr::scan_counts_kernel, dim3(1), dim3(hmr::kScanThreads), 0, s,
-                               counts, starts, tiles, total);
-            hipLaunchKernelGGL(hmr::int_write_kernel, dim3(static_cast<unsigned>(tiles)),
-                               dim3(hmr::kTile), 0, s, data, n, starts, blocks, seed, offset,
-                               threshold, low, range);
+            hmr::launch(hmr::int_count_kernel, dim3(static_cast<unsigned>(tiles)),
+                        dim3(hmr::kTile), 0, s, counts, tiles, blocks, seed, offset, threshold);
+            hmr::launch(hmr::scan_counts_kernel, dim3(1), dim3(hmr::kScanThreads), 0, s, counts,
+                        starts, tiles, total);
+            hmr::launch(hmr::int_write_kernel, dim3(static_cast<unsigned>(tiles)), dim3(hmr::kTile),
+                        0, s, data, n, starts, tiles, blocks, seed, offset, threshold, low, range);
             return true;
         });
     });

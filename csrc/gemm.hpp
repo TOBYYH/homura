@@ -91,9 +91,28 @@ inline int layout_of(const hmr_gemm_desc &d) {
     return HMR_GEMM_STRIDED;
 }
 
+// The early exit of a product kernel launched through `launch` (kernel.hpp), whose grid
+// `pad_grid` may have padded: true for the blocks past nx x ny x nz. `first` are kernel arguments
+// the prologue reads anyway; the empty asm keeps their scalar loads ahead of the branch, so a block
+// starts on one batch of argument loads. Without it the compiler sinks them past the branch, which
+// costs 1-wave half products about 0.6 us per launch (F16 1024^3 +2.6%, M4 step 5c). The S series
+// passes none: there the asm, a possible memory access, turns the scalar loads of A into vector
+// ones (48 -> 104 VGPRs, 1.35x slower); its guard costs at most 0.9% (F32 1024^3).
+template <class T>
+__device__ __forceinline__ void loaded_first(const T &v) {
+    __asm__ volatile("" ::"s"(v));
+}
+
+template <class... T>
+__device__ __forceinline__ bool past_grid(unsigned nx, unsigned ny, unsigned nz, const T &...first) {
+    (loaded_first(first), ...);
+    return blockIdx.x >= nx || blockIdx.y >= ny || blockIdx.z >= nz;
+}
+
 }  // namespace
 
-// The S series (csrc/gemm_s.hip): F32 paths ported from rocm-exp's measured programs.
+// The S series (csrc/gemm_s.hip and csrc/gemm_s9.hip): F32 paths ported from rocm-exp's measured
+// programs.
 //
 // s_refusal: why `path` doesn't take `d` of layout `layout` ("": it does).
 // s_preferred: the path the measured rules prefer for `d` (they may still refuse it), or -1.
@@ -103,6 +122,15 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout);
 int32_t s_preferred(const hmr_gemm_desc &d, int layout);
 int64_t s_workspace(int32_t path, const hmr_gemm_desc &d);
 void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream);
+
+// The S9v2 family (csrc/gemm_s9.hip), dispatched through the S series entry points above.
+bool is_s9(int32_t path);
+int s9_layout(int32_t path);
+void s9_tile(int32_t path, int64_t &rows, int64_t &cols);
+int64_t s9_workspace_slices(int32_t path, const hmr_gemm_desc &d);
+void s9_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream,
+               void (*reduce_fallback)(const float *, const hmr_gemm_desc &, int64_t, int, int,
+                                       int, hipStream_t));
 
 // The H series (csrc/gemm_h.hip): F16 and BF16 paths ported from rocm-exp's measured programs,
 // with the same four functions.

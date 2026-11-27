@@ -206,10 +206,19 @@ __device__ __forceinline__ u8 ldk(rsrc_t r, unsigned off, unsigned n, int kc, in
     }
 }
 
+// Keeps the 8 loads into v issued before any of them is used (a transpose of loaded rows):
+// otherwise the compiler issues them in pairs with a wait for each pair (the edge kernels with
+// every ROCm; the tile kernels from ROCm 10.2 on, 1.10-1.16x slower, LOG-C "ROCm 10.2").
+__device__ __forceinline__ void issued(u8 (&v)[8]) {
+    __asm__ volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]), "+v"(v[4]), "+v"(v[5]), "+v"(v[6]),
+                     "+v"(v[7]));
+}
+
 // The block of the grouped launch order (rocm-exp H2a-g4): groups of 4 block rows, column by
 // column within a group. Gives the block's first row i0 and column j0.
-__device__ __forceinline__ void grouped(int rows, int cols, unsigned &i0, unsigned &j0) {
-    const int nbn = gridDim.x, nbm = gridDim.y, L = blockIdx.y * nbn + blockIdx.x;
+__device__ __forceinline__ void grouped(int rows, int cols, int nbn, int nbm, unsigned &i0,
+                                        unsigned &j0) {
+    const int L = int(blockIdx.y) * nbn + int(blockIdx.x);
     const int first = L / (4 * nbn) * 4, gs = min(4, nbm - first), pos = L - first * nbn;
     i0 = (first + pos % gs) * rows;
     j0 = (pos / gs) * cols;
@@ -264,27 +273,29 @@ __device__ __forceinline__ void fetch_edge(u8 *st, rsrc_t A, rsrc_t B, unsigned 
                                            int k0, int w, int lane, int g, int K, int lda, int ldb,
                                            unsigned na, unsigned nb) {
     if constexpr (L == HMR_GEMM_NN) {
-        // h06c_4a
-        if (w < 2) {
+        // h06c_4a. One load sequence for both halves (B's rows k + e on waves 0, 1, A's rows on
+        // waves 2, 3 from column k), the buffer and the offsets selected by the wave-uniform w:
+        // with a branch per half, ROCm 10.2's compiler joins the halves' results by copies that
+        // wait for each load, which leaves one load in flight at a time (1.65-1.9x slower at 32
+        // blocks; LOG-C "ROCm 10.2").
+        const bool b = w < 2;
+        const rsrc_t r = b ? B : A;
+        const unsigned n = b ? nb : na;
+        const unsigned k = k0 + (w % 2) * 16 + g * 8;
+        // Vector e at base + e * step: B's row k + e, A's row i0 + 16 e + lane.
+        const unsigned base = b ? k * ldb + j0 + lane * 8 : (i0 + lane) * lda + k;
+        const unsigned step = b ? unsigned(ldb) : 16u * lda;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const unsigned k = k0 + w * 16 + g * 8 + e;
-                st[e] = LAST ? ld8_end(B, k * ldb + j0 + lane * 8, nb) : ld8(B, k * ldb + j0 + lane * 8);
-            }
-        } else {
-#pragma unroll
-            for (int r = 0; r < 8; ++r)
-                st[r] = LAST ? ld8_end(A, (i0 + r * 16 + lane) * lda + k0 + (w - 2) * 16 + g * 8, na)
-                             : ld8(A, (i0 + r * 16 + lane) * lda + k0 + (w - 2) * 16 + g * 8);
+        for (int e = 0; e < 8; ++e) {
+            const unsigned off = base + e * step;
+            st[e] = LAST ? ld8_end(r, off, n) : ld8(r, off);
         }
         if (LAST) {
-            if (w < 2) {
 #pragma unroll
-                for (int e = 0; e < 8; ++e)
-                    if (k0 + w * 16 + g * 8 + e >= K) st[e] = u8{};
-            } else {
-#pragma unroll
-                for (int r = 0; r < 8; ++r) mask_k(st[r], k0 + (w - 2) * 16 + g * 8, K);
+            for (int e = 0; e < 8; ++e) {
+                u8 v = st[e];
+                mask_k(v, k, K);
+                st[e] = b ? (k + e >= unsigned(K) ? u8{} : st[e]) : v;
             }
         }
     } else if constexpr (L == HMR_GEMM_NT) {
@@ -325,11 +336,24 @@ __device__ __forceinline__ void fetch_edge(u8 *st, rsrc_t A, rsrc_t B, unsigned 
 template <int L>
 __device__ __forceinline__ void stage(const u8 *st, u8 (*Af)[8][32], u8 (*Bf)[8][32], int w, int t) {
     if constexpr (L == HMR_GEMM_TN) {
+        // The 8 x 8 transpose by dword permutes (dword j of f[n] = element n of rows 2j, 2j + 1):
+        // with element moves, ROCm 10.2's compiler allocates the fetch's registers so that h06fk_tn4a
+        // waits for loads within its next fetch (1.17x slower at 1000^3; LOG-C "ROCm 10.2").
+        typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
+        u32x4 r[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) r[e] = __builtin_bit_cast(u32x4, st[e]);
         u8 f[8];
 #pragma unroll
-        for (int n = 0; n < 8; ++n)
+        for (int n = 0; n < 8; ++n) {
+            u32x4 o;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) f[n][e] = st[e][n];
+            for (int j = 0; j < 4; ++j) {
+                const unsigned a = r[2 * j][n / 2], b = r[2 * j + 1][n / 2];
+                o[j] = __builtin_amdgcn_perm(b, a, n % 2 ? 0x07060302u : 0x05040100u);
+            }
+            f[n] = __builtin_bit_cast(u8, o);
+        }
         if (w < 2) {
 #pragma unroll
             for (int n = 0; n < 8; ++n) Bf[w][n][t] = f[n];
@@ -405,7 +429,7 @@ __device__ __forceinline__ void write(const O &out, const f8 (&acc)[MR][NR], uns
 template <int DT, bool SC, int L, bool EDGE>
 __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                               hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
-                                              int64_t batch0) {
+                                              int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ u8 Af[2][8][32], Bf[2][8][32];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
     const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
@@ -413,8 +437,9 @@ __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, c
     // w is wave-uniform: telling the compiler keeps the choice of buffer scalar (H6a).
     const int t = threadIdx.x, w = EDGE ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
     const int lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
     unsigned i0, j0;
-    grouped(128, 128, i0, j0);
+    grouped(128, 128, nbn, nbm, i0, j0);
     const int r0 = (w % WY) * MR, n0 = (w / WY) * NR;
     f8 acc[MR][NR];
 #pragma unroll
@@ -518,7 +543,8 @@ __device__ __forceinline__ void write(const O &out, const f8 (&acc)[MR][NR], uns
 template <int DT, bool SC, int L, int WAVES>
 __global__ __launch_bounds__(32 * WAVES) void kernel(const uint16_t *__restrict__ A_,
                                                      const uint16_t *__restrict__ B_, hmr_gemm_desc d,
-                                                     int M, int N, int K, int lda, int ldb, int64_t batch0) {
+                                                     int M, int N, int K, int lda, int ldb, int64_t batch0,
+                                                     int nbn, int nbm, int nz) {
     constexpr int kCols = 32 * WAVES, kBw = WAVES / 2, kBn = WAVES == 8 ? 16 : 8;
     __shared__ u8 Af[2][8][32], Bf[2][kBn][32];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
@@ -527,8 +553,9 @@ __global__ __launch_bounds__(32 * WAVES) void kernel(const uint16_t *__restrict_
     (void)M;
     (void)N;
     const int t = threadIdx.x, w = threadIdx.y, lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
     unsigned i0, j0;
-    grouped(128, kCols, i0, j0);
+    grouped(128, kCols, nbn, nbm, i0, j0);
     const int r0 = (w % WY) * MR, n0 = (w / WY) * NR;
     auto at = [](const uint16_t *p, unsigned off) {
         return *reinterpret_cast<const u8a *>(reinterpret_cast<const char *>(p) + 2 * off);
@@ -542,26 +569,26 @@ __global__ __launch_bounds__(32 * WAVES) void kernel(const uint16_t *__restrict_
         if (w < kBw) {
             // WAVES 8: wave w reads K half w / 2 of columns half w % 2.
             const int kh = WAVES == 8 ? w / 2 : w, ch = WAVES == 8 ? w % 2 : 0;
-            u8 rb[8];
+            u8 rows[8], rb[8];
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const unsigned k = k0 + kh * 16 + g * 8 + e;
-                const u8 row = at(B, k * ldb + j0 + ch * 128 + lane * 8);
+            for (int e = 0; e < 8; ++e) rows[e] = at(B, (k0 + kh * 16 + g * 8 + e) * ldb + j0 + ch * 128 + lane * 8);
+            issued(rows);
 #pragma unroll
-                for (int n = 0; n < 8; ++n) rb[n][e] = row[n];
-            }
+            for (int e = 0; e < 8; ++e)
+#pragma unroll
+                for (int n = 0; n < 8; ++n) rb[n][e] = rows[e][n];
 #pragma unroll
             for (int n = 0; n < 8; ++n) Bf[kh][ch * 8 + n][t] = rb[n];
         } else if (w < kBw + 2) {
             if constexpr (L == HMR_GEMM_TN) {
-                u8 fa[8];
+                u8 rows[8], fa[8];
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const unsigned k = k0 + (w - kBw) * 16 + g * 8 + e;
-                    const u8 row = at(A, k * lda + i0 + lane * 8);
+                for (int e = 0; e < 8; ++e) rows[e] = at(A, (k0 + (w - kBw) * 16 + g * 8 + e) * lda + i0 + lane * 8);
+                issued(rows);
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) fa[r][e] = row[r];
-                }
+                for (int e = 0; e < 8; ++e)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) fa[r][e] = rows[e][r];
 #pragma unroll
                 for (int r = 0; r < 8; ++r) Af[w - kBw][r][t] = fa[r];
             } else {
@@ -595,10 +622,7 @@ __device__ __forceinline__ void ktile(f8 (&acc)[MR][NR], u8 (*Af)[8][32], u8 (*B
                 rows[e] = LAST ? ld8_end(B, off, nb) : ld8(B, off);
                 if (LAST && k >= unsigned(K)) rows[e] = u8{};
             }
-            // All 8 loads go out before the first is used (otherwise the compiler issues them in
-            // pairs, with a wait for each pair).
-            __asm__ volatile("" : "+v"(rows[0]), "+v"(rows[1]), "+v"(rows[2]), "+v"(rows[3]), "+v"(rows[4]),
-                             "+v"(rows[5]), "+v"(rows[6]), "+v"(rows[7]));
+            issued(rows);
 #pragma unroll
             for (int e = 0; e < 8; ++e)
 #pragma unroll
@@ -617,30 +641,36 @@ __device__ __forceinline__ void ktile(f8 (&acc)[MR][NR], u8 (*Af)[8][32], u8 (*B
         }
     } else {
         if (w < 4) {
-            u8 rb[8];
+            u8 rows[8], rb[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const unsigned k = k0 + w / 2 * 16 + g * 8 + e;
-                u8 row = LAST ? ld8_end(B, k * ldb + j0 + w % 2 * 128 + lane * 8, nb)
-                              : ld8(B, k * ldb + j0 + w % 2 * 128 + lane * 8);
+                rows[e] = LAST ? ld8_end(B, k * ldb + j0 + w % 2 * 128 + lane * 8, nb)
+                               : ld8(B, k * ldb + j0 + w % 2 * 128 + lane * 8);
                 // Rows past K zeroed explicitly (with a large leading dimension their offsets
                 // wrap onto real rows; see k4a::fetch_edge).
-                if (LAST && k >= unsigned(K)) row = u8{};
-#pragma unroll
-                for (int n = 0; n < 8; ++n) rb[n][e] = row[n];
+                if (LAST && k >= unsigned(K)) rows[e] = u8{};
             }
+            issued(rows);
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+#pragma unroll
+                for (int n = 0; n < 8; ++n) rb[n][e] = rows[e][n];
 #pragma unroll
             for (int n = 0; n < 8; ++n) Bf[w / 2][w % 2 * 8 + n][t] = rb[n];
         } else if (w < 6) {
-            u8 fa[8];
+            u8 rows[8], fa[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const unsigned k = k0 + (w - 4) * 16 + g * 8 + e;
-                u8 row = LAST ? ld8_end(A, k * lda + i0 + lane * 8, na) : ld8(A, k * lda + i0 + lane * 8);
-                if (LAST && k >= unsigned(K)) row = u8{};
-#pragma unroll
-                for (int r = 0; r < 8; ++r) fa[r][e] = row[r];
+                rows[e] = LAST ? ld8_end(A, k * lda + i0 + lane * 8, na) : ld8(A, k * lda + i0 + lane * 8);
+                if (LAST && k >= unsigned(K)) rows[e] = u8{};
             }
+            issued(rows);
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) fa[r][e] = rows[e][r];
 #pragma unroll
             for (int r = 0; r < 8; ++r) Af[w - 4][r][t] = fa[r];
         }
@@ -654,7 +684,7 @@ __device__ __forceinline__ void ktile(f8 (&acc)[MR][NR], u8 (*Af)[8][32], u8 (*B
 template <int DT, bool SC, int L>
 __global__ __launch_bounds__(256) void edge(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                             hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
-                                            int64_t batch0) {
+                                            int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ u8 Af[2][8][32], Bf[2][16][32];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
     const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
@@ -662,8 +692,9 @@ __global__ __launch_bounds__(256) void edge(const uint16_t *__restrict__ A_, con
     const int t = threadIdx.x;
     const int w = L == HMR_GEMM_TN ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
     const int lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
     unsigned i0, j0;
-    grouped(128, 256, i0, j0);
+    grouped(128, 256, nbn, nbm, i0, j0);
     const int r0 = (w % WY) * MR, n0 = (w / WY) * NR;
     f8 acc[MR][NR];
 #pragma unroll
@@ -703,7 +734,7 @@ __device__ __forceinline__ int boff(int kt, int n, int l, int g) { return kt * k
 template <int DT, bool SC, bool EDGE>
 __global__ __launch_bounds__(256) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                               hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
-                                              int64_t batch0) {
+                                              int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ u8 Af[KT][8][32];
     __shared__ __attribute__((aligned(16))) char Bs[KT * kKTS];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
@@ -711,8 +742,9 @@ __global__ __launch_bounds__(256) void kernel(const uint16_t *__restrict__ A_, c
     const uint16_t *__restrict__ B = B_ + out.ob * d.b_strides[0];
     const int t = threadIdx.x, w = EDGE ? __builtin_amdgcn_readfirstlane(threadIdx.y) : threadIdx.y;
     const int lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
     unsigned i0, j0;
-    grouped(128, 256, i0, j0);
+    grouped(128, 256, nbn, nbm, i0, j0);
     const int r0 = (w % WY) * MR, n0 = (w / WY) * NR;
     f8 acc[MR][NR];
 #pragma unroll
@@ -883,19 +915,20 @@ __device__ __forceinline__ void stage(const u8 *st, u8 (*Af)[8][32], u8 (*Bf)[8]
 template <int DT, bool SC, int L, bool BM>
 __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                               hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
-                                              int64_t batch0) {
+                                              int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ u8 Af[2][2][8][32], Bf[2][2][8][32];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
     const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
     const uint16_t *__restrict__ B = B_ + out.ob * d.b_strides[0];
     (void)N;
     const int t = threadIdx.x, w = threadIdx.y, lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
     unsigned i0, j0;
-    grouped(128, 128, i0, j0);
+    grouped(128, 128, nbn, nbm, i0, j0);
     const int r0 = (w % WY) * MR, n0 = (w / WY) * NR;
     // A's span (A is K x M), for BM.
     const unsigned na = BM ? unsigned(K - 1) * lda + M : 0;
-    const int L0 = blockIdx.y * gridDim.x + blockIdx.x;
+    const int L0 = int(blockIdx.y) * nbn + int(blockIdx.x);
     const int ks = L0 * 37 % (K / 32) * 32;
     auto kw = [&](int k) { return k + ks < K ? k + ks : k + ks - K; };
     f8 acc[MR][NR];
@@ -969,14 +1002,15 @@ __device__ __forceinline__ void compute(f8 (&acc)[NT], const Frag &f) {
 template <int DT, bool SC>
 __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                               hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
-                                              int64_t batch0) {
+                                              int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ float Ps[4][16][kLdp];
     const Out<DT, SC> out{d, batch0 + blockIdx.z};
     const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
     const uint16_t *__restrict__ B = B_ + out.ob * d.b_strides[0];
     (void)N;
     const int t = threadIdx.x, w = __builtin_amdgcn_readfirstlane(threadIdx.y), lane = t % 16, g = t / 16;
-    const int L = blockIdx.y * gridDim.x + blockIdx.x, S = K / KS;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
+    const int L = int(blockIdx.y) * nbn + int(blockIdx.x), S = K / KS;
     const unsigned i0 = blockIdx.y * 16, j0 = blockIdx.x * NB;
     // A's span ends with row M - 1 (rows from M on are past the range); rounded up to a dword,
     // which h_refusal keeps within A (an even span).
@@ -1059,8 +1093,7 @@ __device__ __forceinline__ void kstep(f8 (&acc)[2], u8 (*Bf)[16][32], rsrc_t A, 
             rows[e] = LAST ? ld8_end(B, off, nb) : ld8(B, off);
             if (LAST && k >= unsigned(K)) rows[e] = u8{};
         }
-        __asm__ volatile("" : "+v"(rows[0]), "+v"(rows[1]), "+v"(rows[2]), "+v"(rows[3]), "+v"(rows[4]),
-                         "+v"(rows[5]), "+v"(rows[6]), "+v"(rows[7]));
+        issued(rows);
 #pragma unroll
         for (int e = 0; e < 8; ++e)
 #pragma unroll
@@ -1088,20 +1121,20 @@ __device__ __forceinline__ void kstep(f8 (&acc)[2], u8 (*Bf)[16][32], rsrc_t A, 
 // The last block of a column block to finish sums its slices, in slice order, and writes C.
 template <int DT, class O>
 __device__ __forceinline__ void finish(const O &out, const float *__restrict__ P, unsigned *__restrict__ count,
-                                       int M, int N) {
+                                       int M, int N, int slices) {
     __shared__ bool last;
     const int tid = threadIdx.y * 32 + threadIdx.x;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (tid == 0) {
-        last = __hip_atomic_fetch_add(&count[blockIdx.x], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) ==
-               gridDim.y - 1;
+        last = __scoped_atomic_fetch_add(&count[blockIdx.x], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE) ==
+               unsigned(slices - 1);
     }
     __syncthreads();
     if (!last) return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     const unsigned j0 = blockIdx.x * kBn;
-    const int S = gridDim.y;
+    const int S = slices;
     const size_t n = size_t(M) * N;
     for (int e = tid; e < M * kBn; e += kT) {
         const int m = e / kBn;
@@ -1117,13 +1150,15 @@ __device__ __forceinline__ void finish(const O &out, const float *__restrict__ P
 template <int DT, bool SC>
 __global__ __launch_bounds__(kT) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
                                              hmr_gemm_desc d, float *__restrict__ P, unsigned *__restrict__ count,
-                                             int M, int N, int K, int lda, int ldb, int per, int64_t batch) {
+                                             int M, int N, int K, int lda, int ldb, int per, int64_t batch,
+                                             int cols, int slices) {
     __shared__ u8 Bf[4][16][32];
     const Out<DT, SC> out{d, batch};
     const uint16_t *__restrict__ A = A_ + batch * d.a_strides[0];
     const uint16_t *__restrict__ B = B_ + batch * d.b_strides[0];
     // w is wave-uniform: tell the compiler (H6a-b4a).
     const int t = threadIdx.x, w = __builtin_amdgcn_readfirstlane(threadIdx.y), lane = t % 16, g = t / 16;
+    if (past_grid(cols, slices, 1, A, B, P, count, M, N, K, lda, ldb, per)) return;
     const unsigned j0 = blockIdx.x * kBn;
     const int kb = blockIdx.y * per, ke = min(K, kb + per);
     const unsigned na = span(M, K, lda), nb = span(K, N, ldb);
@@ -1145,10 +1180,11 @@ __global__ __launch_bounds__(kT) void kernel(const uint16_t *__restrict__ A_, co
             if (j < unsigned(N)) P[(size_t(blockIdx.y) * M + lane) * N + j] = acc[q][e];
         }
     }
-    finish<DT>(out, P, count, M, N);
+    finish<DT>(out, P, count, M, N, slices);
 }
 
 __global__ void zero(unsigned *count, int n) {
+    if (blockIdx.x != 0) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) count[i] = 0;
 }
 
@@ -1189,6 +1225,7 @@ __global__ __launch_bounds__(256) void transpose_any(const uint16_t *__restrict_
     __shared__ unsigned short T[64][66];
     const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
     const int r0 = blockIdx.y * 64, c0 = blockIdx.x * 64;
+    if (r0 >= R || c0 >= Cn) return;
     const bool whole = r0 + 64 <= R && c0 + 64 <= Cn;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1338,6 +1375,9 @@ std::string h_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
             const h::Stored t = path == HMR_GEMM_H06TZ_4A ? h::Stored{d.m, d.k, h::padded(d.k)}
                                                           : h::Stored{d.k, d.n, h::padded(d.n)};
             if (const char *why = h::factor_refusal(t); *why) return why;
+            if (path == HMR_GEMM_H06FZ_N256 && ceil_div(d.n, 64) > h::kMaxGridYZ) {
+                return "more columns than its transpose grid holds";
+            }
             break;
         }
         default:
@@ -1373,8 +1413,11 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
     // 1..128, e.g. 64, 128, 384): the 128 x 128 edge kernels, 1.2-1.8x faster there at M of
     // 16384 and 131072, K of 256 and 2048 (review round 142). NT only for K < 1024: from there
     // the 128 x 256 edge kernel is as fast or up to 10% faster at M = 131072 (below, at worst
-    // 2.6% slower: 131072 x 64 x 512).
-    const bool narrow = d.n % 256 != 0 && d.n % 256 <= 128;
+    // 2.6% slower: 131072 x 64 x 512). NN only below N = 2048: from there the 128 x 256 edge
+    // kernel is as fast or faster (8193^3 1.5x, 4097^3 1.06x, 2049^3 1.02x; M4 step 5c, H1),
+    // while for TN and NT the 128 x 128 one stays ahead at most such shapes (TN 2049^3 and
+    // 16384 x 3200 x 512 by 5-6.5%; it loses only TN 8193^3, by 2-4%).
+    const bool narrow = d.n % 256 != 0 && d.n % 256 <= 128, narrow_nn = narrow && d.n < 2048;
     const bool wide_n = d.n == 11008 && d.k == 4096, long_k = d.n == 4096 && d.k == 11008;
     switch (layout) {
         case HMR_GEMM_NN:
@@ -1385,7 +1428,7 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
             }
             if (m128) return wide_n ? HMR_GEMM_H04A : HMR_GEMM_H06NNG_4X;
             if (small) return t128 ? HMR_GEMM_H04A : HMR_GEMM_H06C_4A;
-            if (narrow) return HMR_GEMM_H06C_4A;
+            if (narrow_nn) return HMR_GEMM_H06C_4A;
             if (t256) {
                 // BF16 2048^3: H2a-g4l.
                 return d.dtype == HMR_BF16 && d.m * d.n <= 2048 * 2048 ? HMR_GEMM_H02G_G4L : HMR_GEMM_H02N256;
@@ -1451,10 +1494,12 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
     const uint16_t *A = static_cast<const uint16_t *>(d.a), *B = static_cast<const uint16_t *>(d.b);
     const dim3 tiles(static_cast<unsigned>(ceil_div(d.n, h::block_cols(path))),
                      static_cast<unsigned>(ceil_div(d.m, 128)));
+    const int nbn = static_cast<int>(tiles.x), nbm = static_cast<int>(tiles.y);
     auto go = [&](auto kernel, dim3 block) {
         for (int64_t z = 0; z < d.batch; z += h::kMaxGridYZ) {
-            const dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(std::min(d.batch - z, h::kMaxGridYZ)));
-            kernel<<<grid, block, 0, stream>>>(A, B, d, M, N, K, lda, ldb, z);
+            const int nz = static_cast<int>(std::min(d.batch - z, h::kMaxGridYZ));
+            const dim3 grid(tiles.x, tiles.y, static_cast<unsigned>(nz));
+            launch(kernel, grid, block, 0, stream, A, B, d, M, N, K, lda, ldb, z, nbn, nbm, nz);
         }
     };
     auto typed = [&](auto dtype, auto scaled) {
@@ -1481,9 +1526,12 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             case HMR_GEMM_H06TNGB_4X: return go(h::k4x::kernel<DT, SC, HMR_GEMM_TN, true>, b4);
             case HMR_GEMM_H06NTW32: {
                 const dim3 grid0(static_cast<unsigned>(d.n / h::kw32::NB), static_cast<unsigned>(ceil_div(d.m, 16)));
+                const int wbn = static_cast<int>(grid0.x), wbm = static_cast<int>(grid0.y);
                 for (int64_t z = 0; z < d.batch; z += h::kMaxGridYZ) {
-                    const dim3 grid(grid0.x, grid0.y, static_cast<unsigned>(std::min(d.batch - z, h::kMaxGridYZ)));
-                    h::kw32::kernel<DT, SC><<<grid, b4, 0, stream>>>(A, B, d, M, N, K, lda, ldb, z);
+                    const int nz = static_cast<int>(std::min(d.batch - z, h::kMaxGridYZ));
+                    const dim3 grid(grid0.x, grid0.y, static_cast<unsigned>(nz));
+                    launch(h::kw32::kernel<DT, SC>, grid, b4, 0, stream, A, B, d, M, N, K, lda,
+                           ldb, z, wbn, wbm, nz);
                 }
                 return;
             }
@@ -1495,10 +1543,12 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
                 const int cols = static_cast<int>(ceil_div(d.n, h::kw1::kBn));
                 float *P = static_cast<float *>(workspace);
                 unsigned *count = reinterpret_cast<unsigned *>(P + int64_t{slices} * d.m * d.n);
-                h::kw1::zero<<<1, 256, 0, stream>>>(count, cols);
+                launch(h::kw1::zero, dim3(1), dim3(256), 0, stream, count, cols);
                 for (int64_t bi = 0; bi < d.batch; ++bi) {
-                    h::kw1::kernel<DT, SC><<<dim3(cols, slices), dim3(32, h::kw1::kW), 0, stream>>>(
-                        A, B, d, P, count, M, N, K, lda, ldb, per, bi);
+                    launch(h::kw1::kernel<DT, SC>,
+                           dim3(static_cast<unsigned>(cols), static_cast<unsigned>(slices)),
+                           dim3(32, h::kw1::kW), 0, stream, A, B, d, P, count, M, N, K, lda, ldb,
+                           per, bi, cols, slices);
                 }
                 return;
             }
@@ -1521,12 +1571,17 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
                 for (int64_t bi = 0; bi < d.batch; ++bi) {
                     if (tz) {
                         const unsigned threads = unsigned(M) * unsigned(ldw / 8);
-                        h::transpose_a<<<(threads + 255) / 256, 256, 0, stream>>>(A + bi * d.a_strides[0], W, M, K, lda, ldw);
-                        h::k4a::kernel<DT, SC, HMR_GEMM_NN, true><<<grid, b4, 0, stream>>>(W, B, nn, M, N, K, ldw, ldb, bi);
+                        launch(h::transpose_a, dim3((threads + 255) / 256), dim3(256), 0, stream,
+                               A + bi * d.a_strides[0], W, M, K, lda, ldw);
+                        launch(h::k4a::kernel<DT, SC, HMR_GEMM_NN, true>, grid, b4, 0, stream, W,
+                               B, nn, M, N, K, ldw, ldb, bi, nbn, nbm, 1);
                     } else {
-                        h::transpose_any<<<dim3((K + 63) / 64, (N + 63) / 64), 256, 0, stream>>>(
-                            B + bi * d.b_strides[0], W, N, K, ldb, ldw);
-                        h::kg::edge<DT, SC, HMR_GEMM_NN><<<grid, b8, 0, stream>>>(A, W, nn, M, N, K, lda, ldw, bi);
+                        launch(h::transpose_any,
+                               dim3(static_cast<unsigned>((K + 63) / 64),
+                                    static_cast<unsigned>((N + 63) / 64)),
+                               dim3(256), 0, stream, B + bi * d.b_strides[0], W, N, K, ldb, ldw);
+                        launch(h::kg::edge<DT, SC, HMR_GEMM_NN>, grid, b8, 0, stream, A, W, nn, M,
+                               N, K, lda, ldw, bi, nbn, nbm, 1);
                     }
                 }
                 return;

@@ -93,6 +93,7 @@ hmr_tensor_desc axis(const hmr_tensor_desc &sizes, int dim, int64_t stride, int6
 // ---- Checks ----
 
 __global__ void slot_init_kernel(uint64_t *slot) {
+    if (blockIdx.x != 0) return;
     slot[0] = kNoPosition;
     slot[1] = 0;
 }
@@ -112,6 +113,7 @@ __global__ void check_kernel(hmr_tensor_desc d, int64_t n, int64_t low, int64_t 
 
 template <class I>
 __global__ void slot_value_kernel(hmr_tensor_desc d, uint64_t *slot) {
+    if (blockIdx.x != 0) return;
     uint64_t p = slot[0];
     if (p == kNoPosition) return;
     slot[1] = static_cast<uint64_t>(load_index<I>(d, element_offset(d, static_cast<int64_t>(p))));
@@ -153,8 +155,8 @@ hmr_status launch_gather(hmr_context_t ctx, const char *what, Operands<3> ops, i
             using W = typename Word<decltype(w)::v>::T;
             return select(ops.d[2].dtype, IndexDtypes{}, [&](auto it) {
                 using I = typename Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((gather_kernel<W, I>), blocks_for(n), dim3(kThreads), 0, s,
-                                   ops, n, src_stride, size, wrap_negative ? 1 : 0);
+                launch(gather_kernel<W, I>, blocks_for(n), dim3(kThreads), 0, s, ops, n, src_stride,
+                       size, wrap_negative ? 1 : 0);
                 return true;
             });
         });
@@ -376,16 +378,17 @@ __device__ inline uint32_t mask_thread_count(const hmr_tensor_desc &mask, int64_
 }
 
 __global__ void mask_count_kernel(hmr_tensor_desc mask, int64_t n, uint64_t *counts) {
-    int64_t first = static_cast<int64_t>(blockIdx.x) * kMaskTile +
-                    static_cast<int64_t>(threadIdx.x) * kMaskItems;
+    int64_t tile_first = static_cast<int64_t>(blockIdx.x) * kMaskTile;
+    int64_t first = tile_first + static_cast<int64_t>(threadIdx.x) * kMaskItems;
     uint64_t total;
     (void)block_exclusive_scan<kScanThreads>(mask_thread_count(mask, n, first), total);
-    if (threadIdx.x == 0) counts[blockIdx.x] = total;
+    if (threadIdx.x == 0 && tile_first < n) counts[blockIdx.x] = total;
 }
 
 // out[d * count + k] = coordinate d of the k-th true element.
 __global__ void mask_write_kernel(hmr_tensor_desc mask, int64_t n, const uint64_t *starts,
                                   int64_t *out, int64_t count) {
+    if (static_cast<int64_t>(blockIdx.x) * kMaskTile >= n) return;
     int64_t first = static_cast<int64_t>(blockIdx.x) * kMaskTile +
                     static_cast<int64_t>(threadIdx.x) * kMaskItems;
     uint64_t total;
@@ -447,15 +450,14 @@ hmr_status hmr_index_check(hmr_context_t ctx, const hmr_tensor_desc *index, int6
         int64_t n = 0;
         if (hmr_status s = hmr::check_index_desc(*index, n)) return s;
         return hmr::launch_on(ctx, "index check", [&](hipStream_t s) {
-            hipLaunchKernelGGL(hmr::slot_init_kernel, dim3(1), dim3(1), 0, s, slot);
+            hmr::launch(hmr::slot_init_kernel, dim3(1), dim3(1), 0, s, slot);
             if (n == 0) return true;
             return hmr::select(index->dtype, hmr::IndexDtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((hmr::check_kernel<I>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, *index, n, low, high, has_exempt,
-                                   exempt, reinterpret_cast<unsigned long long *>(slot));
-                hipLaunchKernelGGL((hmr::slot_value_kernel<I>), dim3(1), dim3(1), 0, s, *index,
-                                   slot);
+                hmr::launch(hmr::check_kernel<I>, hmr::blocks_for(n), dim3(hmr::kThreads), 0, s,
+                            *index, n, low, high, has_exempt, exempt,
+                            reinterpret_cast<unsigned long long *>(slot));
+                hmr::launch(hmr::slot_value_kernel<I>, dim3(1), dim3(1), 0, s, *index, slot);
                 return true;
             });
         });
@@ -470,8 +472,7 @@ hmr_status hmr_test_index_value(hmr_context_t ctx, const hmr_tensor_desc *index,
         return hmr::launch_on(ctx, "index value", [&](hipStream_t s) {
             return hmr::select(index->dtype, hmr::IndexDtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((hmr::slot_value_kernel<I>), dim3(1), dim3(1), 0, s, *index,
-                                   slot);
+                hmr::launch(hmr::slot_value_kernel<I>, dim3(1), dim3(1), 0, s, *index, slot);
                 return true;
             });
         });
@@ -528,8 +529,8 @@ hmr_status hmr_index_positions(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "index positions", [&](hipStream_t s) {
             return hmr::select(coord->dtype, hmr::IndexDtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((hmr::positions_kernel<I>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, size, stride, first);
+                hmr::launch(hmr::positions_kernel<I>, hmr::blocks_for(n), dim3(hmr::kThreads), 0,
+                            s, ops, n, size, stride, first);
                 return true;
             });
         });
@@ -569,14 +570,12 @@ hmr_status hmr_index_overwrite(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "index_overwrite", [&](hipStream_t s) {
             return hmr::select(hmr::element_size(src->dtype), hmr::WordSizes{}, [&](auto w) {
                 using W = typename hmr::Word<decltype(w)::v>::T;
-                hipLaunchKernelGGL(hmr::zero_kernel, hmr::blocks_for(size), dim3(hmr::kThreads),
-                                   0, s, winner, size);
-                hipLaunchKernelGGL(hmr::winner_kernel, hmr::blocks_for(m), dim3(hmr::kThreads),
-                                   0, s, *positions, m,
-                                   reinterpret_cast<unsigned long long *>(winner));
-                hipLaunchKernelGGL((hmr::overwrite_kernel<W>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, out->strides[dim],
-                                   positions->offset, winner);
+                hmr::launch(hmr::zero_kernel, hmr::blocks_for(size), dim3(hmr::kThreads), 0, s,
+                            winner, size);
+                hmr::launch(hmr::winner_kernel, hmr::blocks_for(m), dim3(hmr::kThreads), 0, s,
+                            *positions, m, reinterpret_cast<unsigned long long *>(winner));
+                hmr::launch(hmr::overwrite_kernel<W>, hmr::blocks_for(n), dim3(hmr::kThreads), 0,
+                            s, ops, n, out->strides[dim], positions->offset, winner);
                 return true;
             });
         });
@@ -617,16 +616,16 @@ hmr_status hmr_index_add(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "index_add", [&](hipStream_t s) {
             bool keyed = hmr::select(index->dtype, hmr::IndexDtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((hmr::slice_keys_kernel<I>), hmr::blocks_for(m),
-                                   dim3(hmr::kThreads), 0, s, *index, m, sp.keys[0], sp.vals[0]);
+                hmr::launch(hmr::slice_keys_kernel<I>, hmr::blocks_for(m), dim3(hmr::kThreads), 0,
+                            s, *index, m, sp.keys[0], sp.vals[0]);
                 return true;
             });
             if (!keyed) return false;
             int cur = hmr::radix_sort(sp, static_cast<uint64_t>(size), s);
             return hmr::with_acc<hmr::CpuAcc>(out->dtype, hmr::AllDtypes{}, [&](auto acc) {
-                hipLaunchKernelGGL((hmr::index_add_kernel<decltype(acc)>), hmr::blocks_for(ns),
-                                   dim3(hmr::kThreads), 0, s, ops, slice, m, out->strides[dim],
-                                   src->strides[dim], sp.keys[cur], sp.vals[cur]);
+                hmr::launch(hmr::index_add_kernel<decltype(acc)>, hmr::blocks_for(ns),
+                            dim3(hmr::kThreads), 0, s, ops, slice, m, out->strides[dim],
+                            src->strides[dim], sp.keys[cur], sp.vals[cur]);
             });
         });
     });
@@ -669,17 +668,16 @@ hmr_status hmr_scatter_add(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "scatter_add", [&](hipStream_t s) {
             bool keyed = hmr::select(index->dtype, hmr::IndexDtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
-                hipLaunchKernelGGL((hmr::scatter_keys_kernel<I>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, out->offset,
-                                   out->strides[dim], sp.keys[0], sp.vals[0]);
+                hmr::launch(hmr::scatter_keys_kernel<I>, hmr::blocks_for(n), dim3(hmr::kThreads),
+                            0, s, ops, n, out->offset, out->strides[dim], sp.keys[0], sp.vals[0]);
                 return true;
             });
             if (!keyed) return false;
             int cur = hmr::radix_sort(sp, bound, s);
             return hmr::with_acc<hmr::CpuAcc>(out->dtype, hmr::AllDtypes{}, [&](auto acc) {
-                hipLaunchKernelGGL((hmr::run_add_kernel<decltype(acc)>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, sp.keys[cur], sp.vals[cur], n, *out,
-                                   src_at);
+                hmr::launch(hmr::run_add_kernel<decltype(acc)>, hmr::blocks_for(n),
+                            dim3(hmr::kThreads), 0, s, sp.keys[cur], sp.vals[cur], n, *out,
+                            src_at);
             });
         });
     });
@@ -716,13 +714,12 @@ hmr_status hmr_max_pool2d_backward(hmr_context_t ctx, const hmr_tensor_desc *out
         int64_t per_plane = grad->sizes[nd - 2] * grad->sizes[nd - 1];
         hmr::SortSpace sp = hmr::sort_space(static_cast<uint64_t *>(workspace), n);
         return hmr::launch_on(ctx, "max_pool2d_backward", [&](hipStream_t s) {
-            hipLaunchKernelGGL(hmr::pool_keys_kernel, hmr::blocks_for(n), dim3(hmr::kThreads), 0,
-                               s, *indices, n, per_plane, plane_size, sp.keys[0], sp.vals[0]);
+            hmr::launch(hmr::pool_keys_kernel, hmr::blocks_for(n), dim3(hmr::kThreads), 0, s,
+                        *indices, n, per_plane, plane_size, sp.keys[0], sp.vals[0]);
             int cur = hmr::radix_sort(sp, static_cast<uint64_t>(no), s);
             return hmr::with_acc<hmr::RoundingAcc>(out->dtype, hmr::FloatDtypes{}, [&](auto acc) {
-                hipLaunchKernelGGL((hmr::run_add_kernel<decltype(acc)>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, sp.keys[cur], sp.vals[cur], n, *out,
-                                   *grad);
+                hmr::launch(hmr::run_add_kernel<decltype(acc)>, hmr::blocks_for(n),
+                            dim3(hmr::kThreads), 0, s, sp.keys[cur], sp.vals[cur], n, *out, *grad);
             });
         });
     });
@@ -750,8 +747,8 @@ hmr_status hmr_mask_count(hmr_context_t ctx, const hmr_tensor_desc *mask, void *
         auto *counts = static_cast<uint64_t *>(workspace);
         return hmr::launch_on(ctx, "mask count", [&](hipStream_t s) {
             if (tiles > 0) {
-                hipLaunchKernelGGL(hmr::mask_count_kernel, dim3(static_cast<unsigned>(tiles)),
-                                   dim3(hmr::kScanThreads), 0, s, *mask, n, counts);
+                hmr::launch(hmr::mask_count_kernel, dim3(static_cast<unsigned>(tiles)),
+                            dim3(hmr::kScanThreads), 0, s, *mask, n, counts);
             }
             hmr::device_exclusive_scan(counts, tiles, counts + tiles, s);
             return true;
@@ -777,9 +774,8 @@ hmr_status hmr_mask_coordinates(hmr_context_t ctx, const hmr_tensor_desc *mask, 
         auto *starts = static_cast<const uint64_t *>(workspace);
         int64_t *coords = static_cast<int64_t *>(out->data) + out->offset;
         return hmr::launch_on(ctx, "mask coordinates", [&](hipStream_t s) {
-            hipLaunchKernelGGL(hmr::mask_write_kernel, dim3(static_cast<unsigned>(tiles)),
-                               dim3(hmr::kScanThreads), 0, s, *mask, n, starts, coords,
-                               out->sizes[1]);
+            hmr::launch(hmr::mask_write_kernel, dim3(static_cast<unsigned>(tiles)),
+                        dim3(hmr::kScanThreads), 0, s, *mask, n, starts, coords, out->sizes[1]);
             return true;
         });
     });

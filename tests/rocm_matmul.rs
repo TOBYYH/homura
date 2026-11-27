@@ -479,6 +479,44 @@ fn half_paths_propagate_infinities_and_nan() {
     }
 }
 
+/// The NN paths of any shape read whole tiles along K too: B's rows past K must count as zero
+/// however large its leading dimension, A's columns past K as zero whatever lies after them. With
+/// K = 2 and B's rows 2^27 elements apart, the byte offset of B's row 16 is 2^32 and wraps onto
+/// row 0 (row 17 onto row 1). A (17 x 2, compact) has +Inf at element 20, which the columns past
+/// K of rows 0-10 reach (a K tile is 32 wide), and B has -Inf at column 5. A kernel that zeroes
+/// only one of the two gives NaN (an infinity times zero).
+#[test]
+fn nn_rows_past_k_count_as_zero_with_any_leading_dimension() {
+    let (m, k, n, ld) = (17usize, 2usize, 17usize, 1usize << 27);
+    for dtype in [DType::F16, DType::BF16] {
+        homura::manual_seed(73);
+        let nonzero = |rows: usize, cols: usize, at: usize, inf: f32| {
+            let s = homura::randint(0, 2, [rows * cols]).to(DType::F32) * 2.0 - 1.0;
+            let mut v = (homura::randint(1, 9, [rows * cols]).to(DType::F32) * s).to_vec::<f32>();
+            v[at] = inf;
+            Tensor::from_slice(&v, [rows, cols]).to(dtype)
+        };
+        let a = nonzero(m, k, 20, f32::INFINITY);
+        let b = nonzero(k, n, 5, f32::NEG_INFINITY);
+        let flat = homura::zeros_with([ld + n], (dtype, GPU));
+        for r in 0..k {
+            flat.narrow(0, (r * ld) as i64, n)
+                .copy_(&b.select(0, r as i64));
+        }
+        let bg = flat.unfold(0, n, ld);
+        assert_eq!(bg.shape(), b.shape());
+        let ag = a.to(GPU);
+        let want = a.matmul(&b);
+        for path in [-1, 14, 20] {
+            let got = {
+                let _f = force(path);
+                ag.matmul(&bg)
+            };
+            assert_bitwise(&got, &want, &format!("{dtype} path {path}"));
+        }
+    }
+}
+
 /// The TN paths of any shape read whole tiles along K; the rows of A and B past K must count as
 /// zero however large the leading dimension. With K = 2 and rows 2^27 elements apart (each factor
 /// 256 MiB), the byte offset of row 16 is 2^32 and wraps onto row 0 (row 17 onto row 1): a read
@@ -743,9 +781,20 @@ fn gradients_of_a_linear_without_bias_are_within_the_gemm_class() {
 }
 
 /// The products of the logging test: two of one description (logged once), one of another, and
-/// one folded by the library.
+/// one folded by the library. Inputs are generated locally from `rocm::Words` rather than the
+/// process-global RNG so parallel tests in the parent process cannot race on `manual_seed`.
 fn logged_products() -> Vec<Tensor> {
-    let v = moderate(DType::F32);
+    let det = |n: usize, seed: u64, dtype: DType| {
+        let mut w = rocm::Words::new(seed);
+        let data: Vec<f32> = (0..n)
+            .map(|_| {
+                let u = ((w.next() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+                (u * 2.0 - 1.0) * 3.0
+            })
+            .collect();
+        Tensor::from_slice(&data, [n]).to(dtype)
+    };
+    let v = |n: usize, seed: u64| det(n, seed, DType::F32);
     let x = v(65 * 33, 31).reshape([65, 33]).to(GPU);
     let y = v(33 * 70, 32).reshape([33, 70]).to(GPU);
     let c = v(70, 33).to(GPU);
@@ -753,7 +802,7 @@ fn logged_products() -> Vec<Tensor> {
     let s = v(4 * 33, 34).reshape([4, 1, 33]).to(GPU);
     // Half precision: the edge kernel, the narrow NT kernel, split-K in one launch (the slices
     // summed in slice order whichever block finishes last) and staggered K starts.
-    let h = |n: usize, seed: u64, dtype: DType| moderate(dtype)(n, seed).to(GPU);
+    let h = |n: usize, seed: u64, dtype: DType| det(n, seed, dtype).to(GPU);
     let xh = x.to(DType::F16);
     let w32 = h(32 * 256, 35, DType::BF16)
         .reshape([32, 256])
@@ -766,11 +815,23 @@ fn logged_products() -> Vec<Tensor> {
         h(128 * 512, 38, DType::BF16).reshape([128, 512]),
         h(512 * 256, 39, DType::BF16).reshape([512, 256]),
     );
+    // S9v2 F32 paths (M4 step 5d, R175): non-split-K (NN/NT/TN) and split-K (pws4).
+    let s9_a = v(128 * 64, 41).reshape([128, 64]).to(GPU);
+    let s9_b = v(64 * 128, 42).reshape([64, 128]).to(GPU);
+    let s9_bt = v(128 * 64, 43).reshape([128, 64]).to(GPU).transpose(0, 1);
+    let s9_at = v(64 * 256, 44).reshape([64, 256]).to(GPU).transpose(0, 1);
+    let s9_b256 = v(64 * 256, 45).reshape([64, 256]).to(GPU);
+    let s9_sk_a = v(128 * 4096, 46).reshape([128, 4096]).to(GPU);
+    let s9_sk_b = v(4096 * 256, 47).reshape([4096, 256]).to(GPU);
     vec![
         x.matmul(&y),
         x.matmul(&y),
         c.addmm(&x, &y, 0.5, 2.0),
         s.matmul(&y),
+        s9_a.matmul(&s9_b),
+        s9_a.matmul(&s9_bt),
+        s9_at.matmul(&s9_b256),
+        s9_sk_a.matmul(&s9_sk_b),
         xh.matmul(&y.to(DType::F16)),
         h(16 * 256, 40, DType::BF16).reshape([16, 256]).matmul(&w32),
         r1.matmul(&b1),
@@ -810,6 +871,10 @@ fn the_choice_is_logged_once_and_the_same_in_another_process() {
             "homura: gemm f32 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=0 -> s08a_s7a5_unal",
             "homura: gemm f32 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=1 -> s08a_s7a5_unal",
             "homura: gemm f32 NN batch=1 m=4 n=70 k=33 sum_batches=0 scaled=0 -> s08a_s7a5_unal",
+            "homura: gemm f32 NN batch=1 m=128 n=128 k=64 sum_batches=0 scaled=0 -> s09v2_ph_bxs_nn",
+            "homura: gemm f32 NT batch=1 m=128 n=128 k=64 sum_batches=0 scaled=0 -> s09v2_ph_bxs_nt",
+            "homura: gemm f32 TN batch=1 m=256 n=256 k=64 sum_batches=0 scaled=0 -> s09v2_ph_b_tn",
+            "homura: gemm f32 NN batch=1 m=128 n=256 k=4096 sum_batches=0 scaled=0 -> s09v2_pws4_bxs_nn",
             "homura: gemm f16 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=0 -> h06c_4a",
             "homura: gemm bf16 NT batch=1 m=16 n=32 k=256 sum_batches=0 scaled=0 -> h06ntw32",
             "homura: gemm f16 NN batch=1 m=1 n=4096 k=4096 sum_batches=0 scaled=0 -> h06w1_narrow",
@@ -927,7 +992,7 @@ impl Drop for Forced {
 
 /// The S series' paths (`HMR_GEMM_*` in csrc/homura_rocm.h), the layout they take and whether
 /// they are the M <= 16 kernels.
-const S_PATHS: [(i32, &str, &str, bool); 10] = [
+const S_PATHS: [(i32, &str, &str, bool); 19] = [
     (1, "s08a_s7a5_unal", "NN", false),
     (2, "s07g_bk16", "NN", false),
     (3, "s08c_narrow_t256", "NN", true),
@@ -938,6 +1003,28 @@ const S_PATHS: [(i32, &str, &str, bool); 10] = [
     (8, "s08b_s7g1_nt", "NT", false),
     (9, "s08b_s7g1_tn", "TN", false),
     (10, "s08b_narrow_tn", "TN", true),
+    (32, "s09v2_pw_bxs_nn", "NN", false),
+    (33, "s09v2_ph_bxs_nn", "NN", false),
+    (34, "s09v2_pws4_bxs_nn", "NN", false),
+    (35, "s09v2_pw_bxs_nt", "NT", false),
+    (36, "s09v2_ph_bxs_nt", "NT", false),
+    (37, "s09v2_pws4_bxs_nt", "NT", false),
+    (38, "s09v2_p_b_tn", "TN", false),
+    (39, "s09v2_ph_b_tn", "TN", false),
+    (40, "s09v2_pws4_b_tn", "TN", false),
+];
+
+/// The S9v2 paths (`M4 step 5d`) and their layouts.
+const S9_PATHS: [(i32, &str, &str); 9] = [
+    (32, "s09v2_pw_bxs_nn", "NN"),
+    (33, "s09v2_ph_bxs_nn", "NN"),
+    (34, "s09v2_pws4_bxs_nn", "NN"),
+    (35, "s09v2_pw_bxs_nt", "NT"),
+    (36, "s09v2_ph_bxs_nt", "NT"),
+    (37, "s09v2_pws4_bxs_nt", "NT"),
+    (38, "s09v2_p_b_tn", "TN"),
+    (39, "s09v2_ph_b_tn", "TN"),
+    (40, "s09v2_pws4_b_tn", "TN"),
 ];
 
 /// (M, K, N) for the 128 x 128 tile paths: partial tiles, k not a multiple of 16 or 32 (an odd k
@@ -977,7 +1064,7 @@ fn every_path_matches_the_cpu() {
             // The 128-tile shape is there for the split-K paths' single slice; the CPU's
             // reference is slow, so it is checked once, without the writeback entries.
             let big = m * n >= 1 << 20;
-            let split_k = name.contains("splitk");
+            let split_k = name.contains("splitk") || name.contains("pws4");
             if big && !split_k {
                 continue;
             }
@@ -1205,7 +1292,7 @@ fn the_writeback_rounds_each_step() {
         &cpu,
         "rule-chosen path",
     );
-    for path in [0, 1, 2, 3, 4] {
+    for path in [0, 1, 2, 3, 4, 32, 33, 34] {
         let _f = force(path);
         assert_same(
             &cg.addmm(&og, &og, e as f64, alpha),
@@ -1534,4 +1621,223 @@ fn gradients_of_addr_are_within_the_gemm_class() {
     check_gemm(&gg[0].to(GPU), &gc[0], &dc_abs, 33, "addr dc");
     check_gemm(&gg[1].to(GPU), &gc[1], &dx_abs, 70, "addr dx");
     check_gemm(&gg[2].to(GPU), &gc[2], &dy_abs, 33, "addr dy");
+}
+
+/// S9v2 edge semantics (M4 step 5d):
+/// - `k_guard` for exact-multiple K (16, 32) with non-multiple-of-4 M/N;
+/// - split-K dynamic slice counts across K = 1, 15, 16, 17, 32, 48, 64, 65, 80 (no zero-length
+///   slices even at K = 65 where per = 32 leaves 3 slices);
+/// - broadcast factors (lda == 0 or ldb == 0) falling back safely from raw buffer loads to 64-bit
+///   scalar staging;
+/// - NaN/Inf in leading-dimension padding ignored across all 9 paths, and Inf/NaN values in valid
+///   positions propagated as on the CPU;
+/// - `reduce_slices_v4` matching `reduce_slices` bit-for-bit on `-0.0f` and falling back on scaled
+///   writeback.
+#[test]
+fn s9v2_edge_semantics_match_the_cpu() {
+    let small = |len: usize, seed: u64| {
+        homura::manual_seed(seed);
+        homura::randint(-8, 9, [len]).to(DType::F32)
+    };
+
+    // 1. K-tail, k_guard (K = 16/32 with odd M/N), and split-K slice counts (incl. K = 1, 2, 15, 17, 65).
+    for (path, name, layout) in S9_PATHS {
+        for shape in [
+            [129, 1, 129],
+            [129, 2, 129],
+            [129, 15, 129],
+            [129, 16, 129],
+            [129, 17, 129],
+            [131, 32, 130],
+            [128, 48, 256],
+            [129, 65, 257],
+            [257, 80, 131],
+        ] {
+            // With K == 1, `layout_of` treats any stride along K as NN (`d.k <= 1`).
+            if shape[1] == 1 && layout != "NN" {
+                continue;
+            }
+            let [(xc, xg), (yc, yg)] = factors(shape, 1, layout, &small);
+            let got = {
+                let _f = force(path);
+                xg.matmul(&yg)
+            };
+            assert_same(&got, &xc.matmul(&yc), &format!("{name} {shape:?}"));
+        }
+    }
+
+    // 2. Broadcast factors (lda == 0 and/or ldb == 0): `s9_can_buf` must fall back to scalar loads
+    //    instead of building a 0-byte buffer resource that silently returns zeros.
+    for (path, name, layout) in S9_PATHS {
+        let (m, k, n) = (129usize, 64usize, 131usize);
+        let a_row = small(if layout == "TN" { m } else { k }, 71);
+        let b_row = small(if layout == "NT" { k } else { n }, 72);
+        let make_bcast = |vec: &Tensor, rows: usize, cols: usize, transposed: bool| {
+            let expanded = vec.reshape([1, cols]).expand([rows, cols]);
+            if transposed {
+                expanded.transpose(0, 1)
+            } else {
+                expanded
+            }
+        };
+        let (ta, tb) = (layout == "TN", layout == "NT");
+        let ac = make_bcast(&a_row, if ta { k } else { m }, if ta { m } else { k }, ta);
+        let bc = make_bcast(&b_row, if tb { n } else { k }, if tb { k } else { n }, tb);
+        let ag = make_bcast(
+            &a_row.to(GPU),
+            if ta { k } else { m },
+            if ta { m } else { k },
+            ta,
+        );
+        let bg = make_bcast(
+            &b_row.to(GPU),
+            if tb { n } else { k },
+            if tb { k } else { n },
+            tb,
+        );
+        let got = {
+            let _f = force(path);
+            ag.matmul(&bg)
+        };
+        assert_same(&got, &ac.matmul(&bc), &format!("{name} broadcast ld=0"));
+    }
+
+    // 3. NaN/Inf in leading-dimension padding must not leak into results.
+    for (path, name, layout) in S9_PATHS {
+        let (ta, tb) = (layout == "TN", layout == "NT");
+        for [m, k, n] in [[129, 16, 129], [131, 65, 257]] {
+            for inf in [false, true] {
+                let (xc, xg) = padded(m, k, ta, DType::F32, 81, inf);
+                let (yc, yg) = padded(k, n, tb, DType::F32, 82, inf);
+                let got = {
+                    let _f = force(path);
+                    xg.matmul(&yg)
+                };
+                assert_same(
+                    &got,
+                    &xc.matmul(&yc),
+                    &format!("{name} padded [{m},{k},{n}] inf {inf}"),
+                );
+            }
+        }
+    }
+
+    // 4. Inf and NaN in valid elements propagate identically to the CPU (including non-multiple
+    //    sizes and split-K slices).
+    for (path, name, layout) in S9_PATHS {
+        let (m, k, n) = (129usize, 65usize, 131usize);
+        let mut a = small(m * k, 83).to_vec::<f32>();
+        let mut b = small(k * n, 84).to_vec::<f32>();
+        // Last K step: column of 1s in A against +Inf / -Inf in B -> columns of ±Inf.
+        for i in 0..m {
+            a[i * k + (k - 1)] = 1.0;
+        }
+        b[(k - 1) * n] = f32::INFINITY;
+        b[(k - 1) * n + (n - 1)] = f32::NEG_INFINITY;
+        // Last row of A carries NaN; first K step has 0 * Inf -> NaN in column 1.
+        a[(m - 1) * k] = f32::NAN;
+        a[0] = 0.0;
+        b[1] = f32::INFINITY;
+        let ac_base = Tensor::from_slice(&a, [m, k]);
+        let bc_base = Tensor::from_slice(&b, [k, n]);
+        let ac = if layout == "TN" {
+            ac_base.transpose(0, 1).contiguous().transpose(0, 1)
+        } else {
+            ac_base
+        };
+        let bc = if layout == "NT" {
+            bc_base.transpose(0, 1).contiguous().transpose(0, 1)
+        } else {
+            bc_base
+        };
+        let ag = if layout == "TN" {
+            ac.transpose(0, 1).to(GPU).transpose(0, 1)
+        } else {
+            ac.to(GPU)
+        };
+        let bg = if layout == "NT" {
+            bc.transpose(0, 1).to(GPU).transpose(0, 1)
+        } else {
+            bc.to(GPU)
+        };
+        let got = {
+            let _f = force(path);
+            ag.matmul(&bg)
+        };
+        assert_same(&got, &ac.matmul(&bc), &format!("{name} inf/nan"));
+    }
+
+    // 5. Split-K `reduce_slices_v4`: `-0.0f` sign bit matches `reduce_slices`, and scaled
+    //    writeback (`addmm`) falls back on both full-tile non-split-K (`s9_fast_out`) and split-K
+    //    (`s9_can_reduce_v4`). Using `-1e-30f * 1e-30f` makes every FMA slice underflow to `-0.0f`,
+    //    so only initializing the reduction sum to `+0.0f` produces `+0.0f` (0x0000_0000) matching
+    //    `reduce_slices` (exercised with `out_strides[1] != N` via a wider padded target, or odd
+    //    `M * N` = 129 * 255).
+    let neg_sub_a = Tensor::from_slice(&vec![-1e-30f32; 128 * 64], [128, 64]);
+    let pos_sub_b = Tensor::from_slice(&vec![1e-30f32; 64 * 256], [64, 256]);
+    let neg_sub_odd_a = Tensor::from_slice(&vec![-1e-30f32; 129 * 64], [129, 64]);
+    let pos_sub_odd_b = Tensor::from_slice(&vec![1e-30f32; 64 * 255], [64, 255]);
+    for (path, name, layout) in [
+        (34, "s09v2_pws4_bxs_nn", "NN"),
+        (37, "s09v2_pws4_bxs_nt", "NT"),
+        (40, "s09v2_pws4_b_tn", "TN"),
+    ] {
+        let make_gpu = |a: &Tensor, b: &Tensor, m: usize, k: usize, n: usize| {
+            let ag = if layout == "TN" {
+                a.reshape([k, m]).to(GPU).transpose(0, 1)
+            } else {
+                a.to(GPU)
+            };
+            let bg = if layout == "NT" {
+                b.reshape([n, k]).to(GPU).transpose(0, 1)
+            } else {
+                b.to(GPU)
+            };
+            (ag, bg)
+        };
+        let (ag, bg) = make_gpu(&neg_sub_a, &pos_sub_b, 128, 64, 256);
+        let (oag, obg) = make_gpu(&neg_sub_odd_a, &pos_sub_odd_b, 129, 64, 255);
+        let (got_v4, got_scalar) = {
+            let _f = force(path);
+            (ag.matmul(&bg), oag.matmul(&obg))
+        };
+        assert_eq!(
+            got_scalar.to(Device::Cpu).to_vec::<f32>()[0].to_bits(),
+            0u32,
+            "{name} scalar reduce_slices +0.0f sign"
+        );
+        assert!(
+            got_v4
+                .to(Device::Cpu)
+                .to_vec::<f32>()
+                .iter()
+                .all(|x| x.to_bits() == 0u32),
+            "{name} reduce_slices_v4 +0.0f sign must match reduce_slices"
+        );
+    }
+    // Full-tile (256x64x256 covers 128x256, 128x128, and 256x128 tiles) scaled `addmm` across all
+    // 9 S9v2 paths exercises `!d.scaled` in both `s9_fast_out` and `s9_can_reduce_v4`.
+    let bias256 = small(256, 91).reshape([256]);
+    let ones_a = homura::ones([256, 64]);
+    let ones_b = homura::ones([64, 256]);
+    for (path, name, layout) in S9_PATHS {
+        let (oa, oag) = if layout == "TN" {
+            let base = ones_a.reshape([64, 256]);
+            (base.transpose(0, 1), base.to(GPU).transpose(0, 1))
+        } else {
+            (ones_a.clone(), ones_a.to(GPU))
+        };
+        let (ob, obg) = if layout == "NT" {
+            let base = ones_b.reshape([256, 64]);
+            (base.transpose(0, 1), base.to(GPU).transpose(0, 1))
+        } else {
+            (ones_b.clone(), ones_b.to(GPU))
+        };
+        let want_s = bias256.addmm(&oa, &ob, 2.0, 0.5);
+        let got_s = {
+            let _f = force(path);
+            bias256.to(GPU).addmm(&oag, &obg, 2.0, 0.5)
+        };
+        assert_same(&got_s, &want_s, &format!("{name} full-tile scaled addmm"));
+    }
 }

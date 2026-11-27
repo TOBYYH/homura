@@ -1,5 +1,6 @@
 /target
 /DESIGN*
+/REVIEW.md
 /review
 __pycache__
 /rocm-exp

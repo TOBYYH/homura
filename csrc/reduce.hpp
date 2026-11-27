@@ -178,6 +178,7 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a, Op op, S
     int lane = threadIdx.x % G;
     int slot = threadIdx.x / G;
     int64_t c = blockIdx.y;
+    if (c >= p.splits) return;
     int64_t j0 = c * p.chunk;
     int64_t j1 = j0 + p.chunk < p.nred ? j0 + p.chunk : p.nred;
     for (int64_t tile = blockIdx.x; tile * P < p.nout; tile += gridDim.x) {
@@ -237,12 +238,10 @@ void launch_reduce(const ReduceArgs &a, const Op &op, const Sink &sink, hipStrea
     if (p.nout == 0) return;
     with_group(p.group, [&](auto g) {
         constexpr int G = decltype(g)::v;
-        hipLaunchKernelGGL((reduce_kernel<G, Op, Sink>), plan_grid(p, G), dim3(kThreads), 0, s, a,
-                           op, sink);
+        launch(reduce_kernel<G, Op, Sink>, plan_grid(p, G), dim3(kThreads), 0, s, a, op, sink);
     });
     if (p.splits > 1) {
-        hipLaunchKernelGGL((combine_kernel<Op, Sink>), blocks_for(p.nout), dim3(kThreads), 0, s, a,
-                           op, sink);
+        launch(combine_kernel<Op, Sink>, blocks_for(p.nout), dim3(kThreads), 0, s, a, op, sink);
     }
 }
 
@@ -374,6 +373,7 @@ struct SquaredDeviations {
 // sum of squares.
 template <int G, int DT, class Sink>
 __global__ void __launch_bounds__(kThreads) deviations_kernel(ReduceArgs a, Sink sink) {
+    if (blockIdx.y != 0) return;
     constexpr int P = kThreads / G;
     const ReducePlan &p = a.plan;
     int lane = threadIdx.x % G;
@@ -402,8 +402,7 @@ void launch_deviations(const ReduceArgs &a, const Sink &sink, double *means, hip
     if (p.splits == 1) {
         with_group(p.group, [&](auto g) {
             constexpr int G = decltype(g)::v;
-            hipLaunchKernelGGL((deviations_kernel<G, DT, Sink>), plan_grid(p, G), dim3(kThreads),
-                               0, s, a, sink);
+            launch(deviations_kernel<G, DT, Sink>, plan_grid(p, G), dim3(kThreads), 0, s, a, sink);
         });
     } else {
         launch_reduce(a, FloatFold<DT, false>{}, MeanSink{means}, s);

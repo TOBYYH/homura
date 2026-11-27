@@ -355,8 +355,8 @@ void launch_softmax(SoftmaxPlan p, const Operands<2> &rows, int64_t n, int64_t s
         p.rows.partials = ws + 2 * softmax_rows_bytes(p);
         launch_reduce(p.rows, RowMax<DT>{}, F64Sink{maxs}, s);
         launch_reduce(p.rows, RowExpSum<DT>{maxs}, F64Sink{sums}, s);
-        hipLaunchKernelGGL((softmax_normalize_kernel<DT, LOG>), blocks_for(p.nrows * n),
-                           dim3(kThreads), 0, s, rows, p.nrows, n, so, si, maxs, sums);
+        launch(softmax_normalize_kernel<DT, LOG>, blocks_for(p.nrows * n), dim3(kThreads), 0, s,
+               rows, p.nrows, n, so, si, maxs, sums);
         return;
     }
     with_group(p.group, [&](auto g) {
@@ -365,8 +365,8 @@ void launch_softmax(SoftmaxPlan p, const Operands<2> &rows, int64_t n, int64_t s
         dim3 grid(static_cast<unsigned>(tiles < kMaxBlocks ? tiles : kMaxBlocks));
         auto run = [&](auto c) {
             constexpr int C = decltype(c)::v;
-            hipLaunchKernelGGL((softmax_kernel<DT, G, C, LOG>), grid, dim3(kThreads), 0, s, rows,
-                               p.nrows, n, so, si);
+            launch(softmax_kernel<DT, G, C, LOG>, grid, dim3(kThreads), 0, s, rows, p.nrows, n, so,
+                   si);
         };
         switch (p.cache) {
             case 1: run(Tag<1>{}); break;
@@ -598,9 +598,8 @@ hmr_status hmr_exclusive_cumprod(hmr_context_t ctx, const hmr_tensor_desc *out_l
             if (out_lines->dtype != src_lines->dtype) return false;
             return hmr::select(out_lines->dtype, hmr::FloatDtypes{}, [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hipLaunchKernelGGL((hmr::cumprod_kernel<DT>), hmr::blocks_for(nlines),
-                                   dim3(hmr::kThreads), 0, s, lines, nlines, n, out_stride,
-                                   src_stride, reverse != 0);
+                hmr::launch(hmr::cumprod_kernel<DT>, hmr::blocks_for(nlines), dim3(hmr::kThreads),
+                            0, s, lines, nlines, n, out_stride, src_stride, reverse != 0);
                 return true;
             });
         });

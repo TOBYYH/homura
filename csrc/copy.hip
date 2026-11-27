@@ -75,11 +75,10 @@ void launch_copy(const hmr_tensor_desc &dst, const hmr_tensor_desc &src, int64_t
     if (is_flat(dst) && (is_flat(src) || uniform)) {
         auto *out = static_cast<typename Elem<D>::T *>(dst.data) + dst.offset;
         const auto *in = static_cast<const typename Elem<S>::T *>(src.data) + src.offset;
-        hipLaunchKernelGGL((copy_flat_kernel<D, S>), blocks_for(n), dim3(kThreads), 0, stream, out,
-                           in, n, uniform);
+        launch(copy_flat_kernel<D, S>, blocks_for(n), dim3(kThreads), 0, stream, out, in, n,
+               uniform);
     } else {
-        hipLaunchKernelGGL((copy_kernel<D, S>), blocks_for(n), dim3(kThreads), 0, stream, dst, src,
-                           n);
+        launch(copy_kernel<D, S>, blocks_for(n), dim3(kThreads), 0, stream, dst, src, n);
     }
 }
 
@@ -120,7 +119,7 @@ template <class T>
 void launch_fill(const hmr_tensor_desc &dst, uint64_t bits, int64_t n, hipStream_t stream) {
     T value;
     __builtin_memcpy(&value, &bits, sizeof value);
-    hipLaunchKernelGGL((fill_kernel<T>), blocks_for(n), dim3(kThreads), 0, stream, dst, value, n);
+    launch(fill_kernel<T>, blocks_for(n), dim3(kThreads), 0, stream, dst, value, n);
 }
 
 }  // namespace

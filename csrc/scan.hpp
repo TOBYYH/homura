@@ -42,6 +42,7 @@ __device__ inline uint64_t block_exclusive_scan(uint64_t v, uint64_t &total) {
 // counts, and their sum in *total.
 __global__ void scan_counts_kernel(const uint64_t *counts, uint64_t *starts, int64_t n,
                                    uint64_t *total) {
+    if (blockIdx.x != 0) return;
     uint64_t carry = 0;
     for (int64_t base = 0; base < n; base += kScanThreads) {
         int64_t i = base + threadIdx.x;
@@ -64,6 +65,7 @@ inline int64_t scan_aux_words(int64_t n) { return 2 * scan_chunks(n) + 1; }
 
 // Each block scans one chunk of kChunk counts in place (exclusive, from 0) and stores its total.
 __global__ void scan_chunks_kernel(uint64_t *v, int64_t n, uint64_t *totals) {
+    if (static_cast<int64_t>(blockIdx.x) * kChunk >= n) return;
     int64_t base = static_cast<int64_t>(blockIdx.x) * kChunk +
                    static_cast<int64_t>(threadIdx.x) * kChunkItems;
     uint64_t x[kChunkItems];
@@ -96,17 +98,15 @@ inline void device_exclusive_scan(uint64_t *v, int64_t n, uint64_t *aux, hipStre
     int64_t chunks = scan_chunks(n);
     uint64_t *totals = aux, *starts = aux + chunks, *total = aux + 2 * chunks;
     if (n == 0) {
-        hipLaunchKernelGGL(scan_counts_kernel, dim3(1), dim3(kScanThreads), 0, s, totals, starts,
-                           int64_t{0}, total);
+        launch(scan_counts_kernel, dim3(1), dim3(kScanThreads), 0, s, totals, starts, int64_t{0},
+               total);
         return;
     }
-    hipLaunchKernelGGL(scan_chunks_kernel, dim3(static_cast<unsigned>(chunks)),
-                       dim3(kScanThreads), 0, s, v, n, totals);
-    hipLaunchKernelGGL(scan_counts_kernel, dim3(1), dim3(kScanThreads), 0, s, totals, starts,
-                       chunks, total);
+    launch(scan_chunks_kernel, dim3(static_cast<unsigned>(chunks)), dim3(kScanThreads), 0, s, v, n,
+           totals);
+    launch(scan_counts_kernel, dim3(1), dim3(kScanThreads), 0, s, totals, starts, chunks, total);
     if (chunks > 1) {
-        hipLaunchKernelGGL(add_chunk_starts_kernel, blocks_for(n), dim3(kThreads), 0, s, v, n,
-                           starts);
+        launch(add_chunk_starts_kernel, blocks_for(n), dim3(kThreads), 0, s, v, n, starts);
     }
 }
 

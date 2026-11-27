@@ -1753,31 +1753,87 @@ fn sized_desc(layout: i32, [batch, m, k, n]: [i64; 4]) -> ffi::hmr_gemm_desc {
     d
 }
 
-/// The selection rules: rocm-exp's measured preferences (LOG.md, the S series' configuration
-/// table) where the S paths take the description, the generic path otherwise.
+/// The selection rules: rocm-exp's measured preferences (LOG.md, the S and V2 S9v2 configuration
+/// tables) where the S paths take the description, the generic path otherwise.
 #[test]
 fn gemm_selection_follows_the_measured_rules() {
     use ffi::*;
     let (nn, nt, tn) = (HMR_GEMM_NN, HMR_GEMM_NT, HMR_GEMM_TN);
     let cases = [
-        // NN: M <= 16 narrow; else S8a-1, split-K with a long k and 16 < M <= 128 (S7g-1, which
-        // rocm-exp chose for 16 < M <= 128 and 8192^3, is slower in this build: step 5a item 5).
+        // NN: M >= 128, N >= 128, K >= 64 take S9v2 (M4 step 5d, rocm-exp V2); smaller shapes keep
+        // S8/S7 (M <= 16 narrow, 16 < M < 128 or K < 64 or N < 128 tile / split-K).
         (nn, [1, 1, 4096, 4096], HMR_GEMM_S08C_NARROW_T256),
         (nn, [1, 16, 11008, 4096], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 128, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 128, 11008, 4096], HMR_GEMM_S08C_SPLITK_T128),
-        (nn, [1, 1000, 1000, 1000], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 4096, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 8192, 8192, 8192], HMR_GEMM_S08A_S7A5_UNAL),
-        // Batches: no split-K (measured with one batch only).
+        (nn, [1, 127, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 127, 11008, 4096], HMR_GEMM_S08C_SPLITK_T128),
+        (nn, [1, 128, 63, 4096], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 128, 4096, 127], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 128, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 128, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 128, 4095, 4096], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 128, 4096, 4097], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 128, 4096, 6144], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 128, 4096, 6145], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 128, 4096, 11008], HMR_GEMM_S09V2_PH_BXS_NN),
+        // Single-wave (<= 32 128x128 blocks) NN with N % 4 != 0 keeps s08a_s7a5_unal for short
+        // K < 192 (R172); above 32 blocks, s08a spills to a second wave while ph stays faster.
+        (nn, [1, 128, 64, 129], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 128, 64, 132], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 128, 191, 255], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 128, 192, 255], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 512, 64, 1023], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 129, 64, 2049], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 385, 64, 1791], HMR_GEMM_S09V2_PH_BXS_NN),
+        // Wave-quantization selection between ph and pw (round 147, R176):
+        // - <= 32 wide blocks (e.g. 1024^3, 129x4096, 4096x256, 385x2048) prefer ph;
+        // - tail-wave shapes where ph saves > 4% wave steps (385x2049, 385x3072, 6144x256)
+        //   prefer ph; equal-wave shapes (385x3073, 6272x256, 2048^3) and large squares where
+        //   the saving is <= 4% (4097^3, 8193^3, 100352x256) take pw.
+        (nn, [1, 1024, 64, 1023], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 1024, 1024, 1024], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 129, 4096, 4096], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 385, 256, 2048], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 385, 256, 2049], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 385, 256, 3072], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 385, 256, 3073], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 25088, 1152, 128], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 25088, 1152, 255], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 6144, 64, 256], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 6272, 2304, 256], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 100352, 64, 256], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 1568, 4608, 512], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 3968, 64, 256], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 4096, 64, 256], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 1000, 1000, 1000], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [1, 2048, 2048, 2048], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 4096, 4096, 4096], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 4097, 4097, 4097], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 8192, 8192, 8192], HMR_GEMM_S09V2_PW_BXS_NN),
+        (nn, [1, 8193, 8193, 8193], HMR_GEMM_S09V2_PW_BXS_NN),
+        // Batches: no split-K (measured with one batch only); total grid blocks = tiles * batch.
         (nn, [2, 1, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [2, 128, 11008, 4096], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [2, 127, 11008, 4096], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [2, 128, 11008, 4096], HMR_GEMM_S09V2_PH_BXS_NN),
+        (nn, [2, 1024, 1024, 1024], HMR_GEMM_S09V2_PW_BXS_NN),
         // NT.
         (nt, [1, 1, 4096, 4096], HMR_GEMM_S08B_NARROW_NT),
         (nt, [3, 16, 4096, 11008], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 128, 11008, 4096], HMR_GEMM_S08B_SPLITK_NT_T128),
-        (nt, [1, 128, 4096, 4096], HMR_GEMM_S08B_S7G1_NT),
-        (nt, [1, 1024, 1024, 1024], HMR_GEMM_S08B_S8A1_NT),
+        (nt, [1, 127, 11008, 4096], HMR_GEMM_S08B_SPLITK_NT_T128),
+        (nt, [1, 127, 4096, 4096], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [1, 128, 63, 4096], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [1, 128, 4096, 127], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [1, 128, 4096, 4096], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [1, 128, 4097, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
+        (nt, [1, 128, 4097, 6144], HMR_GEMM_S09V2_PWS4_BXS_NT),
+        (nt, [1, 128, 4097, 6145], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [1, 128, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
+        (nt, [1, 128, 4096, 11008], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [2, 128, 11008, 4096], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [1, 385, 256, 2049], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [1, 385, 256, 3073], HMR_GEMM_S09V2_PW_BXS_NT),
+        (nt, [1, 1024, 1024, 1024], HMR_GEMM_S09V2_PH_BXS_NT),
+        (nt, [1, 2048, 2048, 2048], HMR_GEMM_S09V2_PW_BXS_NT),
+        (nt, [1, 4097, 4097, 4097], HMR_GEMM_S09V2_PW_BXS_NT),
         // The narrow paths need k >= 32 M (NN) or 16 M (TN); NT needs the bound of its table for
         // the r rows of its instance (M rounded up to a power of two) and n < 4096, < 8192 or
         // larger (round 138, R161); below, the layout's tile path.
@@ -1822,12 +1878,35 @@ fn gemm_selection_follows_the_measured_rules() {
         // TN.
         (tn, [1, 16, 4096, 4096], HMR_GEMM_S08B_NARROW_TN),
         (tn, [2, 16, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
-        (tn, [1, 128, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
-        (tn, [1, 2048, 2048, 2048], HMR_GEMM_S08B_S7G1_TN),
-        // TT and sizes past the S series' int range: the generic path.
+        (tn, [1, 127, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 128, 63, 4096], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 128, 4096, 127], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 128, 4095, 4096], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 128, 4096, 4096], HMR_GEMM_S09V2_PWS4_B_TN),
+        (tn, [1, 128, 4096, 6144], HMR_GEMM_S09V2_PWS4_B_TN),
+        (tn, [1, 128, 4096, 6145], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 128, 11008, 4096], HMR_GEMM_S09V2_PWS4_B_TN),
+        (tn, [1, 128, 4096, 11008], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [2, 128, 11008, 4096], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 255, 64, 4096], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 255, 64, 8192], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 256, 64, 3968], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 256, 64, 4096], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 256, 64, 6144], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 256, 64, 6272], HMR_GEMM_S09V2_P_B_TN),
+        (tn, [1, 256, 64, 8192], HMR_GEMM_S09V2_P_B_TN),
+        (tn, [1, 385, 256, 2049], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 385, 256, 3073], HMR_GEMM_S09V2_P_B_TN),
+        (tn, [1, 1024, 1024, 1024], HMR_GEMM_S09V2_PH_B_TN),
+        (tn, [1, 2048, 2048, 2048], HMR_GEMM_S09V2_P_B_TN),
+        (tn, [1, 4097, 4097, 4097], HMR_GEMM_S09V2_P_B_TN),
+        // TT and sizes past the S series' int / grid range: the generic path.
         (HMR_GEMM_TT, [1, 64, 64, 64], HMR_GEMM_GENERIC),
         (nn, [1, 1 << 31, 1, 1], HMR_GEMM_GENERIC),
         (nn, [1, 1, 1 << 31, 1], HMR_GEMM_GENERIC),
+        (nn, [1, 65536 * 128, 64, 256], HMR_GEMM_GENERIC),
+        (tn, [1, 65535 * 256, 64, 128], HMR_GEMM_S09V2_P_B_TN),
+        (tn, [1, 65536 * 256, 64, 128], HMR_GEMM_GENERIC),
         // Only K past the range (TN keeps both leading dimensions small).
         (tn, [1, 2, 1 << 31, 2], HMR_GEMM_GENERIC),
     ];
@@ -1852,6 +1931,26 @@ fn gemm_selection_follows_the_measured_rules() {
     assert_eq!(super::matmul::select(&d).0, HMR_GEMM_GENERIC);
     d.batch = 1;
     assert_eq!(super::matmul::select(&d).0, HMR_GEMM_S08A_S7A5_UNAL);
+    // S9v2 split-K workspace uses only non-empty slices: K <= 16 needs 0 bytes (1 slice),
+    // K = 65 and K = 80 with per = 32 use 3 slices (never 4 with an empty trailing slice), while
+    // K = 64 (per = 16) and K = 97 (per = 32) use 4 slices.
+    for (k, want_slices) in [
+        (16, 0i64),
+        (17, 2),
+        (48, 3),
+        (64, 4),
+        (65, 3),
+        (80, 3),
+        (97, 4),
+    ] {
+        let d = sized_desc(nn, [1, 128, k, 256]);
+        let mut bytes: i64 = 0;
+        // SAFETY: `d` is a valid F32 NN descriptor and `bytes` is a valid out-pointer.
+        super::expect(super::call(unsafe {
+            ffi::hmr_gemm_workspace(&d, HMR_GEMM_S09V2_PWS4_BXS_NN, &mut bytes)
+        }));
+        assert_eq!(bytes, want_slices * 128 * 256 * 4, "s9v2 workspace K={k}");
+    }
 }
 
 /// The half precision rules: rocm-exp's measured preferences (LOG-H.md, the H series'
@@ -1874,11 +1973,17 @@ fn gemm_half_selection_follows_the_measured_rules() {
         (nn, [1, 4096, 4096, 4096], HMR_GEMM_H02N256),
         (nn, [1, 4095, 4095, 4095], HMR_GEMM_H06C_N256),
         (nn, [1, 8192, 8192, 8192], HMR_GEMM_H02N256),
-        // Round 142: N mod 256 in 1..128 takes the 128-wide edge kernel (beyond 1024^2 outputs);
-        // 192, 256 and 512 keep the 256-wide kernels.
+        // Round 142 / step 5c H1: N < 2048 with N mod 256 in 1..128 takes the 128-wide edge
+        // kernel (beyond 1024^2 outputs); N >= 2048 (2049^3, 4097^3, 8193^3) takes the 256-wide
+        // edge kernel (NN only; up to 1.5x faster), and 192, 256, 512 keep the 256-wide kernels.
         (nn, [1, 131072, 64, 256], HMR_GEMM_H06C_4A),
         (nn, [1, 16384, 128, 2048], HMR_GEMM_H06C_4A),
         (nn, [1, 131072, 384, 2048], HMR_GEMM_H06C_4A),
+        (nn, [1, 16384, 640, 2048], HMR_GEMM_H06C_4A),
+        (nn, [1, 16384, 1152, 2048], HMR_GEMM_H06C_4A),
+        (nn, [1, 2049, 2049, 2049], HMR_GEMM_H06C_N256),
+        (nn, [1, 4097, 4097, 4097], HMR_GEMM_H06C_N256),
+        (nn, [1, 8193, 8193, 8193], HMR_GEMM_H06C_N256),
         (nn, [1, 131072, 192, 256], HMR_GEMM_H06C_N256),
         (nn, [1, 131072, 512, 256], HMR_GEMM_H02N256),
         // NT.
@@ -1902,6 +2007,8 @@ fn gemm_half_selection_follows_the_measured_rules() {
         (nt, [1, 131072, 64, 768], HMR_GEMM_H06FK_NT4A),
         (nt, [1, 16384, 384, 1023], HMR_GEMM_H06FK_NT4A),
         (nt, [1, 16384, 384, 1024], HMR_GEMM_H06FK_NT256),
+        (nt, [1, 4097, 4097, 512], HMR_GEMM_H06FK_NT4A),
+        (nt, [1, 16384, 3200, 256], HMR_GEMM_H06FK_NT4A),
         (nt, [1, 131072, 128, 2048], HMR_GEMM_H06FK_NT256),
         // TN (M = 1 is NN in memory).
         (tn, [1, 16, 4096, 4096], HMR_GEMM_H06TZ_4A),
@@ -1913,7 +2020,12 @@ fn gemm_half_selection_follows_the_measured_rules() {
         (tn, [1, 1000, 1000, 1000], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 1024, 1024, 1024], HMR_GEMM_H06TN_4A),
         (tn, [1, 2048, 2048, 2048], HMR_GEMM_H06TN_N256),
+        // H1 is NN only: TN keeps the 128-wide edge kernel for N mod 256 in 1..128 at any N.
+        (tn, [1, 2049, 2049, 2049], HMR_GEMM_H06FK_TN4A),
+        (tn, [1, 4097, 4097, 4097], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 8191, 8191, 8191], HMR_GEMM_H06FK_TN256),
+        (tn, [1, 8193, 8193, 8193], HMR_GEMM_H06FK_TN4A),
+        (tn, [1, 16384, 3200, 512], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 131072, 64, 2048], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 131072, 384, 256], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 131072, 512, 256], HMR_GEMM_H06TN_N256),
@@ -2052,4 +2164,774 @@ fn gemm_fold_merges_batches_that_share_b() {
         e.downcast_ref::<String>()
             .is_some_and(|m| m.contains("negative size"))
     );
+}
+
+/// `HMR_GEMM_H06FZ_N256` refuses columns that overflow its 64x64 `transpose_any` grid.y.
+#[test]
+fn gemm_h06fz_refuses_transpose_grid_overflow() {
+    use ffi::*;
+    let _lock = memory_lock();
+    // d.n = 65536 * 64 = 4_194_304, d.k = 2 -> span fits in 2^31 bytes, NT layout, but
+    // transpose_any's grid.y = ceil_div(d.n, 64) = 65536 > 65535 -> refused.
+    let mut big = sized_desc(HMR_GEMM_NT, [1, 1, 2, 65536 * 64]);
+    big.dtype = crate::DType::F16 as i32;
+    let mut ws = 0i64;
+    // SAFETY: `big` is a valid descriptor and `ws` is a valid out-pointer; `hmr_gemm_workspace`
+    // only reads metadata and writes `ws`.
+    let err = super::call(unsafe { ffi::hmr_gemm_workspace(&big, HMR_GEMM_H06FZ_N256, &mut ws) })
+        .expect_err("must refuse transpose grid overflow");
+    assert!(
+        err.message.contains("transpose grid"),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// `HMR_GEMM_H06FZ_N256` produces exact CPU bits when both its transpose and GEMM launches hit
+/// the dispatch window.
+#[test]
+fn gemm_h06fz_in_dispatch_window() {
+    use ffi::*;
+    let _lock = memory_lock();
+    // Forced HMR_GEMM_H06FZ_N256:
+    // - [1, 64] @ [64, 16384] (NT): transpose_any grid = (1, 256) * 256 = 65536 (k=1).
+    // - [1024, 2] @ [2, 8192] (NT): kg::edge grid = (32, 8) * 256 = 65536 (k=1).
+    struct ResetPath;
+    impl Drop for ResetPath {
+        fn drop(&mut self) {
+            // SAFETY: thread-local test hook, restores automatic selection on exit or unwind.
+            unsafe { ffi::hmr_test_force_gemm_path(-1) };
+        }
+    }
+    // SAFETY: thread-local test hook, reset by `_reset`.
+    unsafe { ffi::hmr_test_force_gemm_path(HMR_GEMM_H06FZ_N256) };
+    let _reset = ResetPath;
+    let gpu = crate::Device::Rocm(0);
+    for (m, k, n) in [(1usize, 64usize, 16384usize), (1024, 2, 8192)] {
+        for dtype in [crate::DType::F16, crate::DType::BF16] {
+            let a_vals: Vec<f32> = (0..m * k)
+                .map(|i| if i % 7 == 0 { 1.0 } else { 0.0 })
+                .collect();
+            let b_vals: Vec<f32> = (0..n * k)
+                .map(|i| if i % 13 == 0 { 1.0 } else { 0.0 })
+                .collect();
+            let a = crate::Tensor::from_slice(&a_vals, [m, k]).to(dtype);
+            let b_base = crate::Tensor::from_slice(&b_vals, [n, k]).to(dtype);
+            let want = a
+                .matmul(&b_base.transpose(0, 1))
+                .to(crate::DType::F32)
+                .to_vec::<f32>();
+            let got = a
+                .to(gpu)
+                .matmul(&b_base.to(gpu).transpose(0, 1))
+                .to(crate::Device::Cpu)
+                .to(crate::DType::F32)
+                .to_vec::<f32>();
+            assert_eq!(got, want);
+        }
+    }
+}
+
+/// Padded blocks in dispatch-window launches must never write past workspaces, counters, or output
+/// buffers, and `kw1`'s atomic split-K counter must count only logical slices (not padded y blocks).
+#[test]
+fn dispatch_window_guards_protect_workspace_and_splitk() {
+    use ffi::*;
+    let _lock = memory_lock();
+    let ctx = super::context(0);
+    let canary_len = 1024usize;
+    let canary_word = 0xDEAD_BEEF_CAFE_BABEu64;
+    let canary_host = vec![canary_word; canary_len];
+    let canary_bytes = (canary_len * 8) as u64;
+
+    let dev_alloc = |bytes: usize| -> *mut std::ffi::c_void {
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-pointer for `hmr_malloc` on device 0.
+        super::expect(super::call(unsafe {
+            hmr_malloc(0, bytes as u64, &mut ptr)
+        }));
+        ptr
+    };
+    let dev_free = |ptr: *mut std::ffi::c_void| {
+        // SAFETY: `ptr` was allocated on device 0 by `dev_alloc` and is freed once after sync.
+        super::expect(super::call(unsafe { hmr_free(0, ptr) }));
+    };
+    let h2d = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
+        // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes.
+        super::expect(super::call(unsafe {
+            hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64)
+        }));
+    };
+    let d2h = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
+        // SAFETY: `dst` and `src` hold at least `bytes` valid host/device bytes.
+        super::expect(super::call(unsafe {
+            hmr_copy_to_host(ctx.raw(), dst, src, bytes as u64)
+        }));
+    };
+    let sync = || {
+        // SAFETY: `ctx.raw()` is a live ROCm context for device 0.
+        super::expect(super::call(unsafe { hmr_context_synchronize(ctx.raw()) }));
+    };
+
+    // Allocate `main_bytes + canary_bytes` on device 0 and fill the tail with canary words.
+    let alloc_with_canary = |main_bytes: usize| -> *mut std::ffi::c_void {
+        let ptr = dev_alloc(main_bytes + canary_bytes as usize);
+        // SAFETY: `ptr` was allocated for `main_bytes + canary_bytes` bytes.
+        let tail = unsafe { (ptr as *mut u8).add(main_bytes) } as *mut std::ffi::c_void;
+        h2d(
+            tail,
+            canary_host.as_ptr() as *const std::ffi::c_void,
+            canary_bytes as usize,
+        );
+        ptr
+    };
+    let check_canary = |ptr: *mut std::ffi::c_void, main_bytes: usize, label: &str| {
+        let mut got = vec![0u64; canary_len];
+        // SAFETY: `ptr` was allocated for `main_bytes + canary_bytes` bytes.
+        let tail = unsafe { (ptr as *const u8).add(main_bytes) } as *const std::ffi::c_void;
+        d2h(
+            got.as_mut_ptr() as *mut std::ffi::c_void,
+            tail,
+            canary_bytes as usize,
+        );
+        sync();
+        assert_eq!(got, canary_host, "canary corrupted after {label}");
+        dev_free(ptr);
+    };
+
+    // 1. reduce_kernel 2-D split (grid = (1, 256) * 256 = 65536 -> padded on y to (1, 281)):
+    //    use arg_reduce on I64 whose Acc (`Best<HMR_I64>`) is the full 16-byte `kReducePartialBytes`,
+    //    so any extra y block writes straight into the canary tail past `partials`.
+    {
+        let nred = 1_048_576i64;
+        let mut src_host = vec![0i64; nred as usize];
+        src_host[123_456] = 999;
+        let src_dev = dev_alloc((nred * 8) as usize);
+        let idx_dev = dev_alloc(8);
+        h2d(
+            src_dev,
+            src_host.as_ptr() as *const std::ffi::c_void,
+            (nred * 8) as usize,
+        );
+        let idx_d = hmr_tensor_desc {
+            data: idx_dev,
+            dtype: HMR_I64,
+            ndim: 0,
+            offset: 0,
+            sizes: [0; 25],
+            strides: [0; 25],
+        };
+        let kept_d = hmr_tensor_desc {
+            data: src_dev,
+            dtype: HMR_I64,
+            ndim: 0,
+            offset: 0,
+            sizes: [0; 25],
+            strides: [0; 25],
+        };
+        let mut red_d = kept_d;
+        red_d.ndim = 1;
+        red_d.sizes[0] = nred;
+        red_d.strides[0] = 1;
+        let mut ws_bytes = 0i64;
+        // SAFETY: `kept_d`, `red_d` and `ws_bytes` are valid descriptors / out-pointer.
+        super::expect(super::call(unsafe {
+            hmr_reduce_workspace(&kept_d, &red_d, 0, &mut ws_bytes)
+        }));
+        assert_eq!(ws_bytes, 256 * 16);
+        let ws = alloc_with_canary(ws_bytes as usize);
+        // SAFETY: all device buffers match their descriptors and `ws` holds `ws_bytes` + canary.
+        super::expect(super::call(unsafe {
+            hmr_arg_reduce(
+                ctx.raw(),
+                std::ptr::null(),
+                &idx_d,
+                &kept_d,
+                &red_d,
+                1,
+                ws,
+                ws_bytes,
+            )
+        }));
+        let mut best_idx = -1i64;
+        d2h(
+            &mut best_idx as *mut i64 as *mut std::ffi::c_void,
+            idx_dev,
+            8,
+        );
+        sync();
+        assert_eq!(best_idx, 123_456);
+        check_canary(ws, ws_bytes as usize, "reduce_kernel split y-pad");
+        dev_free(src_dev);
+        dev_free(idx_dev);
+    }
+
+    // 2. kw1 (HMR_GEMM_H06W1_NARROW) with y-axis padding: M = 1, N = 256, K = 16384 ->
+    //    cols = 1, slices = 256, grid = (1, 256) * 256 = 65536 -> padded on y to (1, 281).
+    //    Extra y blocks must not increment count[0], and finish() must compare against slices - 1.
+    {
+        let (m, n, k) = (1i64, 256i64, 16384i64);
+        let mut a_host = vec![half::f16::from_f32(0.0); k as usize];
+        for s in 0..256usize {
+            a_host[s * 64] = half::f16::from_f32(1.0);
+        }
+        let b_host = vec![half::f16::from_f32(1.0); (k * n) as usize];
+        let a_dev = dev_alloc((k * 2) as usize);
+        let b_dev = dev_alloc((k * n * 2) as usize);
+        let out_dev = alloc_with_canary((m * n * 2) as usize);
+        h2d(
+            a_dev,
+            a_host.as_ptr() as *const std::ffi::c_void,
+            (k * 2) as usize,
+        );
+        h2d(
+            b_dev,
+            b_host.as_ptr() as *const std::ffi::c_void,
+            (k * n * 2) as usize,
+        );
+        let mut desc = sized_desc(HMR_GEMM_NN, [1, m, k, n]);
+        desc.dtype = HMR_F16;
+        desc.a = a_dev;
+        desc.b = b_dev;
+        desc.out = out_dev;
+        let mut ws_bytes = 0i64;
+        // SAFETY: `desc` and `ws_bytes` are valid; `hmr_gemm_workspace` only reads metadata.
+        super::expect(super::call(unsafe {
+            hmr_gemm_workspace(&desc, HMR_GEMM_H06W1_NARROW, &mut ws_bytes)
+        }));
+        let ws = alloc_with_canary(ws_bytes as usize);
+        // SAFETY: `desc` buffers and `ws` are valid device allocations matching `ws_bytes`.
+        super::expect(super::call(unsafe {
+            hmr_gemm(ctx.raw(), &desc, HMR_GEMM_H06W1_NARROW, ws, ws_bytes)
+        }));
+        let mut out_host = vec![half::f16::from_f32(0.0); (m * n) as usize];
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            (m * n * 2) as usize,
+        );
+        // Also verify count[0] was reset cleanly to 0 (not incremented by padded y blocks after reset).
+        let mut count0 = 0xFFFF_FFFFu32;
+        // SAFETY: `ws` holds `ws_bytes >= 4` bytes; the counter sits in the last 4 bytes.
+        let count_ptr =
+            unsafe { (ws as *const u8).add(ws_bytes as usize - 4) } as *const std::ffi::c_void;
+        d2h(
+            &mut count0 as *mut u32 as *mut std::ffi::c_void,
+            count_ptr,
+            4,
+        );
+        sync();
+        assert_eq!(count0, 0, "kw1 counter left non-zero by padded y blocks");
+        assert!(
+            out_host.iter().all(|v| v.to_f32() == 256.0),
+            "kw1 output mismatch: first={}",
+            out_host[0].to_f32()
+        );
+        check_canary(ws, ws_bytes as usize, "kw1 workspace y-pad");
+        check_canary(out_dev, (m * n * 2) as usize, "kw1 output y-pad");
+        dev_free(a_dev);
+        dev_free(b_dev);
+    }
+
+    // 3. k4a (HMR_GEMM_H04A) with z-axis padding: batch = 128, M = 256, N = 256, K = 32 ->
+    //    grid = (2, 2, 128) * 128 = 65536 -> padded on z to (2, 2, 141).
+    //    Broadcast A/B across batches (`stride[0] = 0`) and allocate all 141 output batches with
+    //    mapped canary tails so an unguarded extra z block deterministically corrupts the canary
+    //    instead of causing an uncontrolled GPU memory fault (review round 144, R166).
+    {
+        let (batch, padded, m, k, n) = (128i64, 141i64, 256i64, 32i64, 256i64);
+        let a_bytes = (m * k * 2) as usize;
+        let b_bytes = (k * n * 2) as usize;
+        let logical_elems = (batch * m * n) as usize;
+        let padded_elems = (padded * m * n) as usize;
+        let out_bytes = padded_elems * 2;
+        let one = half::f16::from_f32(1.0).to_bits();
+        let want = half::f16::from_f32(32.0).to_bits();
+        let canary = 0xA5A5u16;
+        let a_host = vec![one; (m * k) as usize];
+        let b_host = vec![one; (k * n) as usize];
+        let mut out_host = vec![0u16; padded_elems];
+        out_host[logical_elems..].fill(canary);
+        let a_dev = dev_alloc(a_bytes);
+        let b_dev = dev_alloc(b_bytes);
+        let out_dev = dev_alloc(out_bytes);
+        h2d(a_dev, a_host.as_ptr() as *const std::ffi::c_void, a_bytes);
+        h2d(b_dev, b_host.as_ptr() as *const std::ffi::c_void, b_bytes);
+        h2d(
+            out_dev,
+            out_host.as_ptr() as *const std::ffi::c_void,
+            out_bytes,
+        );
+        let mut desc = sized_desc(HMR_GEMM_NN, [batch, m, k, n]);
+        desc.dtype = HMR_F16;
+        desc.a = a_dev;
+        desc.b = b_dev;
+        desc.out = out_dev;
+        desc.a_strides[0] = 0;
+        desc.b_strides[0] = 0;
+        // SAFETY: `desc` buffers are valid device allocations matching its sizes and strides.
+        super::expect(super::call(unsafe {
+            hmr_gemm(ctx.raw(), &desc, HMR_GEMM_H04A, std::ptr::null_mut(), 0)
+        }));
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            out_bytes,
+        );
+        sync();
+        let wrong = out_host[..logical_elems]
+            .iter()
+            .filter(|&&v| v != want)
+            .count();
+        let modified = out_host[logical_elems..]
+            .iter()
+            .filter(|&&v| v != canary)
+            .count();
+        assert_eq!(wrong, 0, "k4a batched z-pad logical output mismatch");
+        assert_eq!(modified, 0, "k4a batched z-pad overwrote canary batches");
+        dev_free(a_dev);
+        dev_free(b_dev);
+        dev_free(out_dev);
+    }
+
+    // 4. s8a (HMR_GEMM_S08A_S7A5_UNAL) with z-axis padding: batch = 16, M = 256, N = 256, K = 32 ->
+    //    grid = (2, 2, 16) * 1024 = 65536 -> padded on z to (2, 2, 18).
+    //    Uses the same broadcast A/B and mapped canary output tail as k4a above.
+    {
+        let (batch, padded, m, k, n) = (16i64, 18i64, 256i64, 32i64, 256i64);
+        let a_bytes = (m * k * 4) as usize;
+        let b_bytes = (k * n * 4) as usize;
+        let logical_elems = (batch * m * n) as usize;
+        let padded_elems = (padded * m * n) as usize;
+        let out_bytes = padded_elems * 4;
+        let want = 32.0f32.to_bits();
+        let canary = 0xDEAD_BEEFu32;
+        let a_host = vec![1.0f32; (m * k) as usize];
+        let b_host = vec![1.0f32; (k * n) as usize];
+        let mut out_host = vec![0u32; padded_elems];
+        out_host[logical_elems..].fill(canary);
+        let a_dev = dev_alloc(a_bytes);
+        let b_dev = dev_alloc(b_bytes);
+        let out_dev = dev_alloc(out_bytes);
+        h2d(a_dev, a_host.as_ptr() as *const std::ffi::c_void, a_bytes);
+        h2d(b_dev, b_host.as_ptr() as *const std::ffi::c_void, b_bytes);
+        h2d(
+            out_dev,
+            out_host.as_ptr() as *const std::ffi::c_void,
+            out_bytes,
+        );
+        let mut desc = sized_desc(HMR_GEMM_NN, [batch, m, k, n]);
+        desc.dtype = HMR_F32;
+        desc.a = a_dev;
+        desc.b = b_dev;
+        desc.out = out_dev;
+        desc.a_strides[0] = 0;
+        desc.b_strides[0] = 0;
+        // SAFETY: `desc` buffers are valid device allocations matching its sizes and strides.
+        super::expect(super::call(unsafe {
+            hmr_gemm(
+                ctx.raw(),
+                &desc,
+                HMR_GEMM_S08A_S7A5_UNAL,
+                std::ptr::null_mut(),
+                0,
+            )
+        }));
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            out_bytes,
+        );
+        sync();
+        let wrong = out_host[..logical_elems]
+            .iter()
+            .filter(|&&v| v != want)
+            .count();
+        let modified = out_host[logical_elems..]
+            .iter()
+            .filter(|&&v| v != canary)
+            .count();
+        assert_eq!(wrong, 0, "s8a batched z-pad logical output mismatch");
+        assert_eq!(modified, 0, "s8a batched z-pad overwrote canary batches");
+        dev_free(a_dev);
+        dev_free(b_dev);
+        dev_free(out_dev);
+    }
+
+    // 5. radix_count_kernel (via hmr_scatter_add) with x-axis padding: n = 256 * 2048 = 524_288 ->
+    //    tiles = 256, grid = (256) * 256 = 65536 -> padded on x to 281.
+    //    Zero-initialize the workspace (plus mapped canary tail) so that removing radix_count's
+    //    early return clobbers neighbor-digit counts without leaving uninitialized out-of-bounds
+    //    indices in `vals_out` (which would otherwise cause a GPU page fault / hang in `run_add`).
+    {
+        let n = (256 * 2048) as i64;
+        let out_len = 256i64;
+        let idx_host: Vec<i64> = (0..n).map(|i| i % out_len).collect();
+        let src_host = vec![1i32; n as usize];
+        let mut out_host = vec![0i32; out_len as usize];
+        let idx_dev = dev_alloc((n * 8) as usize);
+        let src_dev = dev_alloc((n * 4) as usize);
+        let out_dev = dev_alloc((out_len * 4) as usize);
+        h2d(
+            idx_dev,
+            idx_host.as_ptr() as *const std::ffi::c_void,
+            (n * 8) as usize,
+        );
+        h2d(
+            src_dev,
+            src_host.as_ptr() as *const std::ffi::c_void,
+            (n * 4) as usize,
+        );
+        h2d(
+            out_dev,
+            out_host.as_ptr() as *const std::ffi::c_void,
+            (out_len * 4) as usize,
+        );
+        let make_1d = |data: *mut std::ffi::c_void, dtype: i32, len: i64| -> hmr_tensor_desc {
+            let mut d = hmr_tensor_desc {
+                data,
+                dtype,
+                ndim: 1,
+                offset: 0,
+                sizes: [0; 25],
+                strides: [0; 25],
+            };
+            d.sizes[0] = len;
+            d.strides[0] = 1;
+            d
+        };
+        let out_d = make_1d(out_dev, HMR_I32, out_len);
+        let src_d = make_1d(src_dev, HMR_I32, n);
+        let idx_d = make_1d(idx_dev, HMR_I64, n);
+        let mut ws_bytes = 0i64;
+        // SAFETY: `ws_bytes` is a valid out-pointer.
+        super::expect(super::call(unsafe {
+            hmr_scatter_add_workspace(n, &mut ws_bytes)
+        }));
+        let ws = alloc_with_canary(ws_bytes as usize);
+        // SAFETY: `ws` holds at least `ws_bytes` allocated bytes on device 0.
+        super::expect(super::call(unsafe {
+            hmr_memset(ctx.raw(), ws, 0, ws_bytes as u64)
+        }));
+        // SAFETY: all descriptors and `ws` match their allocated sizes.
+        super::expect(super::call(unsafe {
+            hmr_scatter_add(ctx.raw(), &out_d, &src_d, &idx_d, 0, ws, ws_bytes)
+        }));
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            (out_len * 4) as usize,
+        );
+        sync();
+        let expected = (n / out_len) as i32;
+        assert!(
+            out_host.iter().all(|&v| v == expected),
+            "radix_count x-pad output mismatch: first={:?}",
+            &out_host[..8]
+        );
+        check_canary(ws, ws_bytes as usize, "radix_count x-pad");
+        dev_free(idx_dev);
+        dev_free(src_dev);
+        dev_free(out_dev);
+    }
+
+    // 6. s09v2 non-split (HMR_GEMM_S09V2_PH_BXS_NN, 128x128, 128 threads) with z-axis padding:
+    //    batch = 128, M = 256, N = 256, K = 64 -> grid = (2, 2, 128) * 128 = 65536 -> padded on
+    //    z to (2, 2, 141). Broadcast A/B + mapped canary batches catch missing `past_grid`.
+    // 7. s09v2 split-K (HMR_GEMM_S09V2_PWS4_BXS_NN, 128x256, 256 threads) with z-axis padding
+    //    at slices = 1 (K = 16, batch = 256 -> grid = (1, 1, 256) * 256 = 65536 -> padded on z
+    //    to 281). The slices = 4 workspace canary check follows immediately below.
+    for (path, label, batch, padded, m, k, n) in [
+        (
+            HMR_GEMM_S09V2_PH_BXS_NN,
+            "s09v2_ph_bxs_nn z-pad",
+            128i64,
+            141i64,
+            256i64,
+            64i64,
+            256i64,
+        ),
+        (
+            HMR_GEMM_S09V2_PWS4_BXS_NN,
+            "s09v2_pws4_bxs_nn z-pad",
+            256i64,
+            281i64,
+            128i64,
+            16i64,
+            256i64,
+        ),
+    ] {
+        let a_bytes = (m * k * 4) as usize;
+        let b_bytes = (k * n * 4) as usize;
+        let logical_elems = (batch * m * n) as usize;
+        let padded_elems = (padded * m * n) as usize;
+        let out_bytes = padded_elems * 4;
+        let want = (k as f32).to_bits();
+        let canary = 0xDEAD_BEEFu32;
+        let a_host = vec![1.0f32; (m * k) as usize];
+        let b_host = vec![1.0f32; (k * n) as usize];
+        let mut out_host = vec![0u32; padded_elems];
+        out_host[logical_elems..].fill(canary);
+        let a_dev = dev_alloc(a_bytes);
+        let b_dev = dev_alloc(b_bytes);
+        let out_dev = dev_alloc(out_bytes);
+        h2d(a_dev, a_host.as_ptr() as *const std::ffi::c_void, a_bytes);
+        h2d(b_dev, b_host.as_ptr() as *const std::ffi::c_void, b_bytes);
+        h2d(
+            out_dev,
+            out_host.as_ptr() as *const std::ffi::c_void,
+            out_bytes,
+        );
+        let mut desc = sized_desc(HMR_GEMM_NN, [batch, m, k, n]);
+        desc.dtype = HMR_F32;
+        desc.a = a_dev;
+        desc.b = b_dev;
+        desc.out = out_dev;
+        desc.a_strides[0] = 0;
+        desc.b_strides[0] = 0;
+        // SAFETY: `desc` buffers are valid device allocations matching its sizes and strides.
+        super::expect(super::call(unsafe {
+            hmr_gemm(ctx.raw(), &desc, path, std::ptr::null_mut(), 0)
+        }));
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            out_bytes,
+        );
+        sync();
+        let wrong = out_host[..logical_elems]
+            .iter()
+            .filter(|&&v| v != want)
+            .count();
+        let modified = out_host[logical_elems..]
+            .iter()
+            .filter(|&&v| v != canary)
+            .count();
+        assert_eq!(wrong, 0, "{label} logical output mismatch");
+        assert_eq!(modified, 0, "{label} overwrote canary batches");
+        dev_free(a_dev);
+        dev_free(b_dev);
+        dev_free(out_dev);
+    }
+    // Split-K = 4 workspace canary check for s09v2_pws4_bxs_nn (M = 256, N = 8192, K = 64 ->
+    // logical grid (32, 2, 4) * 256 = 65536 -> z-padded to (32, 2, 5); reduce_slices_v4
+    // logical grid 1024 * 256 = 262144 hits k = 4 and pads to 1049 blocks).
+    {
+        let (m, k, n) = (256i64, 64i64, 8192i64);
+        let a_bytes = (m * k * 4) as usize;
+        let b_bytes = (k * n * 4) as usize;
+        let out_elems = (m * n) as usize;
+        let out_bytes = out_elems * 4;
+        let a_host = vec![1.0f32; (m * k) as usize];
+        let b_host = vec![1.0f32; (k * n) as usize];
+        let mut out_host = vec![0f32; out_elems];
+        let a_dev = dev_alloc(a_bytes);
+        let b_dev = dev_alloc(b_bytes);
+        let out_dev = alloc_with_canary(out_bytes);
+        h2d(a_dev, a_host.as_ptr() as *const std::ffi::c_void, a_bytes);
+        h2d(b_dev, b_host.as_ptr() as *const std::ffi::c_void, b_bytes);
+        let mut desc = sized_desc(HMR_GEMM_NN, [1, m, k, n]);
+        desc.dtype = HMR_F32;
+        desc.a = a_dev;
+        desc.b = b_dev;
+        desc.out = out_dev;
+        let mut ws_bytes = 0i64;
+        // SAFETY: valid descriptor and out-pointer.
+        super::expect(super::call(unsafe {
+            hmr_gemm_workspace(&desc, HMR_GEMM_S09V2_PWS4_BXS_NN, &mut ws_bytes)
+        }));
+        assert_eq!(ws_bytes, 4 * m * n * 4);
+        let ws = alloc_with_canary(ws_bytes as usize);
+        // SAFETY: valid allocations matching descriptor and workspace size.
+        super::expect(super::call(unsafe {
+            hmr_gemm(ctx.raw(), &desc, HMR_GEMM_S09V2_PWS4_BXS_NN, ws, ws_bytes)
+        }));
+        d2h(
+            out_host.as_mut_ptr() as *mut std::ffi::c_void,
+            out_dev,
+            out_bytes,
+        );
+        sync();
+        assert!(
+            out_host.iter().all(|&v| v == 64.0),
+            "s09v2_pws4_bxs_nn split-K window output mismatch"
+        );
+        check_canary(ws, ws_bytes as usize, "s09v2_pws4_bxs_nn split-K ws");
+        check_canary(out_dev, out_bytes, "s09v2_pws4_bxs_nn split-K out");
+        dev_free(a_dev);
+        dev_free(b_dev);
+    }
+}
+
+/// R173 alignment regression: all 9 S9v2 paths accept naturally 4-byte-aligned F32 outputs
+/// (`out + 1`, i.e., `addr % 16 == 4`), odd batch strides (`out_strides[0] = M * N + 1`), odd row
+/// widths (`N = 129`), and 4-byte-aligned split-K workspaces (`ws + 4` bytes, `addr % 16 == 4`)
+/// without claiming 16-byte alignment or corrupting surrounding canary floats.
+#[test]
+fn s9v2_4byte_aligned_output_and_workspace_match_the_cpu() {
+    use ffi::*;
+    let _lock = memory_lock();
+    let ctx = super::context(0);
+    let dev_alloc = |bytes: usize| -> *mut std::ffi::c_void {
+        let mut p = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out-pointer for device 0 allocation.
+        super::expect(super::call(unsafe { hmr_malloc(0, bytes as u64, &mut p) }));
+        p
+    };
+    let dev_free = |p: *mut std::ffi::c_void| {
+        // SAFETY: `p` was allocated by `hmr_malloc` on device 0.
+        super::expect(super::call(unsafe { hmr_free(0, p) }));
+    };
+    let h2d = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
+        // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes.
+        super::expect(super::call(unsafe {
+            hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64)
+        }));
+    };
+    let d2h = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
+        // SAFETY: `dst` and `src` hold at least `bytes` valid host/device bytes.
+        super::expect(super::call(unsafe {
+            hmr_copy_to_host(ctx.raw(), dst, src, bytes as u64)
+        }));
+    };
+    let sync = || {
+        // SAFETY: `ctx.raw()` is a live ROCm context for device 0.
+        super::expect(super::call(unsafe { hmr_context_synchronize(ctx.raw()) }));
+    };
+
+    let paths = [
+        (HMR_GEMM_S09V2_PW_BXS_NN, HMR_GEMM_NN, false),
+        (HMR_GEMM_S09V2_PH_BXS_NN, HMR_GEMM_NN, false),
+        (HMR_GEMM_S09V2_PWS4_BXS_NN, HMR_GEMM_NN, true),
+        (HMR_GEMM_S09V2_PW_BXS_NT, HMR_GEMM_NT, false),
+        (HMR_GEMM_S09V2_PH_BXS_NT, HMR_GEMM_NT, false),
+        (HMR_GEMM_S09V2_PWS4_BXS_NT, HMR_GEMM_NT, true),
+        (HMR_GEMM_S09V2_P_B_TN, HMR_GEMM_TN, false),
+        (HMR_GEMM_S09V2_PH_B_TN, HMR_GEMM_TN, false),
+        (HMR_GEMM_S09V2_PWS4_B_TN, HMR_GEMM_TN, true),
+    ];
+    let canary = 0xDEAD_BEEFu32;
+
+    // Cover both full-tile multiple-of-4 (`M=256, N=256`, hits interior `st4_u4` and
+    // `reduce_slices_v4`) and odd edge (`M=129, N=129`) with `batch=3`, `out + 1`, odd
+    // `out_strides[0] = M * N + 1`, and 4B-only aligned workspace (`ws + 1` float).
+    for (m, k, n) in [(256i64, 64i64, 256i64), (129i64, 64i64, 129i64)] {
+        let batch = 3i64;
+        let out_bstride = m * n + 1;
+        let total_out_floats = (1 + batch * out_bstride + 1) as usize;
+        let a_elems = (m * k) as usize;
+        let b_elems = (k * n) as usize;
+        let a_host = vec![1.0f32; a_elems];
+        let b_host = vec![1.0f32; b_elems];
+        let a_dev = dev_alloc(a_elems * 4);
+        let b_dev = dev_alloc(b_elems * 4);
+        let out_base = dev_alloc(total_out_floats * 4);
+        h2d(
+            a_dev,
+            a_host.as_ptr() as *const std::ffi::c_void,
+            a_elems * 4,
+        );
+        h2d(
+            b_dev,
+            b_host.as_ptr() as *const std::ffi::c_void,
+            b_elems * 4,
+        );
+
+        for (path, layout, is_split) in paths {
+            let mut out_host = vec![canary; total_out_floats];
+            h2d(
+                out_base,
+                out_host.as_ptr() as *const std::ffi::c_void,
+                total_out_floats * 4,
+            );
+            let mut desc = sized_desc(layout, [batch, m, k, n]);
+            desc.dtype = HMR_F32;
+            desc.a = a_dev;
+            desc.b = b_dev;
+            // Shift output pointer by 1 float (4 bytes) so `addr % 16 == 4`.
+            // SAFETY: `out_base` has `1 + batch * out_bstride + 1` floats allocated.
+            desc.out = unsafe { (out_base as *mut u8).add(4) as *mut std::ffi::c_void };
+            desc.a_strides[0] = 0;
+            desc.b_strides[0] = 0;
+            desc.out_strides[0] = out_bstride;
+
+            let mut ws_bytes = 0i64;
+            // SAFETY: `desc` is a valid F32 descriptor and `ws_bytes` is a valid out-pointer.
+            super::expect(super::call(unsafe {
+                hmr_gemm_workspace(&desc, path, &mut ws_bytes)
+            }));
+            let (ws_base, ws_ptr, ws_total) = if is_split && ws_bytes > 0 {
+                let total = ws_bytes as usize + 8;
+                let base = dev_alloc(total);
+                let init = vec![canary; total / 4];
+                h2d(base, init.as_ptr() as *const std::ffi::c_void, total);
+                // Shift workspace by 4 bytes so `addr % 16 == 4` (naturally 4B-aligned F32).
+                // SAFETY: `base` has `ws_bytes + 8` bytes allocated.
+                (
+                    base,
+                    unsafe { (base as *mut u8).add(4) as *mut std::ffi::c_void },
+                    total,
+                )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            };
+
+            // SAFETY: all allocations cover the shifted descriptors and workspaces.
+            super::expect(super::call(unsafe {
+                hmr_gemm(ctx.raw(), &desc, path, ws_ptr, ws_bytes)
+            }));
+            d2h(
+                out_host.as_mut_ptr() as *mut std::ffi::c_void,
+                out_base,
+                total_out_floats * 4,
+            );
+            let mut ws_tail = [0u32; 2];
+            if !ws_base.is_null() {
+                d2h(
+                    &mut ws_tail[0] as *mut u32 as *mut std::ffi::c_void,
+                    ws_base,
+                    4,
+                );
+                // SAFETY: `ws_total >= 8`, last 4 bytes are in bounds.
+                let end_ptr =
+                    unsafe { (ws_base as *const u8).add(ws_total - 4) as *const std::ffi::c_void };
+                d2h(
+                    &mut ws_tail[1] as *mut u32 as *mut std::ffi::c_void,
+                    end_ptr,
+                    4,
+                );
+            }
+            sync();
+
+            let want = (k as f32).to_bits();
+            assert_eq!(out_host[0], canary, "path {path} [{m},{k},{n}] head canary");
+            assert_eq!(
+                out_host[total_out_floats - 1],
+                canary,
+                "path {path} [{m},{k},{n}] tail canary"
+            );
+            for b in 0..batch as usize {
+                let start = 1 + b * out_bstride as usize;
+                let end = start + (m * n) as usize;
+                assert!(
+                    out_host[start..end].iter().all(|&v| v == want),
+                    "path {path} [{m},{k},{n}] batch {b} value mismatch"
+                );
+                assert_eq!(
+                    out_host[end], canary,
+                    "path {path} [{m},{k},{n}] batch {b} gap canary"
+                );
+            }
+            if !ws_base.is_null() {
+                assert_eq!(
+                    ws_tail,
+                    [canary, canary],
+                    "path {path} [{m},{k},{n}] ws canaries"
+                );
+                dev_free(ws_base);
+            }
+        }
+        dev_free(a_dev);
+        dev_free(b_dev);
+        dev_free(out_base);
+    }
 }

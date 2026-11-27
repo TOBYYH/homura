@@ -10,7 +10,20 @@ namespace hmr {
 namespace {
 
 constexpr int kThreads = 256;
-constexpr int64_t kMaxBlocks = 1 << 16;
+// Stays outside the ROCm dispatch-size slow window (k * 65536 - 4096, k * 65536 + 6144]:
+// 65408 * 256 = 255 * 65536 + 32768 (halfway between multiples).
+constexpr int64_t kMaxBlocks = (1 << 16) - 128;
+
+// ROCm 10.2 / gfx1201 dispatch-size slow window (rocm-exp LOG-C K9-0; M4 step 5c): dispatches
+// whose total thread count falls in (k * 65536 - 4096, k * 65536 + 6144] for any k >= 1 hit a
+// per-process bimodal ~17 us duration floor (~14 us overhead on ~3 us kernels). `pad_grid` pads
+// the grid past the upper end of the window; every kernel launched through `hmr::launch`
+// ignores blocks past its work.
+constexpr uint64_t kDispatchPeriod = 65536;
+constexpr uint64_t kDispatchBelow = 4096;
+constexpr uint64_t kDispatchAbove = 6144;
+constexpr unsigned kLaunchMaxGridX = 0x7FFFFFFFu;
+constexpr unsigned kLaunchMaxGridYZ = 65535u;
 
 // n / d rounded up, for n >= 0 and d > 0, without forming n + d - 1 (which overflows for the
 // largest sizes; review round 131, R154).
@@ -24,6 +37,96 @@ inline bool checked_mul(int64_t a, int64_t b, int64_t &r) {
 }
 inline bool checked_add(int64_t a, int64_t b, int64_t &r) {
     return !__builtin_add_overflow(a, b, &r);
+}
+
+inline bool in_dispatch_window(uint64_t tot) {
+    if (tot <= kDispatchPeriod - kDispatchBelow) return false;
+    uint64_t r = tot % kDispatchPeriod;
+    return r > kDispatchPeriod - kDispatchBelow || r <= kDispatchAbove;
+}
+
+// Pads `grid` along z, y or x so that total threads (grid.x * grid.y * grid.z * block_threads)
+// leave (k * 65536 - 4096, k * 65536 + 6144] for all k >= 1, never expanding an unused axis
+// (y == 1 or z == 1) and keeping each axis within both its block limit and HIP's per-axis
+// work-item limit (`gridDim[axis] * blockDim[axis] < 2^32`). Prefers the outermost active axis
+// (z -> y -> x) whenever its extra block count is small (<= 256 and <= total blocks), so dummy
+// blocks are appended at the end of hardware dispatch order instead of interleaved into 2-D/3-D
+// tiles; otherwise minimizes extra blocks.
+// Returns `grid` unchanged when already outside the window or when no single axis can leave it.
+inline dim3 pad_grid(dim3 grid, dim3 block) {
+    if (grid.x == 0 || grid.y == 0 || grid.z == 0 ||
+        block.x == 0 || block.y == 0 || block.z == 0) {
+        return grid;
+    }
+    int64_t bxy = 0, threads_s = 0;
+    if (!checked_mul(block.x, block.y, bxy) || !checked_mul(bxy, block.z, threads_s)) {
+        return grid;
+    }
+    int64_t xy = 0, xyz = 0, tot_s = 0;
+    if (!checked_mul(grid.x, grid.y, xy) || !checked_mul(xy, grid.z, xyz) ||
+        !checked_mul(xyz, threads_s, tot_s)) {
+        return grid;
+    }
+    uint64_t tot = static_cast<uint64_t>(tot_s);
+    if (!in_dispatch_window(tot)) return grid;
+
+    const unsigned orig[3] = {grid.x, grid.y, grid.z};
+    const unsigned blk[3] = {block.x, block.y, block.z};
+    const unsigned grid_limit[3] = {kLaunchMaxGridX, kLaunchMaxGridYZ, kLaunchMaxGridYZ};
+    int best_axis = -1;
+    unsigned best_d = 0;
+    uint64_t best_extra = ~uint64_t{0};
+
+    for (int axis = 2; axis >= 0; --axis) {
+        // Never turn a 1D launch into 2D or 2D into 3D: kernels only guard axes they use.
+        if (axis > 0 && orig[axis] == 1) continue;
+        uint64_t other_blocks = static_cast<uint64_t>(xyz) / orig[axis];
+        uint64_t other_threads = other_blocks * static_cast<uint64_t>(threads_s);
+        if (other_threads % kDispatchPeriod == 0) continue;
+        // HIP requires gridDim[axis] * blockDim[axis] < 2^32 in addition to maxGridSize[axis].
+        const unsigned max_blocks_for_items = UINT32_MAX / blk[axis];
+        const unsigned axis_limit =
+            grid_limit[axis] < max_blocks_for_items ? grid_limit[axis] : max_blocks_for_items;
+        unsigned max_d = axis_limit > orig[axis] ? axis_limit - orig[axis] : 0;
+        if (max_d > 10241u) max_d = 10241u;
+        for (unsigned d = 1; d <= max_d; ++d) {
+            int64_t next = 0;
+            if (!checked_mul(static_cast<int64_t>(other_threads),
+                             static_cast<int64_t>(orig[axis]) + d, next)) {
+                break;
+            }
+            if (!in_dispatch_window(static_cast<uint64_t>(next))) {
+                uint64_t extra = static_cast<uint64_t>(d) * other_blocks;
+                if (extra <= 256u && extra <= static_cast<uint64_t>(xyz)) {
+                    best_axis = axis;
+                    best_d = d;
+                    axis = -1;
+                    break;
+                }
+                if (extra < best_extra) {
+                    best_extra = extra;
+                    best_axis = axis;
+                    best_d = d;
+                }
+                break;
+            }
+        }
+    }
+    if (best_axis < 0) return grid;
+    dim3 out = grid;
+    if (best_axis == 0) out.x += best_d;
+    else if (best_axis == 1) out.y += best_d;
+    else out.z += best_d;
+    return out;
+}
+
+// The single kernel launch wrapper of the ROCm layer (checked by tools/check_launch.py): pads the
+// grid past the dispatch slow window and launches `kernel`.
+template <class Kernel, class... Args>
+inline void launch(Kernel kernel, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
+                   const Args &...args) {
+    const dim3 padded = pad_grid(grid, block);
+    hipLaunchKernelGGL(kernel, padded, block, shared, stream, args...);
 }
 
 inline dim3 blocks_for(int64_t n) {

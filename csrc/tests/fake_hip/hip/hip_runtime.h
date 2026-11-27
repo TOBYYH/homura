@@ -10,16 +10,23 @@
 #include <cstring>
 
 #define __global__
+#define __host__
+#define __device__
 // A launch runs the kernel on the host and, if a test asks for it, fails as HIP reports launch
 // failures: only through the last error.
 #define hipLaunchKernelGGL(kernel, grid, block, shared, stream, ...)                               \
-    (kernel(__VA_ARGS__), ::fake::launched())
+    (static_cast<void>(grid), static_cast<void>(block), static_cast<void>(shared),                 \
+     static_cast<void>(stream), kernel(__VA_ARGS__), ::fake::launched())
 
 struct dim3 {
-    explicit dim3(unsigned) {}
+    unsigned x, y, z;
+    constexpr dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
 inline struct {
-    unsigned x = 0;
+    unsigned x = 0, y = 0, z = 0;
+} blockIdx;
+inline struct {
+    unsigned x = 0, y = 0, z = 0;
 } threadIdx;
 
 enum hipError_t {

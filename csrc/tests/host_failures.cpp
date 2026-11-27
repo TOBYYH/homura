@@ -273,6 +273,200 @@ void memset_failure() {
     create_and_destroy();
 }
 
+// Unit tests for the ROCm dispatch-window detector and grid padder in csrc/kernel.hpp.
+void pad_grid_tests() {
+    auto tot = [](dim3 g, dim3 b) -> uint64_t {
+        return uint64_t{g.x} * uint64_t{g.y} * uint64_t{g.z} * uint64_t{b.x} * uint64_t{b.y} *
+               uint64_t{b.z};
+    };
+
+    // Window boundaries: (k * 65536 - 4096, k * 65536 + 6144] for k >= 1 (open lower, closed upper).
+    CHECK(!hmr::in_dispatch_window(0));
+    CHECK(!hmr::in_dispatch_window(1));
+    CHECK(!hmr::in_dispatch_window(6144));
+    CHECK(!hmr::in_dispatch_window(65536 - 4096));
+    CHECK(hmr::in_dispatch_window(65536 - 4096 + 1));
+    CHECK(hmr::in_dispatch_window(65536));
+    CHECK(hmr::in_dispatch_window(65536 + 6144));
+    CHECK(!hmr::in_dispatch_window(65536 + 6144 + 1));
+    CHECK(!hmr::in_dispatch_window(2 * 65536 - 4096));
+    CHECK(hmr::in_dispatch_window(2 * 65536 - 4096 + 1));
+    CHECK(hmr::in_dispatch_window(2 * 65536));
+    CHECK(hmr::in_dispatch_window(2 * 65536 + 6144));
+    CHECK(!hmr::in_dispatch_window(2 * 65536 + 6144 + 1));
+
+    // kMaxBlocks * kThreads must stay outside the window.
+    CHECK(!hmr::in_dispatch_window(static_cast<uint64_t>(hmr::kMaxBlocks) * hmr::kThreads));
+    CHECK(hmr::kMaxBlocks < 65536);
+
+    // 1D grids inside window (below and above multiples): padded on x only; y and z stay 1.
+    for (unsigned bx : {241u, 256u, 280u, 497u, 512u, 536u, 1024u}) {
+        dim3 g(bx, 1, 1), b(256);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x > g.x);
+        CHECK(p.y == 1 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+        CHECK(hmr::in_dispatch_window(tot(dim3(p.x - 1, 1, 1), b)));
+    }
+    // 1D grids outside window: unchanged.
+    for (unsigned bx : {1u, 240u, 281u, 496u, 537u, static_cast<unsigned>(hmr::kMaxBlocks)}) {
+        dim3 g(bx, 1, 1), b(256);
+        CHECK(!hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == g.y && p.z == g.z);
+    }
+
+    // 2D grid (16, 16, 1) * 256 = 65536: outer axis y pads (16, 18, 1) to append dummy blocks at end.
+    {
+        dim3 g(16, 16, 1), b(256);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 16 && p.y == 18 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 2D GEMM grid (16, 32, 1) * 256 = 131072: outer axis y pads (16, 34, 1) instead of interleaving x.
+    {
+        dim3 g(16, 32, 1), b(32, 8, 1);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 16 && p.y == 34 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 2D grid (1, 255, 1) * 256 = 65280: outer axis y adds 26 blocks (vs 4080 on x).
+    {
+        dim3 g(1, 255, 1), b(256);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 1 && p.y == 281 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 2D grid (255, 2, 1) * 256 = 130560: y would add 3570 blocks (> 256), falls back to x (54 blocks).
+    {
+        dim3 g(255, 2, 1), b(256);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x > 255 && p.y == 2 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 2D grid (256, 2, 1) * 256 = 131072: x*256 is 0 mod 65536 so y cannot leave window; x must pad.
+    {
+        dim3 g(256, 2, 1), b(256);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x > 256 && p.y == 2 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 3D split-K GEMM grid (32, 1, 4) * 1024 = 131072: outer axis z adds 32 blocks (<= 128), avoids x.
+    {
+        dim3 g(32, 1, 4), b(32, 32, 1);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 32 && p.y == 1 && p.z == 5);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 3D grid (16, 16, 2) * 128 = 65536: outer axis z adds 256 blocks (<= 256 and <= 512).
+    {
+        dim3 g(16, 16, 2), b(32, 4, 1);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 16 && p.y == 16 && p.z == 3);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 3D grid (256, 1, 2) * 128: z*128 != 0 mod 65536, y == 1 is unused so must NOT expand y.
+    {
+        dim3 g(256, 1, 2), b(32, 4, 1);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.y == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 3D grid (2, 2, 128) * 128 = 65536: padding z adds 13*4=52 blocks; x/y add 1*256=256 -> z wins.
+    {
+        dim3 g(2, 2, 128), b(32, 4, 1);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == 2 && p.y == 2 && p.z == 141);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // Unpaddable grids: (256, 256, 1) * 256 (both x*256 and y*256 are 0 mod 65536) and zero dims.
+    {
+        dim3 g(256, 256, 1), b(256);
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == g.y && p.z == g.z);
+        dim3 z0(0, 1, 1);
+        dim3 pz = hmr::pad_grid(z0, b);
+        CHECK(pz.x == 0 && pz.y == 1 && pz.z == 1);
+        dim3 p0 = hmr::pad_grid(dim3(256, 1, 1), dim3(0, 1, 1));
+        CHECK(p0.x == 256 && p0.y == 1 && p0.z == 1);
+    }
+    // Grid at y limit (65535): (1, 65535, 1) * 256 = 255*65536 + 65280 -> y cannot grow, x pads.
+    {
+        dim3 g(1, 65535, 1), b(256);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x > 1 && p.y == 65535 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+    }
+    // 1D grid at x limit (0x7FFFFFFF) with block(1): x cannot grow, and unused y==1/z==1 stay 1.
+    {
+        dim3 g(0x7FFFFFFFu, 1, 1), b(1);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == 1 && p.z == 1);
+    }
+    // Review round 144 (R165): HIP per-axis work-item limit gridDim[axis] * blockDim[axis] < 2^32.
+    // 1D block=1024 at 2^22 - 1 (4194303 * 1024 = 2^32 - 1024, in window): cannot pad past 2^32.
+    {
+        dim3 g((1u << 22) - 1, 1, 1), b(1024);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == 1 && p.z == 1);
+        CHECK(uint64_t{p.x} * b.x < (uint64_t{1} << 32));
+    }
+    // 1D block=1024 at 2^22 - 2: +1 block still stays in window, +2 crosses 2^32 -> must keep orig.
+    {
+        dim3 g((1u << 22) - 2, 1, 1), b(1024);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == 1 && p.z == 1);
+    }
+    // 1D block=1024 at 2^22 - 64 (65535 * 65536, in window): +7 leaves window below 2^32.
+    {
+        dim3 g((1u << 22) - 64, 1, 1), b(1024);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x + 7 && p.y == 1 && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+        CHECK(uint64_t{p.x} * b.x < (uint64_t{1} << 32));
+    }
+    // 1D block=256 at 2^24 - 1 (2^32 - 256, in window): cannot pad past 2^32.
+    {
+        dim3 g((1u << 24) - 1, 1, 1), b(256);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y == 1 && p.z == 1);
+    }
+    // 2D block (32, 8, 1): x axis uses block.x (32), not total threads (256).
+    // At 2^27 - 1 (x * 32 = 2^32 - 32, tot in window): cannot pad x.
+    // At 2^27 - 256 (x * 256 >= 2^32, but x * 32 < 2^32, tot in window): x can safely pad.
+    {
+        dim3 b(32, 8, 1);
+        dim3 g_cap((1u << 27) - 1, 1, 1);
+        CHECK(hmr::in_dispatch_window(tot(g_cap, b)));
+        dim3 p_cap = hmr::pad_grid(g_cap, b);
+        CHECK(p_cap.x == g_cap.x && p_cap.y == 1 && p_cap.z == 1);
+
+        dim3 g_ok((1u << 27) - 256, 1, 1);
+        CHECK(hmr::in_dispatch_window(tot(g_ok, b)));
+        dim3 p_ok = hmr::pad_grid(g_ok, b);
+        CHECK(p_ok.x > g_ok.x && p_ok.y == 1 && p_ok.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p_ok, b)));
+        CHECK(uint64_t{p_ok.x} * b.x < (uint64_t{1} << 32));
+    }
+    // 2D grid ((1<<22)-1, 2, 1) with block(1024, 1, 1): x is capped, active y pads cleanly.
+    {
+        dim3 g((1u << 22) - 1, 2, 1), b(1024, 1, 1);
+        CHECK(hmr::in_dispatch_window(tot(g, b)));
+        dim3 p = hmr::pad_grid(g, b);
+        CHECK(p.x == g.x && p.y > g.y && p.z == 1);
+        CHECK(!hmr::in_dispatch_window(tot(p, b)));
+        CHECK(uint64_t{p.x} * b.x < (uint64_t{1} << 32));
+        CHECK(uint64_t{p.y} * b.y < (uint64_t{1} << 32));
+    }
+}
+
 struct Mode {
     const char *name;
     void (*run)();
@@ -292,6 +486,7 @@ const Mode modes[] = {
     {"earlier-error-before-the-probe", earlier_error_before_the_probe},
     {"malloc-failure", malloc_failure},
     {"memset-failure", memset_failure},
+    {"pad-grid", pad_grid_tests},
 };
 
 }  // namespace

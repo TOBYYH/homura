@@ -295,6 +295,7 @@ inline dim3 tile_blocks(int64_t planes, int64_t h, int64_t w) {
 // order, whose index is outside the plane of `size` elements (kNoPosition for none), slot[1] its
 // index, slot[2] = 1 if an index inside the plane is outside the window of its output position.
 __global__ void pool_slot_init_kernel(uint64_t *slot) {
+    if (blockIdx.x != 0) return;
     slot[0] = kNoPosition;
     slot[1] = 0;
     slot[2] = 0;
@@ -330,6 +331,7 @@ __global__ void pool_check_kernel(Operands<1> planes, int64_t count, GeometryOf<
 
 __global__ void pool_slot_value_kernel(Operands<1> planes, int64_t per_plane, int64_t out_w,
                                        int64_t sh, int64_t sw, uint64_t *slot) {
+    if (blockIdx.x != 0) return;
     uint64_t p = slot[0];
     if (p == kNoPosition) return;
     int64_t o = pool_offset(planes, static_cast<int64_t>(p), per_plane, out_w, sh, sw);
@@ -533,10 +535,9 @@ hmr_status hmr_max_pool2d(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "max_pool2d", [&](hipStream_t s) {
             auto body = [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hipLaunchKernelGGL((hmr::max_pool_kernel<DT>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, g, input->sizes[nd - 2],
-                                   input->sizes[nd - 1], input->strides[nd - 2],
-                                   input->strides[nd - 1]);
+                hmr::launch(hmr::max_pool_kernel<DT>, hmr::blocks_for(n), dim3(hmr::kThreads), 0,
+                            s, ops, n, g, input->sizes[nd - 2], input->sizes[nd - 1],
+                            input->strides[nd - 2], input->strides[nd - 1]);
                 return true;
             };
             return hmr::select(out->dtype, hmr::FloatDtypes{}, body) ||
@@ -569,25 +570,23 @@ hmr_status hmr_max_pool2d_check(hmr_context_t ctx, const hmr_tensor_desc *indice
         // Half the range: the loops over the tiles step past the end by up to 65535 tiles.
         bool narrow = !hmr::wide_pool && hmr::fits_in(INT32_MAX / 2, g, in, out);
         return hmr::launch_on(ctx, "max_pool2d check", [&](hipStream_t s) {
-            hipLaunchKernelGGL(hmr::pool_slot_init_kernel, dim3(1), dim3(1), 0, s, slot);
+            hmr::launch(hmr::pool_slot_init_kernel, dim3(1), dim3(1), 0, s, slot);
             if (n == 0) return true;
             auto ull = reinterpret_cast<unsigned long long *>(slot);
             auto check = [&](auto i) {
                 using I = decltype(i);
-                hipLaunchKernelGGL((hmr::pool_check_kernel<I>),
-                                   hmr::tile_blocks(count, out[0], out[1]),
-                                   dim3(hmr::kTileW, hmr::kTileH), 0, s, planes, count,
-                                   hmr::geometry_of<I>(g),
-                                   static_cast<I>(out[0]), static_cast<I>(out[1]), sh, sw,
-                                   static_cast<I>(width), size, ull);
+                hmr::launch(hmr::pool_check_kernel<I>, hmr::tile_blocks(count, out[0], out[1]),
+                            dim3(hmr::kTileW, hmr::kTileH), 0, s, planes, count,
+                            hmr::geometry_of<I>(g), static_cast<I>(out[0]),
+                            static_cast<I>(out[1]), sh, sw, static_cast<I>(width), size, ull);
             };
             if (narrow) {
                 check(int32_t{});
             } else {
                 check(int64_t{});
             }
-            hipLaunchKernelGGL(hmr::pool_slot_value_kernel, dim3(1), dim3(1), 0, s, planes,
-                               per_plane, out[1], sh, sw, slot);
+            hmr::launch(hmr::pool_slot_value_kernel, dim3(1), dim3(1), 0, s, planes, per_plane,
+                        out[1], sh, sw, slot);
             return true;
         });
     });
@@ -636,17 +635,16 @@ hmr_status hmr_max_pool2d_gather_backward(hmr_context_t ctx, const hmr_tensor_de
                 bool dilated = g.dilation[0] != 1 || g.dilation[1] != 1;
                 auto gather = [&](auto i, auto d) {
                     using I = decltype(i);
-                    hipLaunchKernelGGL((hmr::max_pool_gather_kernel<DT, I, decltype(d)::value>),
-                                       hmr::tile_blocks(count, in[0], in[1]),
-                                       dim3(hmr::kTileW, hmr::kTileH), 0, s, planes, o, count,
-                                       hmr::axis_of<I>(g, 0), hmr::axis_of<I>(g, 1),
-                                       static_cast<I>(in[0]),
-                                       static_cast<I>(in[1]), static_cast<I>(outs[0]),
-                                       static_cast<I>(outs[1]),
-                                       static_cast<I>(grad->strides[nd - 2]),
-                                       static_cast<I>(grad->strides[nd - 1]),
-                                       static_cast<I>(indices->strides[nd - 2]),
-                                       static_cast<I>(indices->strides[nd - 1]));
+                    hmr::launch(hmr::max_pool_gather_kernel<DT, I, decltype(d)::value>,
+                                hmr::tile_blocks(count, in[0], in[1]),
+                                dim3(hmr::kTileW, hmr::kTileH), 0, s, planes, o, count,
+                                hmr::axis_of<I>(g, 0), hmr::axis_of<I>(g, 1),
+                                static_cast<I>(in[0]), static_cast<I>(in[1]),
+                                static_cast<I>(outs[0]), static_cast<I>(outs[1]),
+                                static_cast<I>(grad->strides[nd - 2]),
+                                static_cast<I>(grad->strides[nd - 1]),
+                                static_cast<I>(indices->strides[nd - 2]),
+                                static_cast<I>(indices->strides[nd - 1]));
                 };
                 using Plain = std::false_type;
                 using Dilated = std::true_type;
@@ -680,10 +678,9 @@ hmr_status hmr_adaptive_avg_pool2d(hmr_context_t ctx, const hmr_tensor_desc *out
         return hmr::launch_on(ctx, "adaptive_avg_pool2d", [&](hipStream_t s) {
             return hmr::select(out->dtype, hmr::FloatDtypes{}, [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hipLaunchKernelGGL((hmr::adaptive_avg_kernel<DT>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, input->sizes[nd - 2],
-                                   input->sizes[nd - 1], input->strides[nd - 2],
-                                   input->strides[nd - 1]);
+                hmr::launch(hmr::adaptive_avg_kernel<DT>, hmr::blocks_for(n), dim3(hmr::kThreads),
+                            0, s, ops, n, input->sizes[nd - 2], input->sizes[nd - 1],
+                            input->strides[nd - 2], input->strides[nd - 1]);
                 return true;
             });
         });
@@ -706,10 +703,9 @@ hmr_status hmr_adaptive_avg_pool2d_backward(hmr_context_t ctx, const hmr_tensor_
         return hmr::launch_on(ctx, "adaptive_avg_pool2d_backward", [&](hipStream_t s) {
             return hmr::select(out->dtype, hmr::FloatDtypes{}, [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hipLaunchKernelGGL((hmr::adaptive_avg_backward_kernel<DT>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, grad->sizes[nd - 2],
-                                   grad->sizes[nd - 1], grad->strides[nd - 2],
-                                   grad->strides[nd - 1]);
+                hmr::launch(hmr::adaptive_avg_backward_kernel<DT>, hmr::blocks_for(n),
+                            dim3(hmr::kThreads), 0, s, ops, n, grad->sizes[nd - 2],
+                            grad->sizes[nd - 1], grad->strides[nd - 2], grad->strides[nd - 1]);
                 return true;
             });
         });
@@ -743,9 +739,9 @@ hmr_status hmr_unfold_backward(hmr_context_t ctx, const hmr_tensor_desc *out,
         return hmr::launch_on(ctx, "unfold_backward", [&](hipStream_t s) {
             return hmr::select(out->dtype, hmr::FloatDtypes{}, [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hipLaunchKernelGGL((hmr::unfold_backward_kernel<DT>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, size, step,
-                                   grad->sizes[dim], grad->strides[dim], grad->strides[nd]);
+                hmr::launch(hmr::unfold_backward_kernel<DT>, hmr::blocks_for(n),
+                            dim3(hmr::kThreads), 0, s, ops, n, size, step, grad->sizes[dim],
+                            grad->strides[dim], grad->strides[nd]);
                 return true;
             });
         });

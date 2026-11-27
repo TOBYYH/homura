@@ -23,14 +23,17 @@ namespace {
 thread_local int32_t forced_gemm_path = -1;
 
 const char *const kPathNames[HMR_GEMM_PATHS] = {
-    "generic",          "s08a_s7a5_unal", "s07g_bk16",           "s08c_narrow_t256",
-    "s08c_splitk_t128", "s08b_s8a1_nt",   "s08b_narrow_nt",      "s08b_splitk_nt_t128",
-    "s08b_s7g1_nt",     "s08b_s7g1_tn",   "s08b_narrow_tn",      "h04a",
-    "h06ntn_4a",        "h06tn_4a",       "h06c_4a",             "h06fk_nt4a",
-    "h06fk_tn4a",       "h02g_g4l",       "h02n256",             "h06tn_n256",
-    "h06c_n256",        "h06fk_tn256",    "h06ntk_n256",         "h06fk_nt256",
-    "h06nng_4x",        "h06ntgp_4x",     "h06tng_4x",           "h06tngb_4x",
-    "h06ntw32",         "h06w1_narrow",   "h06tz_4a",            "h06fz_n256"};
+    "generic",          "s08a_s7a5_unal",   "s07g_bk16",          "s08c_narrow_t256",
+    "s08c_splitk_t128", "s08b_s8a1_nt",     "s08b_narrow_nt",     "s08b_splitk_nt_t128",
+    "s08b_s7g1_nt",     "s08b_s7g1_tn",     "s08b_narrow_tn",     "h04a",
+    "h06ntn_4a",        "h06tn_4a",         "h06c_4a",            "h06fk_nt4a",
+    "h06fk_tn4a",       "h02g_g4l",         "h02n256",            "h06tn_n256",
+    "h06c_n256",        "h06fk_tn256",      "h06ntk_n256",        "h06fk_nt256",
+    "h06nng_4x",        "h06ntgp_4x",       "h06tng_4x",          "h06tngb_4x",
+    "h06ntw32",         "h06w1_narrow",     "h06tz_4a",           "h06fz_n256",
+    "s09v2_pw_bxs_nn",  "s09v2_ph_bxs_nn",  "s09v2_pws4_bxs_nn",  "s09v2_pw_bxs_nt",
+    "s09v2_ph_bxs_nt",  "s09v2_pws4_bxs_nt", "s09v2_p_b_tn",      "s09v2_ph_b_tn",
+    "s09v2_pws4_b_tn"};
 
 constexpr int kTile = 64, kBk = 16, kSide = 16, kPer = kTile / kSide;
 constexpr int64_t kMaxGridYZ = 65535, kMaxGridX = 0x7FFFFFFF;
@@ -93,7 +96,9 @@ struct Sum<HMR_F64> {
 // blockIdx.x.
 template <int DT, bool SumBatches>
 __global__ __launch_bounds__(kSide *kSide) void gemm_generic(hmr_gemm_desc d, int64_t row0,
-                                                             int64_t batch0) {
+                                                             int64_t batch0, unsigned nx,
+                                                             unsigned ny, unsigned nz) {
+    if (past_grid(nx, ny, nz)) return;
     using T = typename Elem<DT>::T;
     using A = typename Acc<DT>::A;
     // Padded by one so that the transposed staging stores don't share banks.
@@ -212,7 +217,11 @@ void fold(hmr_gemm_desc &d) {
     if (d.reads_input) d.c_strides[1] = rc;
 }
 
-bool is_s(int32_t path) { return path > HMR_GEMM_GENERIC && path < HMR_GEMM_H04A; }
+bool is_s(int32_t path) {
+    return (path > HMR_GEMM_GENERIC && path < HMR_GEMM_H04A) || is_s9(path);
+}
+
+bool is_h(int32_t path) { return path >= HMR_GEMM_H04A && path <= HMR_GEMM_H06FZ_N256; }
 
 // Why `path` doesn't take `d` (empty: it does).
 std::string refusal(int32_t path, const hmr_gemm_desc &d) {
@@ -221,7 +230,7 @@ std::string refusal(int32_t path, const hmr_gemm_desc &d) {
         return "";
     }
     if (is_s(path)) return s_refusal(path, d, layout_of(d));
-    if (path >= HMR_GEMM_H04A && path < HMR_GEMM_PATHS) return h_refusal(path, d, layout_of(d));
+    if (is_h(path)) return h_refusal(path, d, layout_of(d));
     return "unknown path " + std::to_string(path);
 }
 
@@ -327,11 +336,13 @@ hmr_status hmr_gemm(hmr_context_t ctx, const hmr_gemm_desc *desc, int32_t path, 
                         dim3 grid(static_cast<unsigned>(cols), static_cast<unsigned>(ny),
                                   static_cast<unsigned>(nz));
                         if (d.sum_batches) {
-                            hmr::gemm_generic<DT, true>
-                                <<<grid, hmr::kSide * hmr::kSide, 0, s>>>(d, y, z);
+                            hmr::launch(hmr::gemm_generic<DT, true>, grid,
+                                        dim3(hmr::kSide * hmr::kSide), 0, s, d, y, z, grid.x,
+                                        grid.y, grid.z);
                         } else {
-                            hmr::gemm_generic<DT, false>
-                                <<<grid, hmr::kSide * hmr::kSide, 0, s>>>(d, y, z);
+                            hmr::launch(hmr::gemm_generic<DT, false>, grid,
+                                        dim3(hmr::kSide * hmr::kSide), 0, s, d, y, z, grid.x,
+                                        grid.y, grid.z);
                         }
                     }
                 }

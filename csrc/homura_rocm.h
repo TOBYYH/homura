@@ -547,7 +547,16 @@ typedef struct hmr_gemm_desc {
 #define HMR_GEMM_H06W1_NARROW 29
 #define HMR_GEMM_H06TZ_4A 30
 #define HMR_GEMM_H06FZ_N256 31
-#define HMR_GEMM_PATHS 32
+#define HMR_GEMM_S09V2_PW_BXS_NN 32
+#define HMR_GEMM_S09V2_PH_BXS_NN 33
+#define HMR_GEMM_S09V2_PWS4_BXS_NN 34
+#define HMR_GEMM_S09V2_PW_BXS_NT 35
+#define HMR_GEMM_S09V2_PH_BXS_NT 36
+#define HMR_GEMM_S09V2_PWS4_BXS_NT 37
+#define HMR_GEMM_S09V2_P_B_TN 38
+#define HMR_GEMM_S09V2_PH_B_TN 39
+#define HMR_GEMM_S09V2_PWS4_B_TN 40
+#define HMR_GEMM_PATHS 41
 
 /* The storage of the factors, as the paths see it: each with a unit stride along k (N for a, T
  * for b) or along its other dimension (T for a, N for b); HMR_GEMM_STRIDED when one has neither. */

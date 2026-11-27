@@ -525,11 +525,11 @@ void Map<F, O, I...>::launch_flat(const Operands<N> &ops, int64_t n, const F &f,
         (static_cast<const I *>(ops.d[K + 1].data) + ops.d[K + 1].offset)...};
     unsigned uniform = ((is_uniform(ops.d[K + 1]) ? 1u << K : 0u) | ... | 0u);
     if (aligned4(out) && ((uniform_bit(uniform, K) || aligned4(std::get<K>(in))) && ...)) {
-        hipLaunchKernelGGL((map_vec4_kernel<F, O, I...>), blocks_for((n + 3) / 4), dim3(kThreads),
-                           0, stream, n, f, uniform, out, std::get<K>(in)...);
+        launch(map_vec4_kernel<F, O, I...>, blocks_for((n + 3) / 4), dim3(kThreads), 0, stream, n,
+               f, uniform, out, std::get<K>(in)...);
     } else {
-        hipLaunchKernelGGL((map_flat_kernel<F, O, I...>), blocks_for(n), dim3(kThreads), 0,
-                           stream, n, f, uniform, out, std::get<K>(in)...);
+        launch(map_flat_kernel<F, O, I...>, blocks_for(n), dim3(kThreads), 0, stream, n, f, uniform,
+               out, std::get<K>(in)...);
     }
 }
 
@@ -544,8 +544,7 @@ bool launch_map(const Operands<1 + sizeof...(I)> &ops, int64_t n, F f, hipStream
     if (flat) {
         Map<F, O, I...>::launch_flat(ops, n, f, stream, std::index_sequence_for<I...>{});
     } else {
-        hipLaunchKernelGGL((map_kernel<F, O, I...>), blocks_for(n), dim3(kThreads), 0, stream,
-                           ops, n, f);
+        launch(map_kernel<F, O, I...>, blocks_for(n), dim3(kThreads), 0, stream, ops, n, f);
     }
     return true;
 }
@@ -974,15 +973,15 @@ bool addr(const Operands<4> &ops, bool reads, double alpha, double beta, int64_t
             (void)beta_int;
             f = {alpha_int != 0};
         }
-        auto launch = [&](auto reads_tag, auto vec_tag) {
+        auto run = [&](auto reads_tag, auto vec_tag) {
             constexpr bool R = decltype(reads_tag)::v != 0;
             constexpr int V = decltype(vec_tag)::v;
-            hipLaunchKernelGGL((addr_kernel<DT, R, V>), grid, block, 0, s, ops, f);
+            hmr::launch(addr_kernel<DT, R, V>, grid, block, 0, s, ops, f);
         };
         if (reads) {
-            vec ? launch(Tag<1>{}, Tag<4>{}) : launch(Tag<1>{}, Tag<1>{});
+            vec ? run(Tag<1>{}, Tag<4>{}) : run(Tag<1>{}, Tag<1>{});
         } else {
-            vec ? launch(Tag<0>{}, Tag<4>{}) : launch(Tag<0>{}, Tag<1>{});
+            vec ? run(Tag<0>{}, Tag<4>{}) : run(Tag<0>{}, Tag<1>{});
         }
         return true;
     });
@@ -1143,8 +1142,8 @@ hmr_status hmr_triangle(hmr_context_t ctx, const hmr_tensor_desc *out,
             if (src->dtype != out->dtype) return false;
             return hmr::for_size(out->dtype, [&](auto size) {
                 using T = typename hmr::Bits<decltype(size)::v>::T;
-                hipLaunchKernelGGL((hmr::triangle_kernel<T>), hmr::blocks_for(n),
-                                   dim3(hmr::kThreads), 0, s, ops, n, diagonal, upper);
+                hmr::launch(hmr::triangle_kernel<T>, hmr::blocks_for(n), dim3(hmr::kThreads), 0, s,
+                            ops, n, diagonal, upper);
                 return true;
             });
         });

@@ -119,7 +119,8 @@ pub const HMR_CONV_BACKWARD_DATA: i32 = 1;
 pub const HMR_CONV_BACKWARD_WEIGHT: i32 = 2;
 pub const HMR_CONV_C7X: i32 = 0;
 pub const HMR_CONV_C7X_SPLIT: i32 = 1;
-pub const HMR_CONV_PATHS: i32 = 2;
+pub const HMR_CONV_HALF_FIRST: i32 = 2;
+pub const HMR_CONV_PATHS: i32 = 78;
 pub const HMR_BN_HAS_WEIGHT: i32 = 1;
 pub const HMR_BN_HAS_BIAS: i32 = 2;
 pub const HMR_BN_TRAINING: i32 = 4;
@@ -679,6 +680,7 @@ unsafe extern "C" {
     pub fn hmr_test_wide_pool(on: i32);
     pub fn hmr_test_force_gemm_path(path: i32);
     pub fn hmr_test_force_conv_path(path: i32);
+    pub fn hmr_test_conv_extra_blocks(blocks: u32);
     pub fn hmr_test_conv_calls(counts: *mut i64);
     pub fn hmr_test_force_batch_norm_composite(on: i32);
     pub fn hmr_test_batch_norm_calls(counts: *mut i64);

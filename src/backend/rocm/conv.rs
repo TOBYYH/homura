@@ -3,7 +3,8 @@
 //! other operations).
 //!
 //! The kernels take contiguous tensors: other layouts are copied into contiguous memory first,
-//! so there is one set of kernels (rocm-exp K9c-1). The library chooses a path for each
+//! so there is one set of kernels (rocm-exp K9c-1); so are half-precision tensors that don't start
+//! at a 16-byte aligned address (the WMMA paths' 128-bit loads, M4 step 8). The library chooses a path for each
 //! description by fixed rules (no timing), so the same description takes the same path, and
 //! gives the same bits, in every process. With `HOMURA_ROCM_CONV_LOG=1` the choice is printed to
 //! standard error once per description.
@@ -19,10 +20,44 @@ use crate::DType;
 use crate::ops::Conv2dGeometry;
 use crate::tensor::{Layout, TensorData};
 
-/// `data`, or a contiguous copy of it on its device.
+/// Whether `data` (contiguous) starts at a 16-byte aligned address, as the half-precision paths
+/// need for their 128-bit loads (review/M4.md step 8, decision 8-3). Without elements nothing is
+/// read.
+fn aligned(data: &TensorData) -> bool {
+    if data.layout.num_elements() == 0 {
+        return true;
+    }
+    let b = buffer("conv2d", data);
+    (b.ptr() as usize + data.layout.offset * data.dtype.size_in_bytes()).is_multiple_of(16)
+}
+
+/// Whether this convolution's geometry and dtype can enter the half-precision WMMA paths, which
+/// require 16-byte aligned operand addresses (the generic path and scalar bias loads do not).
+fn needs_half_alignment(dtype: DType, w: &TensorData, g: &Conv2dGeometry) -> bool {
+    if !matches!(dtype, DType::F16 | DType::BF16) {
+        return false;
+    }
+    let kh = w.layout.shape[2];
+    let kw = w.layout.shape[3];
+    let p = g.padding[0][0];
+    let symmetric_pad = g.padding[0][1] == p && g.padding[1][0] == p && g.padding[1][1] == p;
+    let s = g.stride[0];
+    g.groups == 1
+        && g.dilation == [1, 1]
+        && kh == kw
+        && g.stride[1] == s
+        && symmetric_pad
+        && ((kh == 1 && p == 0 && (s == 1 || s == 2))
+            || (kh == 3 && p == 1 && (s == 1 || s == 2))
+            || (kh == 7 && p == 3 && s == 2))
+}
+
+/// `data`, or a contiguous copy of it on its device: when `align16` is true, also for a tensor
+/// whose first element isn't 16-byte aligned (a view at an offset), so that the half-precision
+/// WMMA paths take it (new allocations are aligned).
 #[track_caller]
-fn packed(data: &TensorData) -> TensorData {
-    if data.layout.is_contiguous() {
+fn packed(data: &TensorData, align16: bool) -> TensorData {
+    if data.layout.is_contiguous() && (!align16 || aligned(data)) {
         return data.clone();
     }
     let copy = crate::Tensor::uninit_on(data.layout.shape.clone(), data.dtype, data.device());
@@ -237,11 +272,13 @@ pub(crate) fn conv2d(
     if out.layout.num_elements() == 0 {
         return;
     }
-    let (x, w) = (packed(x), packed(w));
-    // Not `Option::map`: a closure would lose the caller's location.
+    let align16 = needs_half_alignment(out.dtype, w, g);
+    let (x, w) = (packed(x, align16), packed(w, align16));
+    // Not `Option::map`: a closure would lose the caller's location. Bias is read element-wise, so
+    // it only needs to be contiguous.
     #[allow(clippy::manual_map)]
     let bias = match bias {
-        Some(b) => Some(packed(b)),
+        Some(b) => Some(packed(b, false)),
         None => None,
     };
     let ops = Operands {
@@ -264,7 +301,8 @@ pub(crate) fn conv2d_backward_input(
     if out.layout.num_elements() == 0 {
         return;
     }
-    let (grad, w) = (packed(grad), packed(w));
+    let align16 = needs_half_alignment(out.dtype, w, g);
+    let (grad, w) = (packed(grad, align16), packed(w, align16));
     let ops = Operands {
         x: out,
         w: &w,
@@ -291,7 +329,8 @@ pub(crate) fn conv2d_backward_weight(
     if out.layout.num_elements() == 0 {
         return;
     }
-    let (x, grad) = (packed(x), packed(grad));
+    let align16 = needs_half_alignment(out.dtype, out, g);
+    let (x, grad) = (packed(x, align16), packed(grad, align16));
     let ops = Operands {
         x: &x,
         w: out,

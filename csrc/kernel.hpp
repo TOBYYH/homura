@@ -120,12 +120,37 @@ inline dim3 pad_grid(dim3 grid, dim3 block) {
     return out;
 }
 
+// Pads only grid.x past the dispatch slow window, for kernels that index other things than work
+// items with their y and z blocks (the half-precision convolutions of csrc/conv_h*.hip, as
+// rocm-exp measured them). The grid is unchanged when no x leaves the window (the other
+// dimensions already make a multiple of the period).
+inline dim3 pad_grid_x(dim3 grid, dim3 block) {
+    const uint64_t per = uint64_t(grid.y) * grid.z * block.x * block.y * block.z;
+    if (grid.x == 0 || per == 0 || per % kDispatchPeriod == 0) return grid;
+    const unsigned max_blocks_for_items = UINT32_MAX / block.x;
+    const unsigned axis_limit =
+        kLaunchMaxGridX < max_blocks_for_items ? kLaunchMaxGridX : max_blocks_for_items;
+    if (grid.x > axis_limit) return grid;
+    const unsigned max_d = axis_limit - grid.x < 10241u ? axis_limit - grid.x : 10241u;
+    for (unsigned d = 0; d <= max_d; ++d) {
+        if (!in_dispatch_window(per * (uint64_t(grid.x) + d))) {
+            grid.x += d;
+            return grid;
+        }
+    }
+    return grid;
+}
+
+// Which axes `launch` may pad: any (pad_grid; kernels guard every axis they use) or x only
+// (pad_grid_x).
+enum class Pad { Any, XOnly };
+
 // The single kernel launch wrapper of the ROCm layer (checked by tools/check_launch.py): pads the
 // grid past the dispatch slow window and launches `kernel`.
-template <class Kernel, class... Args>
+template <Pad P = Pad::Any, class Kernel, class... Args>
 inline void launch(Kernel kernel, dim3 grid, dim3 block, size_t shared, hipStream_t stream,
                    const Args &...args) {
-    const dim3 padded = pad_grid(grid, block);
+    const dim3 padded = P == Pad::Any ? pad_grid(grid, block) : pad_grid_x(grid, block);
     hipLaunchKernelGGL(kernel, padded, block, shared, stream, args...);
 }
 

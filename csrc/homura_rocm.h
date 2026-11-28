@@ -651,7 +651,13 @@ typedef struct hmr_conv_desc {
  * then the chunks in order. */
 #define HMR_CONV_C7X 0
 #define HMR_CONV_C7X_SPLIT 1
-#define HMR_CONV_PATHS 2
+/* Paths HMR_CONV_HALF_FIRST to HMR_CONV_PATHS - 1 take F16 / BF16 descriptions of groups 1 with
+ * WMMA (rocm-exp's C series, csrc/conv_h.hpp), each with its own conditions (among them tensors
+ * at 16-byte aligned addresses and below 2^29 elements); hmr_conv_path_name names them
+ * "<program>:<configuration>". The rules choose one where its conditions hold, the generic path
+ * otherwise; a weight gradient's path may split its sum into F32 parts the workspace holds. */
+#define HMR_CONV_HALF_FIRST 2
+#define HMR_CONV_PATHS 78
 
 /*
  * The path hmr_conv takes for a description, by fixed rules of its direction, dtype and sizes
@@ -827,6 +833,9 @@ void hmr_abi_check(hmr_abi_info *out);
  * hmr_test_force_gemm_path(path): hmr_gemm_select on the calling thread chooses `path` (-1: its
  * own rules), or fails if that path doesn't take the description, to test every path.
  * hmr_test_force_conv_path(path): the same for hmr_conv_select.
+ * hmr_test_conv_extra_blocks(blocks): every launch of the half-precision convolution paths on the
+ * calling thread gets `blocks` more blocks along x (0 normally), to test that the kernels ignore
+ * the blocks past their work, as the padding out of the dispatch slow window needs.
  * hmr_test_conv_calls(): the number of hmr_conv calls on the calling thread that queued work, per
  * direction (counts[HMR_CONV_FORWARD] and so on), to test that gradients nobody needs aren't
  * computed.
@@ -854,6 +863,7 @@ hmr_status hmr_test_index_value(hmr_context_t ctx, const hmr_tensor_desc *index,
 void hmr_test_wide_pool(int32_t on);
 void hmr_test_force_gemm_path(int32_t path);
 void hmr_test_force_conv_path(int32_t path);
+void hmr_test_conv_extra_blocks(uint32_t blocks);
 void hmr_test_conv_calls(int64_t *counts);
 void hmr_test_force_batch_norm_composite(int32_t on);
 void hmr_test_batch_norm_calls(int64_t *counts);

@@ -84,8 +84,12 @@ All notable changes to this project are documented in this file. The format is b
   (f64 for `F64`) and are rounded once; integers wrap like the CPU's, with its bits. The kernel
   is chosen by fixed rules (`HOMURA_ROCM_CONV_LOG=1` prints the choices), and long weight
   gradients are summed in chunks of a length the shape fixes, so the same inputs give the same
-  bits in every process. This first kernel is a generic one, not yet tuned for speed. The CPU
-  keeps its composite convolution and graph.
+  bits in every process. `F16` and `BF16` convolutions of one group with square 1 x 1 or 3 x 3
+  kernels (stride 1 or 2) and the 7 x 7 stride 2 stem run on WMMA kernels (some through
+  internal copies in another layout, some with sums split into f32 parts added in a fixed
+  order), still rounded once, where their size and alignment conditions hold (unaligned
+  half-precision inputs are copied first); the others use a generic kernel. The CPU keeps its
+  composite convolution and graph.
 - Batch normalization on ROCm GPUs (`batch_norm`, and so `BatchNorm2d`) with dedicated kernels:
   the training statistics with the update of the running ones, the evaluation statistics, the
   normalization, and the gradients of the input, the weight and the bias without

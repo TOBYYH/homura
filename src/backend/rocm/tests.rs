@@ -2958,6 +2958,460 @@ fn conv_desc(direction: i32, [n, c, h, w]: [i64; 4], k: i64, r: i64) -> ffi::hmr
     d
 }
 
+/// The half-precision selection follows rocm-exp's K9 rules (conv/k9b_rules.py) on every ResNet-18
+/// / -50 convolution at N = 1, 4, 8, 16 and 32 in both dtypes, including the split of the weight's
+/// gradient (through its workspace); the table is generated from the rules (M4 step 8).
+#[test]
+fn half_conv_selection_follows_the_k9_rules() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let table = include_str!("conv_rules_k9b.txt");
+    let mut rows = 0;
+    for line in table.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let num = |i: usize| f[i].parse::<i64>().unwrap();
+        let direction = match f[0] {
+            "fwd" => F,
+            "bwd" => D,
+            _ => W,
+        };
+        let (n, c, k, h, w, r, s, p) = (
+            num(1),
+            num(2),
+            num(3),
+            num(4),
+            num(5),
+            num(6),
+            num(7),
+            num(8),
+        );
+        for dtype in [crate::DType::F16, crate::DType::BF16] {
+            let mut d = conv_desc(direction, [n, c, h, w], k, r);
+            d.dtype = dtype as i32;
+            d.stride = [s, s];
+            d.padding = [p; 4];
+            (d.oh, d.ow) = ((h + 2 * p - r) / s + 1, (w + 2 * p - r) / s + 1);
+            let path = super::conv::select(&d);
+            assert_eq!(super::conv::path_name(path), f[9], "{line} {dtype}");
+            let bytes = num(10);
+            if bytes >= 0 {
+                assert_eq!(
+                    super::conv::workspace_bytes(&d, path),
+                    bytes,
+                    "{line} {dtype}"
+                );
+            }
+        }
+        rows += 1;
+    }
+    assert_eq!(rows, 435);
+}
+
+/// The rules split the weight's gradient at run time on the shapes of `tests/rocm_conv_half.rs`
+/// (`WEIGHT_SPLIT_CONVS`, which checks the results against the CPU): the path and, through the
+/// workspace (S F32 partial sums, plus c6n's stride-2 copy without "/r"), the split S
+/// (rocm-exp conv/k9b_rules.py).
+#[test]
+fn half_conv_weight_splits_are_the_rules() {
+    use ffi::HMR_CONV_BACKWARD_WEIGHT as W;
+    for (x, k, r, s, p, name, split) in [
+        ([1, 256, 28, 28], 256, 1, 1, 0, "c6n:n:64x64p", 2),
+        ([1, 64, 28, 28], 128, 1, 1, 0, "c6n:n:128x64p", 4),
+        ([1, 64, 56, 56], 64, 1, 1, 0, "c6n:n:64x64p", 16),
+        ([8, 64, 56, 56], 128, 1, 2, 0, "c6n:n:64x64p", 8),
+        ([32, 32, 56, 56], 32, 1, 2, 0, "c6n:n:64x64pu4/r", 32),
+        ([1, 32, 32, 32], 32, 3, 1, 1, "c6t:t:64x48p", 8),
+        ([8, 64, 14, 14], 64, 3, 1, 1, "c6t:t:128x192p", 2),
+        ([8, 32, 56, 56], 32, 3, 1, 1, "c6t:t:64x192p/g2", 8),
+        ([1, 3, 64, 64], 64, 7, 2, 3, "c6t:t:32x160p", 32),
+        ([8, 3, 64, 64], 64, 7, 2, 3, "c6t:t:64x160p/g2", 16),
+    ] {
+        for dtype in [crate::DType::F16, crate::DType::BF16] {
+            let mut d = half_conv_desc(W, x, k, r, s, p);
+            d.dtype = dtype as i32;
+            let path = super::conv::select(&d);
+            assert_eq!(super::conv::path_name(path), name, "{x:?} {k} {r} {dtype}");
+            let copy = if name.starts_with("c6n") && s == 2 && !name.ends_with("/r") {
+                (2 * d.n * d.c * d.oh * d.ow + 255) / 256 * 256
+            } else {
+                0
+            };
+            assert_eq!(
+                super::conv::workspace_bytes(&d, path),
+                copy + 4 * split * k * x[1] * r * r,
+                "{x:?} {k} {r} {dtype}"
+            );
+        }
+    }
+}
+
+/// The weight rule's boundaries away from ResNet's shapes (rocm-exp conv/wrw_rules.py, the
+/// generated table has none there): c6g from N * P >= 16 * 49 (N = 49 at a 4 x 4 output, the
+/// first N >= 32 where N * P meets it exactly), from C >= 512, and at P <= 49 only.
+#[test]
+fn half_conv_weight_rule_boundaries() {
+    use ffi::HMR_CONV_BACKWARD_WEIGHT as W;
+    for (x, s, name) in [
+        ([48, 512, 4, 4], 1, "c6t:t:128x192p"),
+        ([49, 512, 4, 4], 1, "c6g:g:128x256"),
+        ([32, 512, 7, 7], 1, "c6g:g:128x256"),
+        ([32, 504, 7, 7], 1, "c6t:t:64x192p/g2"),
+        ([32, 512, 8, 8], 1, "c6t:t:128x192p"),
+        ([32, 512, 7, 7], 2, "c6t:t:64x192p"),
+    ] {
+        let d = half_conv_desc(W, x, 512, 3, s, 1);
+        assert_eq!(
+            super::conv::path_name(super::conv::select(&d)),
+            name,
+            "{x:?} stride {s}"
+        );
+    }
+}
+
+/// The shapes of `tests/rocm_conv_half.rs` (`half_second_derivatives_match_the_cpu`) take WMMA
+/// paths in all three directions, so the second derivatives there run on them.
+#[test]
+fn half_conv_second_order_shapes_take_the_wmma_paths() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    for (x, r, s, p, names) in [
+        (
+            [2, 64, 8, 8],
+            3,
+            1,
+            1,
+            ["c2:rp:64x64v4hp", "c5:b:64x64pk2", "c6t:t:64x96p"],
+        ),
+        (
+            [2, 64, 8, 8],
+            1,
+            1,
+            0,
+            ["c1a:32x64v4w2", "c5n:t:32x64v1a2p2k2", "c6n:n:64x64pu4"],
+        ),
+        (
+            [2, 64, 16, 16],
+            3,
+            2,
+            1,
+            ["c3:n:64x64pk2", "c5:b:64x64pk2", "c6t:t:64x96p"],
+        ),
+    ] {
+        for (direction, name) in [F, D, W].into_iter().zip(names) {
+            let d = half_conv_desc(direction, x, 64, r, s, p);
+            assert_eq!(
+                super::conv::path_name(super::conv::select(&d)),
+                name,
+                "{x:?} {r} {s}"
+            );
+        }
+    }
+}
+
+/// The number of the convolution path `name`.
+fn conv_path(name: &str) -> i32 {
+    (0..ffi::HMR_CONV_PATHS)
+        .find(|&p| super::conv::path_name(p) == name)
+        .unwrap_or_else(|| panic!("no path {name}"))
+}
+
+/// Why forced path `name` refuses `d`, or None if it takes it.
+fn conv_refusal(name: &str, d: &ffi::hmr_conv_desc) -> Option<String> {
+    super::conv::force_path(Some(conv_path(name)));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::conv::select(d)));
+    super::conv::force_path(None);
+    r.err()
+        .map(|e| e.downcast_ref::<String>().cloned().unwrap_or_default())
+}
+
+/// A half-precision description with padding `p` and stride `s` (the sizes only).
+#[allow(clippy::too_many_arguments)]
+fn half_conv_desc(
+    direction: i32,
+    x: [i64; 4],
+    k: i64,
+    r: i64,
+    s: i64,
+    p: i64,
+) -> ffi::hmr_conv_desc {
+    let mut d = conv_desc(direction, x, k, r);
+    d.dtype = crate::DType::F16 as i32;
+    d.stride = [s, s];
+    d.padding = [p; 4];
+    (d.oh, d.ow) = ((x[2] + 2 * p - r) / s + 1, (x[3] + 2 * p - r) / s + 1);
+    d
+}
+
+/// The conditions the half-precision paths add to rocm-exp's (review/M4.md step 8, section 2):
+/// 16-byte aligned addresses, c6g's C <= 512 (its reorder's LDS row), the range of the division
+/// by multiplication of c6n / c6t, and 2^29 elements per tensor; and some of rocm-exp's own
+/// (RSC's C % 32, K_out % 32 of the input's gradient). A refused rule choice falls back to the
+/// generic path.
+#[test]
+fn half_conv_paths_refuse_what_they_cant_take() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let c7x = ffi::HMR_CONV_C7X;
+    // Alignment: the rules' c2 path at 16 bytes, the generic path at 2.
+    let mut d = half_conv_desc(F, [32, 64, 56, 56], 64, 3, 1, 1);
+    d.x = 16 as *mut _;
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c2:r:64x64v4h"
+    );
+    d.x = 18 as *mut _;
+    assert_eq!(super::conv::select(&d), c7x);
+    assert!(
+        conv_refusal("c2:r:64x64v4h", &d)
+            .unwrap()
+            .contains("not 16-byte aligned")
+    );
+    d.x = std::ptr::null_mut();
+    d.weight = 8 as *mut _;
+    assert_eq!(super::conv::select(&d), c7x);
+    // c6g: C = 512 takes it, C = 520 (9 C > 4608) refuses c6g and falls back to c6t (round 151).
+    let d = half_conv_desc(W, [32, 512, 7, 7], 512, 3, 1, 1);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c6g:g:128x256"
+    );
+    let d = half_conv_desc(W, [32, 520, 7, 7], 512, 3, 1, 1);
+    assert!(
+        conv_refusal("c6g:g:128x256", &d)
+            .unwrap()
+            .contains("C <= 512")
+    );
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c6t:t:128x192p"
+    );
+    // Secondary WMMA fallbacks when the primary K9 rule refuses an extrapolated shape:
+    // F 3 x 3 odd width -> c3, D 3 x 3 odd width -> c5, W 1 x 1 P % 8 != 0 -> c6n U = 1 (keeping S).
+    let d = half_conv_desc(F, [32, 64, 56, 55], 64, 3, 1, 1);
+    assert!(conv_refusal("c2:r:64x64v4h", &d).is_some());
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c3:n:128x64pi"
+    );
+    let d = half_conv_desc(D, [32, 64, 56, 55], 64, 3, 1, 1);
+    assert!(conv_refusal("c5r:rb:64x64v4h", &d).is_some());
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c5:b:128x64pi"
+    );
+    let d = half_conv_desc(W, [32, 256, 25, 25], 256, 1, 1, 0);
+    assert!(conv_refusal("c6n:n:128x128p", &d).is_some());
+    let path = super::conv::select(&d);
+    assert_eq!(super::conv::path_name(path), "c6n:n:128x128pu1");
+    assert_eq!(super::conv::workspace_bytes(&d, path), 4 * 8 * 256 * 256);
+    // HIP grid.y / grid.z hardware limit (65535, R182): refused by paths whose grid exceeds it.
+    let d = half_conv_desc(F, [65536, 32, 1, 1], 32, 1, 1, 0);
+    assert!(
+        conv_refusal("c1a:128x64v4p1", &d)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    let d = half_conv_desc(F, [8192, 32, 1, 1], 32, 1, 1, 0);
+    assert!(
+        conv_refusal("c1a:128x64v4s8p1k2", &d)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    let d = half_conv_desc(W, [1, 1, 1, 1], 4_200_000, 1, 1, 0);
+    assert!(
+        conv_refusal("c6n:n:64x64pu1", &d)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d)),
+        "c6n:n:128x128pu1"
+    );
+    let d = half_conv_desc(W, [1, 1, 1, 1], 17_000_000, 1, 1, 0);
+    assert!(
+        conv_refusal("c6n:n:128x128pu1", &d)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    let d = half_conv_desc(F, [1, 1, 1, 1], 17_000_000, 1, 1, 0);
+    assert!(
+        conv_refusal("c1a:256x64v4", &d)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    // Empty batch (R183): refused by half-precision paths so C ABI falls back to c7x cleanly.
+    for (dir, s, p) in [(F, 1, 0), (D, 1, 0), (W, 2, 0), (W, 1, 1)] {
+        let r = if p == 1 { 3 } else { 1 };
+        let d = half_conv_desc(dir, [0, 64, 56, 56], 64, r, s, p);
+        assert_eq!(super::conv::select(&d), c7x, "empty batch dir={dir}");
+        let probe = match dir {
+            F => "c1a:128x64v4",
+            D => "c5n:t:128x64v1a4p",
+            _ if r == 1 => "c6n:n:64x64p",
+            _ => "c6g:g:128x256",
+        };
+        assert!(
+            conv_refusal(probe, &d).unwrap().contains("empty batch"),
+            "empty batch probe {probe}"
+        );
+    }
+    // The division by OH * OW = 65537 (m = ceil(2^40 / P), e = m P - 2^40 = 65281): exact for
+    // (N P - 1) e < 2^40, which holds for N = 256 and not for 257.
+    let d = half_conv_desc(W, [256, 8, 1, 65537], 8, 1, 1, 0);
+    assert_eq!(conv_refusal("c6n:n:64x64pu1", &d), None);
+    let d = half_conv_desc(W, [257, 8, 1, 65537], 8, 1, 1, 0);
+    assert!(
+        conv_refusal("c6n:n:64x64pu1", &d)
+            .unwrap()
+            .contains("division")
+    );
+    // The load width of c6n divides OH * OW: 8 doesn't divide 65537.
+    assert!(
+        conv_refusal("c6n:n:64x64p", &d)
+            .unwrap()
+            .contains("load width")
+    );
+    // 2^29 elements (kHalfOob / 2 = 2^29 - 8): an input of 2^29 elements is refused, one of
+    // 2^29 - 8192 taken.
+    let d = half_conv_desc(F, [1, 8, 8192, 8192], 8, 1, 1, 0);
+    assert!(conv_refusal("c1a:128x64v4", &d).unwrap().contains("2^29"));
+    let d = half_conv_desc(F, [1, 8, 8192, 8191], 8, 1, 1, 0);
+    assert_eq!(conv_refusal("c1a:128x64v4", &d), None);
+    // RSC needs C % 32 == 0: C = 80 (N = 32, 3 x 3: the rules' c2 r:) falls back.
+    let d = half_conv_desc(F, [32, 80, 56, 56], 64, 3, 1, 1);
+    assert!(
+        conv_refusal("c2:r:64x64v4h", &d)
+            .unwrap()
+            .contains("C % 32")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    // The input's gradient needs K_out % 32 == 0.
+    let d = half_conv_desc(D, [32, 64, 56, 56], 48, 3, 1, 1);
+    assert!(
+        conv_refusal("c5r:rb:64x64v4h", &d)
+            .unwrap()
+            .contains("multiple of 32")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    // Another direction, dilation, groups, F32.
+    let mut d = half_conv_desc(F, [32, 64, 56, 56], 64, 3, 1, 1);
+    assert!(
+        conv_refusal("c5:b:128x64pi", &d)
+            .unwrap()
+            .contains("another direction")
+    );
+    d.dilation = [2, 2];
+    (d.oh, d.ow) = (54, 54);
+    assert!(
+        conv_refusal("c2:r:64x64v4h", &d)
+            .unwrap()
+            .contains("dilation")
+    );
+    let mut d = half_conv_desc(F, [32, 64, 56, 56], 64, 3, 1, 1);
+    d.dtype = crate::DType::F32 as i32;
+    assert!(
+        conv_refusal("c2:r:64x64v4h", &d)
+            .unwrap()
+            .contains("F16 and BF16")
+    );
+    assert_eq!(super::conv::select(&d), c7x);
+    // C ABI null-pointer guards (R183): return HMR_INVALID instead of dereferencing null.
+    let valid = half_conv_desc(F, [1, 32, 4, 4], 32, 1, 1, 0);
+    let mut out_path = 0;
+    let mut out_bytes = 0;
+    // SAFETY: testing null-pointer rejection on the C ABI entry points.
+    unsafe {
+        assert_eq!(
+            ffi::hmr_conv_select(std::ptr::null(), &mut out_path),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv_select(&valid, std::ptr::null_mut()),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv_path_name(0, std::ptr::null_mut()),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv_workspace(std::ptr::null(), 0, &mut out_bytes),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv_workspace(&valid, 0, std::ptr::null_mut()),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv(std::ptr::null_mut(), &valid, 0, std::ptr::null_mut(), 0),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_conv(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0
+            ),
+            ffi::HMR_INVALID
+        );
+    }
+}
+
+/// `c6g`'s reorder kernel ignores extra x blocks past `K_out`: with `dW` placed inside a larger
+/// device buffer filled with a sentinel pattern after it, extra blocks leave every sentinel word
+/// untouched (closes the surviving c6g reorder mutant from M4 step 8, round 151).
+#[test]
+fn half_conv_c6g_reorder_ignores_extra_blocks() {
+    let _guard = memory_lock();
+    let gpu = crate::Device::Rocm(0);
+    let (n, c, k, h, w) = (1i64, 8i64, 8i64, 7i64, 7i64);
+    let (xs, ws, ys) = (n * c * h * w, k * c * 9, n * k * h * w);
+    let margin = 4096i64;
+    let x = crate::zeros_with(
+        [n as usize, c as usize, h as usize, w as usize],
+        (crate::DType::F16, gpu),
+    );
+    let dy = crate::zeros_with(
+        [n as usize, k as usize, h as usize, w as usize],
+        (crate::DType::F16, gpu),
+    );
+    let sentinel_val = half::f16::from_bits(0x5A5A);
+    let dw_host = vec![sentinel_val; (ws + margin) as usize];
+    let dw = crate::Tensor::from_vec(dw_host, [(ws + margin) as usize]).to(gpu);
+
+    let c6g = conv_path("c6g:g:128x256");
+    let mut d = half_conv_desc(ffi::HMR_CONV_BACKWARD_WEIGHT, [n, c, h, w], k, 3, 1, 1);
+    d.x = super::copy::buffer("c6g_test", &x.data()).ptr().cast();
+    d.y = super::copy::buffer("c6g_test", &dy.data()).ptr().cast();
+    d.weight = super::copy::buffer("c6g_test", &dw.data()).ptr().cast();
+    assert_eq!(xs, x.num_elements() as i64);
+    assert_eq!(ys, dy.num_elements() as i64);
+    let bytes = super::conv::workspace_bytes(&d, c6g);
+    let work = super::workspace(bytes, gpu);
+    let ws_ptr = work.as_ref().map_or(std::ptr::null_mut(), |t| {
+        super::copy::buffer("c6g_test", &t.data()).ptr().cast()
+    });
+    let dw_data = dw.data();
+    let ctx = super::copy::buffer("c6g_test", &dw_data).context();
+
+    // SAFETY: valid device buffers sized for `d` plus `margin` sentinel elements after `dW`.
+    unsafe { ffi::hmr_test_conv_extra_blocks(37) };
+    let res = super::context::exec(0, || {
+        // SAFETY: as above.
+        super::call(unsafe { ffi::hmr_conv(ctx.raw(), &d, c6g, ws_ptr, bytes) })
+    });
+    // SAFETY: restore thread-local test hook.
+    unsafe { ffi::hmr_test_conv_extra_blocks(0) };
+    super::expect(res);
+
+    let back: Vec<half::f16> = dw.to(crate::Device::Cpu).to_vec();
+    assert!(
+        back[ws as usize..].iter().all(|v| v.to_bits() == 0x5A5A),
+        "c6g reorder wrote past dW into the trailing sentinel region"
+    );
+}
+
 /// The rules split the weight's gradient when it has fewer than 2^14 elements and at least 257
 /// terms per element, into chunks of at least 256 terms, as many as bring the threads up to
 /// 2^19: the boundaries of the conditions, and the workspace of the chunks' sums (4 bytes for
@@ -3044,7 +3498,10 @@ fn conv_paths_can_be_forced_and_descriptions_are_checked() {
     super::conv::force_path(Some(ffi::HMR_CONV_PATHS));
     assert_eq!(
         message(&|| select(&conv_desc(F, [1, 1, 4, 4], 1, 1))),
-        "convolution path 2 can't take this description: unknown path 2"
+        format!(
+            "convolution path {p} can't take this description: unknown path {p}",
+            p = ffi::HMR_CONV_PATHS
+        )
     );
     super::conv::force_path(None);
     assert!(message(&|| drop(super::conv::path_name(ffi::HMR_CONV_PATHS))).contains("unknown"));

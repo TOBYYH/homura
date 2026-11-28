@@ -14,10 +14,14 @@
 // workspace and adds the chunks in order: the same result in every process, no atomics.
 //
 // The selection is a fixed function of the description, as for the matrix products; the fast
-// paths of M4 steps 8 to 10 are added to it, each with a predicate of what it takes.
+// paths of M4 steps 8 to 10 are added to it, each with a predicate of what it takes. Step 8: the
+// half-precision paths (csrc/conv_h.hpp), chosen by rocm-exp's K9 rules (conv/k9b_rules.py,
+// half_rule_k9b) where their conditions hold, the generic path otherwise.
 #include <algorithm>
+#include <cstring>
 #include <string>
 
+#include "conv_h.hpp"
 #include "elem.hpp"
 #include "kernel.hpp"
 
@@ -26,10 +30,41 @@ namespace {
 
 // hmr_test_force_conv_path: the path hmr_conv_select chooses on this thread, or -1.
 thread_local int32_t forced_conv_path = -1;
+// hmr_test_conv_extra_blocks: blocks added along x to the half-precision paths' launches.
+thread_local unsigned extra_blocks = 0;
 // hmr_test_conv_calls: the hmr_conv calls that queued work on this thread, per direction.
 thread_local int64_t conv_calls[3] = {0, 0, 0};
 
-const char *const kConvPathNames[HMR_CONV_PATHS] = {"c7x", "c7x_split"};
+static_assert(HMR_CONV_HALF_FIRST == 2 &&
+                  HMR_CONV_PATHS ==
+                      HMR_CONV_HALF_FIRST + kHalfForwardPaths + kHalfBackwardDataPaths + kHalfBackwardWeightPaths,
+              "the path numbers of homura_rocm.h and the tables of csrc/conv_h.hpp");
+
+// The half-precision path of a number (nullptr for the generic paths): the forward table, then
+// the input's gradient, then the weight's.
+const HalfConvPath *half_path(int32_t path) {
+    if (path < HMR_CONV_HALF_FIRST || path >= HMR_CONV_PATHS) return nullptr;
+    int32_t i = path - HMR_CONV_HALF_FIRST;
+    if (i < kHalfForwardPaths) return &half_forward_paths()[i];
+    i -= kHalfForwardPaths;
+    if (i < kHalfBackwardDataPaths) return &half_backward_data_paths()[i];
+    return &half_backward_weight_paths()[i - kHalfBackwardDataPaths];
+}
+
+const char *path_name(int32_t path) {
+    if (path == HMR_CONV_C7X) return "c7x";
+    if (path == HMR_CONV_C7X_SPLIT) return "c7x_split";
+    return half_path(path)->name;
+}
+
+// The number of the half-precision path `name` of `direction`, or -1.
+int32_t half_path_number(const char *name, int direction) {
+    for (int32_t p = HMR_CONV_HALF_FIRST; p < HMR_CONV_PATHS; ++p) {
+        const HalfConvPath *h = half_path(p);
+        if (h->direction == direction && std::strcmp(h->name, name) == 0) return p;
+    }
+    return -1;
+}
 
 // The split of W, for weight gradients of fewer than kFillThreads elements (one thread each
 // can't fill the GPU): chunks of at least kMinChunk terms, as many as bring the threads
@@ -490,7 +525,38 @@ void split_plan(const hmr_conv_desc &d, int64_t &chunks, int64_t &len) {
 }
 
 // Why `path` doesn't take `d` (empty: it does).
+// The conditions every half-precision path shares (rocm-exp's C series): F16 / BF16, groups 1,
+// dilation 1, square kernels, one stride and one padding for both dimensions; every tensor below
+// kHalfOob / 2 elements (32-bit element offsets, the buffer ranges of 2 * n bytes and the
+// out-of-range offset kHalfOob that reads zero); tensors at 16-byte aligned addresses (the
+// 128-bit loads and stores; review/M4.md step 8, decision 8-3).
+std::string half_common_refusal(const hmr_conv_desc &d) {
+    if (d.dtype != HMR_F16 && d.dtype != HMR_BF16) return "it computes F16 and BF16 only";
+    if (d.n == 0) return "empty batch";
+    if (d.groups != 1) return "groups must be 1";
+    if (d.dilation[0] != 1 || d.dilation[1] != 1) return "dilation must be 1";
+    if (d.kh != d.kw || d.stride[0] != d.stride[1]) return "square kernels and strides only";
+    if (d.padding[1] != d.padding[0] || d.padding[2] != d.padding[0] || d.padding[3] != d.padding[0]) {
+        return "the same padding on all four sides only";
+    }
+    int64_t xs = 0, ws = 0, ys = 0;
+    counts(d, xs, ws, ys);
+    // kHalfOob / 2 = 2^29 - 8: leaves room for the OOB sentinel offset.
+    const int64_t limit = kHalfOob / 2;
+    if (xs >= limit || ws >= limit || ys >= limit) return "a tensor has 2^29 elements or more";
+    for (const void *p : {static_cast<const void *>(d.x), static_cast<const void *>(d.weight),
+                          static_cast<const void *>(d.y)}) {
+        if (reinterpret_cast<uintptr_t>(p) % 16 != 0) return "a tensor is not 16-byte aligned";
+    }
+    return "";
+}
+
 std::string refusal(int32_t path, const hmr_conv_desc &d) {
+    if (const HalfConvPath *h = half_path(path)) {
+        if (d.direction != h->direction) return "it computes another direction";
+        std::string why = half_common_refusal(d);
+        return why.empty() ? h->refusal(d) : why;
+    }
     if (path == HMR_CONV_C7X) return "";
     if (path == HMR_CONV_C7X_SPLIT) {
         if (d.direction != HMR_CONV_BACKWARD_WEIGHT) return "it computes weight gradients only";
@@ -502,9 +568,288 @@ std::string refusal(int32_t path, const hmr_conv_desc &d) {
     return "unknown path " + std::to_string(path);
 }
 
-// The path the rules choose: the split path for a weight gradient whose elements are too few to
-// fill the GPU while each has many terms.
+// rocm-exp's forward rule (conv/fwd_rules.py with K9a's R1a2, conv/k9b_rules.py), for the
+// kernels it covers: 1 x 1 without padding, 3 x 3 with padding 1 (stride 1 or 2), the 7 x 7
+// stride 2 stem with padding 3. "small" is the N = 1 regime (few work-groups), N <= 4. Measured
+// on ResNet-18 / -50 at N = 1 and 32 (and N = 4 / 8 / 16 held out); elsewhere it extrapolates
+// (review/M4.md step 8, decision 8-2).
+const char *half_forward_rule(const hmr_conv_desc &d) {
+    const int64_t n = d.n, c = d.c, k = d.k, kh = d.kh, s = d.stride[0], ow = d.ow, P = d.oh * d.ow;
+    const bool small = n <= 4;
+    if (small && kh == 3 && s == 1 && c <= 128 && c % 32 == 0 && ow % 4 == 0) return "c2:rp:64x64v4hp";
+    if (kh == 7) return small ? "c2:c:64x64v4hp" : "c2:c:64x128v4hp";
+    if (kh == 3) {
+        if (small) {
+            if (c * 9 >= 2304 && P <= 49) return "c2:c:64x64v4hos8p";
+            return c >= 256 ? "c3:n:64x64s4pk2" : "c3:n:64x64pk2";
+        }
+        if (c < 128) return k == 64 ? "c2:r:64x64v4h" : "c2:r:128x64v4hp";
+        if (c == 128 && k > c) return "c3:n:256x64pi";
+        return "c3:n:128x64pi";
+    }
+    if (s == 2) {
+        if (small) {
+            if (ow % 2) return c >= 1024 ? "c1a:u:32x64v4w2p2" : "c1a:16x64v1r";
+            if (c >= 512 || (c >= 128 && P <= 196)) return "c1a:64x64v2rp1";
+            return c <= 64 ? "c1a:64x64v2r" : "c1a:128x64v2r";
+        }
+        if (ow % 2) return c >= 1024 ? "c3:n:128x128pi" : "c1a:u:128x64v4p1";
+        if (c <= 64) return "c1a:64x64v2r";
+        if (c >= 512) return "c1a:256x64v2rp1";
+        return P >= 784 && c >= 256 ? "c1a:256x64v1r" : "c1a:128x64v2r";
+    }
+    if (small) {
+        if (c >= 2048) return "c1a:128x64v4s8p1k2";
+        if (c >= 512) return c == 512 && k == 256 ? "c1a:32x64v4w2p2" : "c1a:32x64v4w2p2k2";
+        if (c <= 64 && k >= 256) return "c1a:128x64v4";
+        if (c == 128) return "c1a:64x64v4";
+        if (P >= 3136 && k <= 64) return "c1a:32x64v4w2p1";
+        return "c1a:32x64v4w2";
+    }
+    // Large tiles only with enough work-groups (held out N = 8 / 16: the narrow tiles win below).
+    if (k == 64) {
+        if (c == 64) return "c1a:64x64v4";
+        return n * ceil_div(P, 256) >= 256 ? "c1a:64x256" : "c1a:32x64v4w2p1";
+    }
+    if (P <= 196 && k >= 1024) return "c3:n:128x128pi";
+    if (49 < P && P <= 196 && c >= 1024) return "c1a:128x256p1";
+    if (P <= 49) return "c1a:128x64v4p1";
+    if (c >= 512) return k <= 128 ? "c1a:128x64v4p1" : "c1a:256x64v4p1";
+    if (c == 64 && n * ceil_div(P, 64) * ceil_div(k, 256) >= 1024) return "c1a:256x64v4";
+    return "c1a:128x64v4";
+}
+
+// rocm-exp's backward-data rule (conv/bwd_rules.py), for 1 x 1 padding 0 and 3 x 3 padding 1 at
+// stride 1 or 2 (the stem's input needs no gradient: no rule, the generic path). c: the channels
+// of the input's gradient, k: those of the output gradient (the GEMM is M = c, K = k * taps), P:
+// the output gradient's pixels per image.
+const char *half_backward_data_rule(const hmr_conv_desc &d) {
+    const int64_t n = d.n, c = d.c, k = d.k, kh = d.kh, s = d.stride[0], ow = d.ow, P = d.oh * d.ow;
+    const bool small = n <= 4;
+    if (kh == 7) return nullptr;
+    if (kh == 1 && s == 1) {
+        if (small) {
+            if (k >= 2048 && c <= 512) return "c5n:t:32x64v1a2s4p2k2";
+            if (c >= 256 && k <= 256 && P >= 784) return "c5n:t:64x64v1a4p";
+            return "c5n:t:32x64v1a2p2k2";
+        }
+        if (P <= 196) {
+            if (c >= 1024 || k >= 2048) return c >= 1024 ? "c5:b:128x128pi" : "c5:b:128x64pi";
+            return "c5n:t:128x256v8a4p";
+        }
+        if (P <= 784) return c >= 512 ? "c5n:t:256x64v1a4p" : "c5n:t:128x128v1a4p";
+        return c <= 64 ? "c5n:t:64x256v8a4p" : "c5n:t:128x64v1a4p";
+    }
+    if (kh == 1) {
+        if (small) {
+            if (c >= 512 && P == 196) return "c5:b:64x64pk2r";
+            if (P <= 49) return "c5n:t:64x64v1a4s4pk2";
+            return "c5n:t:32x64v4a2pk2";
+        }
+        if (c >= 512 && P >= 196) return "c5n:t:256x64v4a4p";
+        if (c <= 64) return "c5n:t:32x64v4a2pk2";
+        return ow % 4 == 0 ? "c5n:t:128x64v4a4p" : "c5n:t:128x64v2a4p";
+    }
+    if (s == 1) {
+        if (small) {
+            if (P <= 49) return "c5n:t:128x64v1a4p2";
+            return c >= 256 ? "c5:b:64x64s4pk2" : "c5:b:64x64pk2";
+        }
+        if (c <= 64) return "c5r:rb:64x64v4h";
+        return "c5:b:128x64pi";
+    }
+    if (small) {
+        if (P <= 49) return c >= 512 ? "c5n:t:128x64v1a4p2" : "c5n:t:32x64v1a2p2k2";
+        return P >= 784 ? "c5:b:64x64pk2r" : "c5:b:64x64pk2";
+    }
+    if (c <= 64) return "c5:b:64x64pk2r";
+    if (c == 256 && k == 256) return "c5:b:256x64pir";
+    return "c5:b:128x64pir";
+}
+
+int64_t pow2_floor(int64_t x) {
+    int64_t p = 1;
+    while (p * 2 <= x) p *= 2;
+    return p;
+}
+
+// A weight-gradient rule's choice: path name (without "/sS") and runtime reduction split S.
+struct WeightChoice {
+    const char *name;
+    int64_t split;
+};
+
+// rocm-exp's weight-gradient rule for one batch regime (conv/wrw_rules.py, rule): a
+// configuration with its split of the reduction (F32 partial sums).
+WeightChoice weight_rule_at(const hmr_conv_desc &d, int64_t n) {
+    const int64_t c = d.c, k = d.k, kh = d.kh, s = d.stride[0], P = d.oh * d.ow;
+    const bool small = n <= 4;
+    if (kh == 7) return small ? WeightChoice{"c6t:t:32x160p", 32} : WeightChoice{"c6t:t:64x160p/g2", 64};
+    if (kh == 1) {
+        if (small) {
+            if (P <= 49) return {c >= 1024 ? "c6n:n:128x128pu1" : "c6n:n:64x64pu1", 1};
+            if (P <= 196) return {"c6n:n:64x64pu4", 1};
+            if (P <= 784) {
+                if (s == 2) return {"c6n:n:64x64p", c * k <= 8192 ? 4 : 2};
+                if (std::min(c, k) >= 256) return {"c6n:n:64x64p", 2};
+                return {k > c ? "c6n:n:128x64p" : "c6n:n:64x128p", 4};
+            }
+            if (c >= 256) return k <= 64 ? WeightChoice{"c6n:n:64x128p", 16} : WeightChoice{"c6n:n:64x64p", 8};
+            return {"c6n:n:64x64p", 16};
+        }
+        const int64_t ck = c * k;
+        if (P <= 49) return s == 2 && ck <= 131072 ? WeightChoice{"c6n:n:64x64pu1", 4} : WeightChoice{"c6n:n:128x128pu1", 1};
+        if (P <= 196) {
+            if (s == 2) return ck <= 32768 ? WeightChoice{"c6n:n:64x64pu4", 8} : WeightChoice{"c6n:n:128x128pu4", 2};
+            return {"c6n:n:128x128pu4", ck <= 262144 ? 4 : 2};
+        }
+        if (P <= 784) {
+            if (s == 2) return ck <= 8192 ? WeightChoice{"c6n:n:64x64p", 32} : WeightChoice{"c6n:n:256x128p", 16};
+            return {"c6n:n:128x128p", std::min(c, k) <= 128 ? 16 : 8};
+        }
+        if (ck <= 4096) return {"c6n:n:64x64p", 64};
+        if (ck <= 16384) return {k > c ? "c6n:n:128x64p" : "c6n:n:64x128p", 64};
+        return {"c6n:n:64x128p", 16};
+    }
+    if (small) {
+        if (P <= 49) return {s == 1 ? "c6t:t:128x192p" : "c6t:t:64x192p", 1};
+        if (P <= 196) return {"c6t:t:64x96p", 1};
+        if (P <= 784) return {c <= 64 ? "c6t:t:64x48p/g4" : "c6t:t:64x96p/g4", 1};
+        return {"c6t:t:64x48p", 8};
+    }
+    if (P <= 49) {
+        if (c >= 512 && n * P < 16 * 49) return {s == 1 ? "c6t:t:128x192p" : "c6t:t:64x192p", 1};
+        return {c >= 512 ? "c6g:g:128x256" : "c6t:t:64x192p/g2", 1};
+    }
+    if (P <= 196) return {"c6t:t:128x192p", c >= 256 ? 4 : 8};
+    if (P <= 784) return {"c6t:t:128x192p", c <= 64 ? 32 : 16};
+    return {"c6t:t:64x192p/g2", 32};
+}
+
+// rocm-exp's weight-gradient rule (conv/k9b_rules.py half_rule_k9b with K9a's R1e for 1 x 1
+// stride 2, and conv/wrw_rules.py rule_k6: between the two batch regimes (4 < N < 32) the
+// N = 32 configuration with the split scaled by N / 32, c6g only from N * P >= 16 * 49).
+WeightChoice half_weight_rule(const hmr_conv_desc &d) {
+    const int64_t n = d.n, c = d.c, k = d.k, P = d.oh * d.ow;
+    if (d.kh == 1 && d.stride[0] == 2) {
+        if (n <= 4 && P <= 49) return {c >= 1024 ? "c6n:n:128x128pu1/r" : "c6n:n:64x64pu1/r", 1};
+        if (n >= 32 && P >= 784) {
+            const int64_t ck = c * k;
+            return {ck <= 8192 ? "c6n:n:64x64pu4/r" : "c6n:n:128x128pu4/r", ck <= 8192 ? 32 : 16};
+        }
+    }
+    if (n <= 4 || n >= 32) return weight_rule_at(d, n);
+    WeightChoice cfg = weight_rule_at(d, 32);
+    if (std::strncmp(cfg.name, "c6g:", 4) == 0 && n * P < 16 * 49) return weight_rule_at(d, 1);
+    if (cfg.split > 1) cfg.split = pow2_floor(std::max<int64_t>(1, cfg.split * n / 32));
+    return cfg;
+}
+
+// Whether a c6n path's load-width condition fails for `d` (used so the c6n U = 1 fallback can
+// keep the primary rule's split without calling refusal recursively).
+bool c6n_load_width_refused(const hmr_conv_desc &d, const char *name) {
+    if (std::strncmp(name, "c6n:", 4) != 0) return false;
+    const bool rs = std::strstr(name, "/r") != nullptr;
+    const int u = std::strstr(name, "pu1") != nullptr ? 1 : std::strstr(name, "pu4") != nullptr ? 4 : 8;
+    return (d.oh * d.ow) % u != 0 || (rs && d.stride[0] == 2 && d.ow % u != 0);
+}
+
+// Secondary WMMA paths tried when the primary K9 rule choice refuses an extrapolated shape
+// (for example odd widths where OW % 4 != 0, C > 512 where c6g's LDS row is too small, P % 8 != 0
+// for c6n, or a tile whose grid.y/z exceeds HIP's 65535 limit; review/M4.md step 8, round 151).
+int half_fallbacks(const hmr_conv_desc &d, const char *(&out)[4]) {
+    const int64_t kh = d.kh, s = d.stride[0];
+    if (d.direction == HMR_CONV_FORWARD) {
+        if (kh == 1 && s == 1) {
+            out[0] = "c1a:128x64v4";
+            out[1] = "c1a:256x64v4";
+            return 2;
+        }
+        if (kh == 1) {
+            out[0] = "c1a:u:128x64v4p1";
+            out[1] = "c1a:u:32x64v4w2p2";
+            out[2] = "c3:n:128x128pi";
+            return 3;
+        }
+        if (kh == 3) {
+            out[0] = "c3:n:128x64pi";
+            out[1] = "c3:n:256x64pi";
+            out[2] = "c2:c:64x64v4hos8p";
+            return 3;
+        }
+        out[0] = "c2:c:64x128v4hp";
+        out[1] = "c2:c:64x64v4hp";
+        return 2;
+    }
+    if (d.direction == HMR_CONV_BACKWARD_DATA) {
+        if (kh == 1 && s == 1) {
+            out[0] = "c5n:t:128x64v1a4p";
+            out[1] = "c5n:t:256x64v1a4p";
+            out[2] = "c5:b:128x64pi";
+            return 3;
+        }
+        if (kh == 1) {
+            out[0] = "c5n:t:128x64v2a4p";
+            out[1] = "c5n:t:64x64v1a4s4pk2";
+            out[2] = "c5:b:64x64pk2r";
+            return 3;
+        }
+        if (s == 1) {
+            out[0] = "c5:b:128x64pi";
+            out[1] = "c5n:t:128x64v1a4p2";
+            return 2;
+        }
+        out[0] = "c5:b:128x64pir";
+        out[1] = "c5:b:256x64pir";
+        out[2] = "c5n:t:128x64v1a4p2";
+        return 3;
+    }
+    if (kh == 1) {
+        out[0] = "c6n:n:128x128pu1";
+        out[1] = "c6n:n:64x64pu1";
+        out[2] = "c6n:n:256x128p";
+        return 3;
+    }
+    if (kh == 3) {
+        out[0] = "c6t:t:128x192p";
+        out[1] = "c6t:t:64x192p";
+        return 2;
+    }
+    out[0] = "c6t:t:64x160p/g2";
+    out[1] = "c6t:t:32x160p";
+    return 2;
+}
+
+// The half-precision path the rules choose for `d`, or -1 (outside the rules' kernels, or no
+// candidate's conditions hold).
+int32_t half_choice(const hmr_conv_desc &d) {
+    if (!half_common_refusal(d).empty()) return -1;
+    const int64_t kh = d.kh, s = d.stride[0], pad = d.padding[0];
+    const bool covered = (kh == 1 && pad == 0 && (s == 1 || s == 2)) ||
+                         (kh == 3 && pad == 1 && (s == 1 || s == 2)) || (kh == 7 && pad == 3 && s == 2);
+    if (!covered) return -1;
+    const char *name = d.direction == HMR_CONV_FORWARD         ? half_forward_rule(d)
+                       : d.direction == HMR_CONV_BACKWARD_DATA ? half_backward_data_rule(d)
+                                                               : half_weight_rule(d).name;
+    if (name == nullptr) return -1;
+    const int32_t p = half_path_number(name, d.direction);
+    if (p >= 0 && refusal(p, d).empty()) return p;
+    const char *alts[4] = {};
+    const int n = half_fallbacks(d, alts);
+    for (int i = 0; i < n; ++i) {
+        if (std::strcmp(alts[i], name) == 0) continue;
+        const int32_t q = half_path_number(alts[i], d.direction);
+        if (q >= 0 && refusal(q, d).empty()) return q;
+    }
+    return -1;
+}
+
+// The path the rules choose: a half-precision path where one takes the description; else the
+// generic path, split for a weight gradient whose elements are too few to fill the GPU while
+// each has many terms.
 int32_t choose(const hmr_conv_desc &d) {
+    const int32_t half = half_choice(d);
+    if (half >= 0) return half;
     if (d.direction != HMR_CONV_BACKWARD_WEIGHT) return HMR_CONV_C7X;
     int64_t m = 0, terms = 0;
     weight_sizes(d, m, terms);
@@ -515,6 +860,10 @@ int32_t choose(const hmr_conv_desc &d) {
 
 hmr_status workspace_of(int32_t path, const hmr_conv_desc &d, int64_t &bytes) {
     bytes = 0;
+    if (const HalfConvPath *h = half_path(path)) {
+        if (!h->workspace(d, bytes)) return fail(HMR_INVALID, "the workspace is too large");
+        return HMR_OK;
+    }
     if (path != HMR_CONV_C7X_SPLIT) return HMR_OK;
     int64_t chunks = 0, len = 0, m = 0, terms = 0, words = 0;
     split_plan(d, chunks, len);
@@ -578,12 +927,28 @@ int64_t written(const hmr_conv_desc &d) {
 }
 
 }  // namespace
+
+unsigned half_test_extra_blocks() { return extra_blocks; }
+
+// The split of the reduction of weight-gradient path `name` for `d`: the rules' split when they
+// choose that path for `d` (or when `c6n:n:128x128pu1` stands in for a c6n path whose load width
+// didn't divide the plane), else 1 (a path forced on another description).
+int64_t half_weight_split(const hmr_conv_desc &d, const char *name) {
+    const WeightChoice chosen = half_weight_rule(d);
+    if (std::strcmp(chosen.name, name) == 0) return chosen.split;
+    if (d.kh == 1 && std::strcmp(name, "c6n:n:128x128pu1") == 0 && c6n_load_width_refused(d, chosen.name)) {
+        return chosen.split;
+    }
+    return 1;
+}
+
 }  // namespace hmr
 
 extern "C" {
 
 hmr_status hmr_conv_select(const hmr_conv_desc *desc, int32_t *path) {
     return hmr::guarded([&] {
+        if (desc == nullptr || path == nullptr) return hmr::fail(HMR_INVALID, "null argument");
         const hmr_conv_desc &d = *desc;
         if (hmr_status s = hmr::check(d)) return s;
         const int32_t chosen = hmr::forced_conv_path >= 0 ? hmr::forced_conv_path : hmr::choose(d);
@@ -599,16 +964,18 @@ hmr_status hmr_conv_select(const hmr_conv_desc *desc, int32_t *path) {
 
 hmr_status hmr_conv_path_name(int32_t path, const char **name) {
     return hmr::guarded([&] {
+        if (name == nullptr) return hmr::fail(HMR_INVALID, "null argument");
         if (path < 0 || path >= HMR_CONV_PATHS) {
             return hmr::fail(HMR_INVALID, "unknown convolution path " + std::to_string(path));
         }
-        *name = hmr::kConvPathNames[path];
+        *name = hmr::path_name(path);
         return HMR_OK;
     });
 }
 
 hmr_status hmr_conv_workspace(const hmr_conv_desc *desc, int32_t path, int64_t *bytes) {
     return hmr::guarded([&] {
+        if (desc == nullptr || bytes == nullptr) return hmr::fail(HMR_INVALID, "null argument");
         if (hmr_status s = hmr::check(*desc)) return s;
         const std::string why = hmr::refusal(path, *desc);
         if (!why.empty()) return hmr::fail(HMR_INVALID, "convolution path: " + why);
@@ -619,6 +986,7 @@ hmr_status hmr_conv_workspace(const hmr_conv_desc *desc, int32_t path, int64_t *
 hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, void *workspace,
                     int64_t workspace_bytes) {
     return hmr::guarded([&] {
+        if (ctx == nullptr || desc == nullptr) return hmr::fail(HMR_INVALID, "null argument");
         const hmr_conv_desc &d = *desc;
         if (hmr_status s = hmr::check(d)) return s;
         if (hmr_status s = hmr::check_addresses(d)) return s;
@@ -633,6 +1001,10 @@ hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, 
             return hmr::launch_on(ctx, "hmr_conv", [](hipStream_t) { return true; });
         }
         hmr_status s = hmr::launch_on(ctx, "hmr_conv", [&](hipStream_t stream) {
+            if (const hmr::HalfConvPath *h = hmr::half_path(path)) {
+                h->launch(d, workspace, stream);
+                return true;
+            }
             return hmr::select(d.dtype, hmr::FloatDtypes{}, [&](auto tag) {
                        hmr::launch_conv<decltype(tag)::v>(d, path, workspace, stream);
                        return true;
@@ -649,7 +1021,10 @@ hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, 
 
 void hmr_test_force_conv_path(int32_t path) { hmr::forced_conv_path = path; }
 
+void hmr_test_conv_extra_blocks(uint32_t blocks) { hmr::extra_blocks = blocks; }
+
 void hmr_test_conv_calls(int64_t *counts) {
+    if (counts == nullptr) return;
     for (int k = 0; k < 3; ++k) counts[k] = hmr::conv_calls[k];
 }
 

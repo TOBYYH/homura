@@ -10,6 +10,12 @@ Use `--match-base` when comparing pre- vs post-refactor objects whose kernel par
 changed (matches on the demangled name without the parameter list). Under `--fail-on-regression`,
 unbundle errors, empty kernel coverage, unmatched files/kernels (unless `--allow-unmatched`),
 and `--match-base` key collisions fail the gate instead of passing silently.
+
+`--known FILE` lists reviewed occupancy drops, one per line (`#` starts a comment):
+`<file> <occ_a> <occ_b> <vgpr_a> <vgpr_b> <mangled kernel name>`. A drop is known only when
+the file, the name and both occupancies match a line and the candidate uses at most the listed
+VGPRs; it is then reported but not counted as a regression. A listed drop that no longer
+occurs fails `--fail-on-regression`, so the list stays exact.
 """
 
 from __future__ import annotations
@@ -189,6 +195,25 @@ def rekey_by_base(d: dict, cxxfilt: str) -> tuple[dict, list[str]]:
     return res, collisions
 
 
+def parse_known(path: Path) -> dict[tuple[str, str], tuple[int, int, int, int]]:
+    """Reviewed occupancy drops of `--known`: (file, kernel) -> (occ_a, occ_b, vgpr_a, vgpr_b)."""
+    known = {}
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        f = line.split()
+        if len(f) != 6:
+            raise SystemExit(f"{path}:{n}: expected 6 fields, got {len(f)}")
+        known[(f[0], f[5])] = tuple(int(v) for v in f[1:5])
+    return known
+
+
+def is_known(known: dict, fname: str, name: str, oa: int, ob: int, vb: int) -> bool:
+    k = known.get((fname, name))
+    return k is not None and k[0] == oa and k[1] == ob and vb <= k[3]
+
+
 def self_test() -> int:
     rocm_llvm = "/opt/rocm/llvm/bin"
     cxxfilt = find_tool([f"{rocm_llvm}/llvm-cxxfilt", "c++filt"])
@@ -239,7 +264,23 @@ def self_test() -> int:
         print(f"FAIL self-test (rekey collision): expected ['foo'], got {collisions}")
         return 1
 
-    print("ok   self-test (3 cases)")
+    # 4. --known: an exact entry matches; another occupancy, more VGPRs or another file don't.
+    with tempfile.TemporaryDirectory() as td:
+        kf = Path(td) / "known.txt"
+        kf.write_text("# reviewed\nx.o 12 10 119 137 _Z1kv  # comment\n")
+        known = parse_known(kf)
+        checks = [
+            (is_known(known, "x.o", "_Z1kv", 12, 10, 137), True),
+            (is_known(known, "x.o", "_Z1kv", 12, 10, 136), True),
+            (is_known(known, "x.o", "_Z1kv", 12, 10, 138), False),
+            (is_known(known, "x.o", "_Z1kv", 12, 9, 137), False),
+            (is_known(known, "y.o", "_Z1kv", 12, 10, 137), False),
+        ]
+        if [c for c, _ in checks] != [e for _, e in checks]:
+            print(f"FAIL self-test (known): {checks}")
+            return 1
+
+    print("ok   self-test (4 cases)")
     return 0
 
 
@@ -263,6 +304,11 @@ def main() -> int:
         "--fail-on-regression",
         action="store_true",
         help="Exit 1 on occupancy drop, new VGPR spill, scratch increase, unbundle/coverage error, or unmatched items",
+    )
+    ap.add_argument(
+        "--known",
+        type=Path,
+        help="Reviewed occupancy drops that are reported but not counted (see the module docstring)",
     )
     ap.add_argument("--self-test", action="store_true", help="Run internal self-tests and exit")
     args = ap.parse_args()
@@ -296,6 +342,9 @@ def main() -> int:
     only_b_kernels: list[str] = []
     base_collisions: list[str] = []
     occ_drops: list[str] = []
+    known = parse_known(args.known) if args.known else {}
+    known_seen: set[tuple[str, str]] = set()
+    known_drops: list[str] = []
     new_vspills: list[str] = []
     scratch_up: list[str] = []
     vgpr_deltas: list[tuple[int, str]] = []
@@ -353,7 +402,12 @@ def main() -> int:
                 oa = occupancy_gfx12(a.get("vgpr", 0), a.get("lds", 0), a.get("max_wg", 0))
                 ob = occupancy_gfx12(b.get("vgpr", 0), b.get("lds", 0), b.get("max_wg", 0))
                 short = f"{fname}:{name[:90]}"
-                if ob < oa:
+                if ob < oa and is_known(known, fname, name, oa, ob, b.get("vgpr", 0)):
+                    known_seen.add((fname, name))
+                    known_drops.append(
+                        f"{short} occ {oa}->{ob} (vgpr {a.get('vgpr',0)}->{b.get('vgpr',0)})"
+                    )
+                elif ob < oa:
                     occ_drops.append(
                         f"{short} occ {oa}->{ob} (vgpr {a.get('vgpr',0)}->{b.get('vgpr',0)})"
                     )
@@ -399,8 +453,15 @@ def main() -> int:
         f"unmatched kernels: {len(only_a_kernels)} only-a / {len(only_b_kernels)} only-b, "
         f"base collisions: {len(base_collisions)}"
     )
+    stale_known = sorted(set(known) - known_seen)
+    if args.known:
+        print(f"known occupancy drops: {len(known_drops)} of {len(known)} listed, stale: {len(stale_known)}")
     for line in occ_drops + new_vspills + scratch_up:
         print(f"  REGRESSION: {line}")
+    for line in known_drops:
+        print(f"  KNOWN: {line}")
+    for f, n in stale_known:
+        print(f"  STALE KNOWN: {f}:{n[:90]} (listed in --known, not a drop any more)")
     for line in coverage_errors + base_collisions:
         print(f"  COVERAGE ERROR: {line}")
     for line in only_a_files[:10]:
@@ -421,7 +482,9 @@ def main() -> int:
             print(f"  {line}")
 
     if args.fail_on_regression:
-        failed = bool(occ_drops or new_vspills or scratch_up or coverage_errors or base_collisions)
+        failed = bool(
+            occ_drops or new_vspills or scratch_up or coverage_errors or base_collisions or stale_known
+        )
         if total_kernels == 0:
             print("  COVERAGE ERROR: no kernels compared")
             failed = True

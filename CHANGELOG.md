@@ -86,6 +86,19 @@ All notable changes to this project are documented in this file. The format is b
   gradients are summed in chunks of a length the shape fixes, so the same inputs give the same
   bits in every process. This first kernel is a generic one, not yet tuned for speed. The CPU
   keeps its composite convolution and graph.
+- Batch normalization on ROCm GPUs (`batch_norm`, and so `BatchNorm2d`) with dedicated kernels:
+  the training statistics with the update of the running ones, the evaluation statistics, the
+  normalization, and the gradients of the input, the weight and the bias without
+  `create_graph`. Each value is computed with the operations, dtypes and roundings of the
+  composite implementation the CPU runs, and the sums with the plans of the GPU's reductions, so
+  the results are those of the composite implementation on the GPU bit for bit (up to NaN
+  payloads) and differ from the CPU's only in the order of the f64 additions (evaluation mode's
+  output and input gradient are the CPU's bits). The graph is the same `NativeBatchNormBackward0`;
+  in training on the GPU it also keeps the saved mean and invstd (C values each), so the
+  backward pass doesn't compute them again. With `create_graph` the backward pass runs the
+  composite operations, as before. A ResNet layer of 32 × 64 × 112 × 112 in F32 normalizes about
+  3 times as fast as with the composite operations, and with its gradients about 4 times; half
+  precision 5 to 7 times.
 - `Tensor::try_to`, `try_zeros_with`, `try_ones_with` and `try_full_with` return
   `Error::OutOfMemory` (`OutOfMemoryError`: the device, the requested bytes and a message like
   PyTorch's) when a device refuses memory, including the staging of a transfer and a GPU's first

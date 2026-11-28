@@ -33,8 +33,8 @@ fn reduce_code(op: ReduceOp) -> i32 {
 pub(super) struct Reduction {
     /// The merged kept dimensions: sizes, and the strides of the outputs and of the source.
     dims: Vec<(usize, [i64; 2])>,
-    kept: ffi::hmr_tensor_desc,
-    red: ffi::hmr_tensor_desc,
+    pub(super) kept: ffi::hmr_tensor_desc,
+    pub(super) red: ffi::hmr_tensor_desc,
 }
 
 /// The descriptions of a reduction, or `None` when it has no outputs.

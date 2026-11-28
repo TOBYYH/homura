@@ -1,6 +1,7 @@
 // The reduction machinery shared by every kernel that folds the elements of a tensor into fewer
 // outputs: sum, mean, prod, max, min, all, any, var and std, the arg reductions, and BatchNorm's
-// statistics (step 6c), which must give the same bits as mean and var on the same input.
+// sums (csrc/norm.hip), which must give the bits of the sums and means of homura's composite
+// BatchNorm on the same layout.
 //
 // A reduction is described by three tensor descriptions (built by src/backend/rocm/reduce.rs):
 // - `out`: the kept dimensions with the output's contiguous strides;
@@ -24,6 +25,9 @@
 // An op folds elements into an accumulator (Op::Acc, at most 16 bytes):
 //   Acc init() const;                              the empty fold
 //   Acc load(T x, int64_t o, int64_t j) const;     element j of output o
+// or, for an op that reads more than the source (BatchNorm's backward sums read the output
+// gradient at the source's positions), instead of load:
+//   Acc load_at(int64_t at, int64_t o, int64_t j) const;   `at`: the element's source offset
 //   Acc combine(Acc a, Acc b) const;               a's elements come before b's
 // and a sink writes the result of output o:
 //   void put(int64_t o, Acc a, int64_t count) const;   count = nred
@@ -33,6 +37,7 @@
 #pragma once
 
 #include <algorithm>
+#include <type_traits>
 
 #include "kernel.hpp"
 
@@ -76,8 +81,8 @@ inline ReducePlan make_plan(const hmr_tensor_desc &kept, const hmr_tensor_desc &
     p.group = p.step == 1 && p.row >= 256 ? 256 : p.step == 1 && p.row >= 32 ? 32 : 1;
     p.splits = 1;
     if (p.nout > 0 && p.nred > 0) {
-        int64_t lanes = p.nout * p.group;
-        if (lanes < kReduceTargetLanes) {
+        int64_t lanes = 0;
+        if (checked_mul(p.nout, p.group, lanes) && lanes < kReduceTargetLanes) {
             int64_t want = ceil_div(kReduceTargetLanes, lanes);
             int64_t worth = p.nred / (p.group * kReduceMinPerLane);
             p.splits = std::max<int64_t>(1, std::min({want, worth, kReduceMaxSplits}));
@@ -147,22 +152,46 @@ __device__ inline typename Op::Acc group_combine(const Op &op, typename Op::Acc 
     }
 }
 
+// Whether Op reads its elements with load_at (from the source offset) rather than load.
+template <class Op, class = void>
+struct LoadsAt : std::false_type {};
+template <class Op>
+struct LoadsAt<Op, std::void_t<decltype(&Op::load_at)>> : std::true_type {};
+
 // Folds the elements [j0, j1) of output o (at source offset `base`) for lane `lane` of a group
-// of G.
+// of G. When G > 1, make_plan guarantees step == 1.
 template <int G, class Op>
 __device__ inline typename Op::Acc fold_range(const Op &op, const ReduceArgs &a, int64_t o,
                                               int64_t base, int64_t j0, int64_t j1, int lane) {
     using T = typename Op::T;
     const T *src = static_cast<const T *>(a.kept.data);
-    const int64_t row = a.plan.row, step = a.plan.step;
+    const int64_t row = a.plan.row;
+    const bool simple_1d = a.red.ndim <= 1;
+    const bool simple_2d = a.red.ndim == 2;
+    const int64_t s0 = simple_2d ? a.red.strides[0] : 0;
     typename Op::Acc acc = op.init();
     for (int64_t q = j0 / row; q * row < j1; ++q) {
         int64_t first = q * row;
         int64_t lo = j0 > first ? j0 - first : 0;
         int64_t hi = j1 - first < row ? j1 - first : row;
-        int64_t r = base + row_offset(a.red, q);
-        for (int64_t i = lo + lane; i < hi; i += G) {
-            acc = op.combine(acc, op.load(src[r + i * step], o, first + i));
+        int64_t r = base + (simple_1d ? 0 : (simple_2d ? q * s0 : row_offset(a.red, q)));
+        if constexpr (G > 1) {
+            for (int64_t i = lo + lane; i < hi; i += G) {
+                if constexpr (LoadsAt<Op>::value) {
+                    acc = op.combine(acc, op.load_at(r + i, o, first + i));
+                } else {
+                    acc = op.combine(acc, op.load(src[r + i], o, first + i));
+                }
+            }
+        } else {
+            const int64_t step = a.plan.step;
+            for (int64_t i = lo + lane; i < hi; i += G) {
+                if constexpr (LoadsAt<Op>::value) {
+                    acc = op.combine(acc, op.load_at(r + i * step, o, first + i));
+                } else {
+                    acc = op.combine(acc, op.load(src[r + i * step], o, first + i));
+                }
+            }
         }
     }
     return acc;
@@ -343,7 +372,7 @@ struct Extreme {
 };
 
 // The mean of each output in f64 (its sum divided by the count), into `means`: the first pass
-// of var, and of BatchNorm's statistics.
+// of var.
 struct MeanSink {
     double *means;
     __device__ void put(int64_t o, double a, int64_t count) const {
@@ -392,8 +421,7 @@ __global__ void __launch_bounds__(kThreads) deviations_kernel(ReduceArgs a, Sink
     }
 }
 
-// The sum of squared deviations of each output from its mean (var, and BatchNorm's statistics
-// in step 6c), into `sink`: one kernel without chunks, else the means into `means` (nout
+// The sum of squared deviations of each output from its mean (var), into `sink`: one kernel without chunks, else the means into `means` (nout
 // doubles of device memory) and then the deviations, as two reductions.
 template <int DT, class Sink>
 void launch_deviations(const ReduceArgs &a, const Sink &sink, double *means, hipStream_t s) {

@@ -254,6 +254,12 @@ fn check_channels(name: &str, t: Option<&Tensor>, channels: usize) {
 /// running statistics. The sums accumulate in `F64`, so results can differ from PyTorch's in
 /// the last bits.
 ///
+/// On ROCm GPUs dedicated kernels compute the same operations in the same dtypes, with the sums
+/// in the order of the GPU's reductions: the results are those of the operations above on the
+/// GPU, bit for bit, and differ from the CPU's only in the order of the `F64` additions. There
+/// the graph also keeps the saved mean and invstd of a training pass, so that a backward pass
+/// without `create_graph` doesn't compute them again.
+///
 /// ```
 /// use homura::nn::functional::{BatchNormOptions, batch_norm};
 ///
@@ -374,13 +380,7 @@ pub fn batch_norm(
         opmath: opmath(dtype),
         param_dtype,
     };
-    let channel_shape = BatchNorm::channel_shape(input);
-    let per_channel = |t: &Tensor| t.reshape(&channel_shape).to(args.opmath);
-    let n = BatchNorm::count(input);
-    let update = match (running_mean, running_var) {
-        (Some(mean), Some(var)) if training && n > 0 && channels > 0 => Some((mean, var)),
-        _ => None,
-    };
+    let update = updated(running_mean, running_var, training, input);
     // The node's input checks, before the running statistics are written.
     crate::autograd::check_recordable(&[Some(input), weight, bias]);
     if let Some((mean, var)) = update {
@@ -393,7 +393,60 @@ pub fn batch_norm(
             check_no_overlap(target, read.map(|t| t.data()).chain([other.clone()]));
         }
     }
-    let out = {
+    let kernels = crate::ops::batch_norm::uses_kernels(input);
+    let (out, saved) = if kernels && training {
+        let _guard = no_grad();
+        let (out, saved) =
+            crate::ops::batch_norm::train(input, weight, bias, update, momentum, &args);
+        (out, Some(saved))
+    } else if kernels {
+        let _guard = no_grad();
+        let (mean, var) = (running_mean.unwrap(), running_var.unwrap());
+        let out = crate::ops::batch_norm::eval(input, mean, var, weight, bias, &args);
+        (out, None)
+    } else {
+        let out = composite(
+            input,
+            running_mean,
+            running_var,
+            weight,
+            bias,
+            options,
+            &args,
+        );
+        (out, None)
+    };
+    let running = (!training).then(|| Running {
+        mean: running_mean.unwrap(),
+        var: running_var.unwrap(),
+    });
+    formulas::batch_norm(input, weight, bias, running, saved.as_ref(), args, &out);
+    out
+}
+
+/// [`batch_norm`] after its checks, with homura's operations: the reference of the kernels that
+/// some backends have for it (`ops::batch_norm`), which give the same bits.
+#[track_caller]
+fn composite(
+    input: &Tensor,
+    running_mean: Option<&Tensor>,
+    running_var: Option<&Tensor>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    options: BatchNormOptions,
+    args: &BatchNorm,
+) -> Tensor {
+    let BatchNormOptions {
+        training,
+        momentum,
+        eps,
+    } = options;
+    let dtype = input.dtype();
+    let channel_shape = BatchNorm::channel_shape(input);
+    let per_channel = |t: &Tensor| t.reshape(&channel_shape).to(args.opmath);
+    let n = BatchNorm::count(input);
+    let update = updated(running_mean, running_var, training, input);
+    {
         let _guard = no_grad();
         let x = input.to(args.opmath);
         let (mean, invstd) = match (training, running_mean, running_var) {
@@ -420,13 +473,24 @@ pub fn batch_norm(
             None => shift.neg().add(0.0),
         };
         x.mul(&alpha).add(&beta).to(dtype)
-    };
-    let running = (!training).then(|| Running {
-        mean: running_mean.unwrap(),
-        var: running_var.unwrap(),
-    });
-    formulas::batch_norm(input, weight, bias, running, args, &out);
-    out
+    }
+}
+
+/// The running statistics a training pass updates: in training, with elements and channels.
+fn updated<'a>(
+    running_mean: Option<&'a Tensor>,
+    running_var: Option<&'a Tensor>,
+    training: bool,
+    input: &Tensor,
+) -> Option<(&'a Tensor, &'a Tensor)> {
+    match (running_mean, running_var) {
+        (Some(mean), Some(var))
+            if training && BatchNorm::count(input) > 0 && input.shape()[1] > 0 =>
+        {
+            Some((mean, var))
+        }
+        _ => None,
+    }
 }
 
 /// PyTorch's CPU update of the running statistics with the batch `mean` and `var_sum` (in

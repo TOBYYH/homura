@@ -671,6 +671,102 @@ hmr_status hmr_conv_workspace(const hmr_conv_desc *desc, int32_t path, int64_t *
 hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, void *workspace,
                     int64_t workspace_bytes);
 
+/*
+ * Batch normalization (csrc/norm.hip): the forward pass and the gradients of homura's
+ * batch_norm on ROCm, with the operations and roundings of its CPU implementation
+ * (src/nn/functional/norm.rs, src/autograd/formulas/norm.rs). `opmath` is the dtype the values
+ * are computed in: F32 for F16 and BF16 inputs, otherwise the input's. A channel's statistics are
+ * sums over the `count` elements of that channel, accumulated in f64 with the plan of the
+ * reductions (csrc/reduce.hpp) for `kept` and `red`, so they have the bits of the reductions
+ * homura's composite implementation runs on the same layout.
+ *
+ * `kept` (the C channels) and `red` (the other dimensions) describe the contiguous source x of
+ * the reductions in the input's dtype, as hmr_reduce takes them; in the backward reduction the
+ * output gradient `grad` has x's layout (the address of its first element). Per-channel buffers
+ * are contiguous arrays of C elements: in opmath (mean, invstd, sum, saved_*, coef_*) or in
+ * param_dtype (weight, bias, grad_weight, grad_bias). The running statistics are in param_dtype
+ * and may have any layout of C elements (data null: none).
+ *
+ * - hmr_batch_norm_stats (training): the mean of each channel (unless `mean` gives it), the sum
+ *   of the squared deviations, PyTorch's saved statistics (the mean and invstd, rounded to
+ *   param_dtype and back to opmath) into saved_mean and saved_invstd, the update of the running
+ *   statistics with HMR_BN_UPDATE, and the coefficients of the output, alpha into coef_a and
+ *   beta into coef_b: y = x * alpha + beta.
+ * - hmr_batch_norm_eval_stats (evaluation): from the running statistics, alpha and beta (the
+ *   forward pass, invstd in opmath), or with `backward` the mean and invstd of the backward pass
+ *   (invstd in f64) into saved_mean and saved_invstd. One thread per channel.
+ * - hmr_batch_norm_apply: out = x * alpha + beta for the channel (dimension 1) of each element.
+ * - hmr_batch_norm_backward_reduce: the sums of grad (unless `sum` gives them) and of
+ *   (x - mean) * grad; grad_bias and grad_weight with HMR_BN_GRAD_BIAS and HMR_BN_GRAD_WEIGHT,
+ *   and with HMR_BN_GRAD_INPUT and HMR_BN_TRAINING the coefficients of the input's gradient,
+ *   k = dotp * invstd * invstd / count into coef_a and the mean of grad into coef_b.
+ * - hmr_batch_norm_backward_input: the input's gradient, (g - coef_b - (x - mean) * coef_a) *
+ *   invstd in training and g * invstd otherwise, times the weight with HMR_BN_HAS_WEIGHT.
+ */
+#define HMR_BN_HAS_WEIGHT 1
+#define HMR_BN_HAS_BIAS 2
+#define HMR_BN_TRAINING 4
+#define HMR_BN_UPDATE 8
+#define HMR_BN_GRAD_INPUT 16
+#define HMR_BN_GRAD_WEIGHT 32
+#define HMR_BN_GRAD_BIAS 64
+
+typedef struct hmr_batch_norm_desc {
+    /* The input's (and the output's and its gradients') dtype. */
+    int32_t dtype;
+    /* The parameters', running statistics' and parameter gradients' dtype. */
+    int32_t param_dtype;
+    int32_t flags;
+    int32_t reserved;
+    int64_t channels;
+    /* Elements per channel. */
+    int64_t count;
+    double eps;
+    double momentum;
+    hmr_tensor_desc kept;
+    hmr_tensor_desc red;
+    const void *grad;
+    const void *mean;
+    const void *invstd;
+    const void *sum;
+    const void *weight;
+    const void *bias;
+    hmr_tensor_desc running_mean;
+    hmr_tensor_desc running_var;
+    void *saved_mean;
+    void *saved_invstd;
+    void *coef_a;
+    void *coef_b;
+    void *grad_weight;
+    void *grad_bias;
+} hmr_batch_norm_desc;
+
+/* The bytes of workspace hmr_batch_norm_stats (backward = 0) or hmr_batch_norm_backward_reduce
+ * (backward != 0) needs for the reduction of `kept` and `red` (0: none). */
+hmr_status hmr_batch_norm_workspace(const hmr_tensor_desc *kept, const hmr_tensor_desc *red,
+                                    int32_t backward, int64_t *bytes);
+
+hmr_status hmr_batch_norm_stats(hmr_context_t ctx, const hmr_batch_norm_desc *desc,
+                                void *workspace, int64_t workspace_bytes);
+
+hmr_status hmr_batch_norm_eval_stats(hmr_context_t ctx, const hmr_batch_norm_desc *desc,
+                                     int32_t backward);
+
+hmr_status hmr_batch_norm_apply(hmr_context_t ctx, const hmr_tensor_desc *out,
+                                const hmr_tensor_desc *x, const void *alpha, const void *beta,
+                                int64_t channels);
+
+hmr_status hmr_batch_norm_backward_reduce(hmr_context_t ctx, const hmr_batch_norm_desc *desc,
+                                          void *workspace, int64_t workspace_bytes);
+
+hmr_status hmr_batch_norm_backward_input(hmr_context_t ctx, const hmr_tensor_desc *out,
+                                         const hmr_tensor_desc *grad, const hmr_tensor_desc *x,
+                                         const hmr_batch_norm_desc *desc);
+
+/* Whether hmr_test_force_batch_norm_composite asked the calling thread's batch norms on ROCm to
+ * run homura's composite implementation instead of the kernels above. */
+int32_t hmr_batch_norm_composite_forced(void);
+
 /* The architectures this library was built for, separated by ';' (HOMURA_OFFLOAD_ARCH). */
 const char *hmr_built_archs(void);
 
@@ -692,6 +788,8 @@ typedef struct hmr_abi_info {
     uint32_t gemm_desc_align;
     uint32_t conv_desc_size;
     uint32_t conv_desc_align;
+    uint32_t batch_norm_desc_size;
+    uint32_t batch_norm_desc_align;
 } hmr_abi_info;
 
 void hmr_abi_check(hmr_abi_info *out);
@@ -708,9 +806,9 @@ void hmr_abi_check(hmr_abi_info *out);
  * with HMR_HIP_ERROR, to test that a context created before such a failure is destroyed.
  * hmr_test_fail_data(n, out_of_memory): the calling thread's next n data operations (hmr_copy,
  * hmr_fill, hmr_copy_device, hmr_copy_to_host, hmr_copy_from_host, and the kernels, samplers,
- * reductions, indexing, pooling, matrix product and convolution entries above) fail before
- * queueing any work, as their HIP call would: with hipErrorOutOfMemory if out_of_memory is
- * nonzero, else with hipErrorInvalidHandle (review round 124, R148 and R149).
+ * reductions, indexing, pooling, matrix product, convolution and batch norm entries above)
+ * fail before queueing any work, as their HIP call would: with hipErrorOutOfMemory if
+ * out_of_memory is nonzero, else with hipErrorInvalidHandle (review round 124, R148 and R149).
  * hmr_test_reduce_plan(): the plan hmr_reduce chooses for a reduction (csrc/reduce.hpp): the
  * lanes per output, the number of chunks of the reduced range and their size, to test that the
  * tests reach every path. hmr_test_softmax_plan(): the same for hmr_softmax: whether it splits
@@ -732,6 +830,12 @@ void hmr_abi_check(hmr_abi_info *out);
  * hmr_test_conv_calls(): the number of hmr_conv calls on the calling thread that queued work, per
  * direction (counts[HMR_CONV_FORWARD] and so on), to test that gradients nobody needs aren't
  * computed.
+ * hmr_test_force_batch_norm_composite(on): while `on` is nonzero, hmr_batch_norm_composite_forced
+ * returns 1 on the calling thread, so that its batch norms run the composite implementation, the
+ * reference the kernels must match bit for bit (review/M4.md, step 7).
+ * hmr_test_batch_norm_calls(): the number of calls on the calling thread that queued work of
+ * hmr_batch_norm_stats, hmr_batch_norm_eval_stats, hmr_batch_norm_apply,
+ * hmr_batch_norm_backward_reduce and hmr_batch_norm_backward_input (counts[0] to counts[4]).
  * hmr_test_live_streams(): the number of streams the calling thread created and hasn't destroyed.
  * hmr_test_current_device(): the calling thread's current HIP device (hipGetDevice).
  * hmr_test_set_current_device(): hipSetDevice for the calling thread.
@@ -751,6 +855,8 @@ void hmr_test_wide_pool(int32_t on);
 void hmr_test_force_gemm_path(int32_t path);
 void hmr_test_force_conv_path(int32_t path);
 void hmr_test_conv_calls(int64_t *counts);
+void hmr_test_force_batch_norm_composite(int32_t on);
+void hmr_test_batch_norm_calls(int64_t *counts);
 hmr_status hmr_test_pool_candidates(const int64_t *geometry, int64_t height, int64_t width,
                                     int64_t out_h, int64_t out_w, int64_t *count);
 int32_t hmr_test_live_streams(void);

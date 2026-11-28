@@ -21,7 +21,7 @@ mod dispatch_tests;
 use crate::ops::{BinaryOp, Conv2dGeometry, Pool2d, ReduceOp, UnaryOp};
 use crate::storage::AllocError;
 use crate::tensor::{Tensor, TensorData};
-use crate::{Device, Element, Scalar};
+use crate::{DType, Device, Element, Scalar};
 
 /// Panics for a ROCm kernel in a build without the `rocm` feature (with it, every kernel has a
 /// ROCm implementation since M4 step 5b).
@@ -650,4 +650,114 @@ pub(crate) fn conv2d_backward_weight(
     g: &Conv2dGeometry,
 ) {
     dispatch_rocm_only!(out, conv2d_backward_weight(out, x, grad, g))
+}
+
+/// The per-channel tensors and options of the batch norm kernels (ROCm only; `csrc/norm.hip`),
+/// besides the input and the output gradient. Per-channel tensors are contiguous with C
+/// elements: in opmath (F32 for half precision inputs, else the input's dtype) for the
+/// statistics and coefficients, in `param_dtype` for the parameters and their gradients; the
+/// running statistics (in `param_dtype`) may have any layout.
+// Read by the ROCm backend only.
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+pub(crate) struct BatchNormKernel<'a> {
+    pub(crate) param_dtype: DType,
+    pub(crate) training: bool,
+    pub(crate) eps: f64,
+    pub(crate) momentum: f64,
+    pub(crate) weight: Option<&'a TensorData>,
+    pub(crate) bias: Option<&'a TensorData>,
+    /// Read in evaluation mode; updated by a training pass's statistics.
+    pub(crate) running: Option<(&'a TensorData, &'a TensorData)>,
+    /// The batch mean when the statistics don't compute it, or the backward pass's mean.
+    pub(crate) mean: Option<&'a TensorData>,
+    /// The backward pass's invstd.
+    pub(crate) invstd: Option<&'a TensorData>,
+    /// The sum of the output gradient when the backward sums don't compute it.
+    pub(crate) sum: Option<&'a TensorData>,
+    /// Outputs: the saved mean and invstd.
+    pub(crate) saved: Option<[&'a TensorData; 2]>,
+    /// Outputs: alpha and beta of the forward pass, k and grad_mean of the backward pass.
+    pub(crate) coef: Option<[&'a TensorData; 2]>,
+    pub(crate) grad_weight: Option<&'a TensorData>,
+    pub(crate) grad_bias: Option<&'a TensorData>,
+}
+
+impl BatchNormKernel<'_> {
+    pub(crate) fn new(param_dtype: DType, training: bool, eps: f64, momentum: f64) -> Self {
+        BatchNormKernel {
+            param_dtype,
+            training,
+            eps,
+            momentum,
+            weight: None,
+            bias: None,
+            running: None,
+            mean: None,
+            invstd: None,
+            sum: None,
+            saved: None,
+            coef: None,
+            grad_weight: None,
+            grad_bias: None,
+        }
+    }
+}
+
+/// Whether batch norms of tensors on `device` run the batch norm kernels below: on ROCm, unless
+/// a test forced the composite implementation there (`hmr_test_force_batch_norm_composite`).
+#[track_caller]
+pub(crate) fn batch_norm_kernels(device: Device) -> bool {
+    match device {
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => rocm::batch_norm_kernels(),
+        _ => false,
+    }
+}
+
+/// A training pass's statistics of the contiguous `x`: the saved mean and invstd, alpha and beta
+/// (`k.saved`, `k.coef`), and the update of `k.running`, whose versions change. ROCm only.
+#[track_caller]
+pub(crate) fn batch_norm_stats(x: &TensorData, k: &BatchNormKernel<'_>) {
+    dispatch_rocm_only!(x, batch_norm_stats(x, k))
+}
+
+/// An evaluation pass's statistics from `k.running`: alpha and beta into `k.coef`, or with
+/// `backward` the backward pass's mean and invstd into `k.saved`. ROCm only.
+#[track_caller]
+pub(crate) fn batch_norm_eval_stats(x: &TensorData, k: &BatchNormKernel<'_>, backward: bool) {
+    dispatch_rocm_only!(x, batch_norm_eval_stats(x, k, backward))
+}
+
+/// `out = x * alpha + beta` per channel into the new `out`. ROCm only.
+#[track_caller]
+pub(crate) fn batch_norm_apply(
+    out: &TensorData,
+    x: &TensorData,
+    alpha: &TensorData,
+    beta: &TensorData,
+) {
+    dispatch_rocm_only!(out, batch_norm_apply(out, x, alpha, beta))
+}
+
+/// The backward pass's sums over the contiguous `x` and `grad`: the parameters' gradients and,
+/// with `input`, the coefficients of the input's gradient (`k.coef`). ROCm only.
+#[track_caller]
+pub(crate) fn batch_norm_backward_reduce(
+    x: &TensorData,
+    grad: &TensorData,
+    k: &BatchNormKernel<'_>,
+    input: bool,
+) {
+    dispatch_rocm_only!(x, batch_norm_backward_reduce(x, grad, k, input))
+}
+
+/// The input's gradient into the new `out`. ROCm only.
+#[track_caller]
+pub(crate) fn batch_norm_backward_input(
+    out: &TensorData,
+    grad: &TensorData,
+    x: &TensorData,
+    k: &BatchNormKernel<'_>,
+) {
+    dispatch_rocm_only!(out, batch_norm_backward_input(out, grad, x, k))
 }

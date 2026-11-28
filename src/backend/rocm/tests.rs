@@ -59,6 +59,9 @@ fn the_abi_matches_the_library() {
     type C = ffi::hmr_conv_desc;
     assert_eq!(abi.conv_desc_size as usize, size_of::<C>());
     assert_eq!(abi.conv_desc_align as usize, align_of::<C>());
+    type B = ffi::hmr_batch_norm_desc;
+    assert_eq!(abi.batch_norm_desc_size as usize, size_of::<B>());
+    assert_eq!(abi.batch_norm_desc_align as usize, align_of::<B>());
 }
 
 #[test]
@@ -3122,4 +3125,172 @@ fn failed_convolutions_panic() {
         ],
         [1, 0, 0]
     );
+}
+
+/// A batch norm description of the contiguous 3-D F32 input `x` (reductions over all but
+/// dimension 1), with per-channel buffers in `buffers` (at least 6 × C floats).
+fn batch_norm_desc(x: &crate::Tensor, buffers: &crate::Tensor) -> ffi::hmr_batch_norm_desc {
+    let data = x.data();
+    let r = super::reduce::describe("test", &data, &[true, false, true]).expect("channels");
+    // SAFETY: all-zero bytes are a valid description.
+    let mut d: ffi::hmr_batch_norm_desc = unsafe { std::mem::zeroed() };
+    d.dtype = ffi::HMR_F32;
+    d.param_dtype = ffi::HMR_F32;
+    let c = x.shape()[1];
+    d.channels = c as i64;
+    d.count = (data.layout.num_elements() / c) as i64;
+    d.eps = 1e-5;
+    d.kept = r.kept;
+    d.red = r.red;
+    let base = super::copy::buffer("test", &buffers.data()).ptr();
+    let at = |i: usize| base.wrapping_add(4 * i * c).cast::<std::ffi::c_void>();
+    (d.saved_mean, d.saved_invstd, d.coef_a, d.coef_b) = (at(0), at(1), at(2), at(3));
+    d.mean = at(4);
+    d.invstd = at(5);
+    d.grad = r.kept.data;
+    d
+}
+
+/// The batch norm entries check their descriptions: the counts, the workspace, the dtype pair,
+/// the shapes of the elementwise operands and the running statistics' sizes.
+#[test]
+fn batch_norm_descriptions_are_checked() {
+    let _lock = memory_lock();
+    let gpu = crate::Device::Rocm(0);
+    let ctx = super::context::context(0);
+    let status = |s: ffi::hmr_status| -> String {
+        match super::call(s) {
+            Ok(()) => "ok".into(),
+            Err(f) => f.message,
+        }
+    };
+    let workspace = |d: &ffi::hmr_batch_norm_desc, backward: i32| {
+        let mut bytes = -1i64;
+        // SAFETY: valid descriptions; the call only reads their sizes and strides.
+        let s = unsafe { ffi::hmr_batch_norm_workspace(&d.kept, &d.red, backward, &mut bytes) };
+        assert_eq!(status(s), "ok");
+        bytes
+    };
+    let stats = |d: &ffi::hmr_batch_norm_desc| {
+        // SAFETY: the descriptions' buffers hold C floats each on the device (no workspace).
+        status(unsafe { ffi::hmr_batch_norm_stats(ctx.raw(), d, std::ptr::null_mut(), 0) })
+    };
+    let x = crate::ones_with([4, 3, 5], gpu);
+    let buffers = crate::zeros_with([6 * 3], gpu);
+    let d = batch_norm_desc(&x, &buffers);
+    assert_eq!(workspace(&d, 0), 0);
+    assert_eq!(stats(&d), "ok");
+    let mut wrong = d;
+    wrong.count = 7;
+    assert_eq!(
+        stats(&wrong),
+        "a batch norm's statistics need two elements a channel"
+    );
+    let mut wrong = d;
+    wrong.param_dtype = ffi::HMR_F16;
+    assert_eq!(stats(&wrong), "batch_norm_stats: unsupported dtype");
+    // A plan with chunks needs its workspace.
+    let big = crate::ones_with([64, 2, 4096], gpu);
+    let big_buffers = crate::zeros_with([6 * 2], gpu);
+    let d = batch_norm_desc(&big, &big_buffers);
+    assert!(workspace(&d, 0) > 0 && workspace(&d, 1) > 0);
+    assert_eq!(stats(&d), "a batch norm's workspace is too small");
+    // SAFETY: as above.
+    let back = status(unsafe {
+        ffi::hmr_batch_norm_backward_reduce(ctx.raw(), &d, std::ptr::null_mut(), 0)
+    });
+    assert_eq!(back, "a batch norm's workspace is too small");
+    // The elementwise entries need [N, C, ...] operands with C channels.
+    let flat = crate::ones_with([12], gpu);
+    let [o] = super::copy::descs("test", [&flat.data()]).unwrap().unwrap();
+    let a = super::copy::buffer("test", &buffers.data()).ptr().cast();
+    // SAFETY: as above.
+    let apply = status(unsafe { ffi::hmr_batch_norm_apply(ctx.raw(), &o, &o, a, a, 3) });
+    assert_eq!(apply, "a batch norm's output isn't [N, C, ...]");
+    let d = batch_norm_desc(&x, &buffers);
+    // SAFETY: as above.
+    let input = status(unsafe { ffi::hmr_batch_norm_backward_input(ctx.raw(), &o, &o, &o, &d) });
+    assert_eq!(input, "a batch norm's gradient isn't [N, C, ...]");
+    // The running statistics need C elements.
+    let two = crate::ones_with([2], gpu);
+    let [r] = super::copy::descs("test", [&two.data()]).unwrap().unwrap();
+    let mut e = d;
+    (e.running_mean, e.running_var) = (r, r);
+    // SAFETY: as above.
+    let eval = status(unsafe { ffi::hmr_batch_norm_eval_stats(ctx.raw(), &e, 0) });
+    assert_eq!(eval, "running mean of the wrong size");
+    // HMR_BN_UPDATE in hmr_batch_norm_stats must also validate running_mean / running_var
+    // (size, ndim, dtype, and non-null data).
+    let mut upd = d;
+    upd.flags |= ffi::HMR_BN_UPDATE;
+    (upd.running_mean, upd.running_var) = (r, r);
+    assert_eq!(stats(&upd), "running mean of the wrong size");
+    upd.running_mean.ndim = -1;
+    assert!(
+        stats(&upd).contains("invalid number of dimensions"),
+        "{}",
+        stats(&upd)
+    );
+    let three_f16 = crate::ones_with([3], (crate::DType::F16, gpu));
+    let [r16] = super::copy::descs("test", [&three_f16.data()])
+        .unwrap()
+        .unwrap();
+    (upd.running_mean, upd.running_var) = (r16, r16);
+    assert_eq!(stats(&upd), "batch_norm_stats: unsupported dtype");
+    // Required buffer pointers must be non-null.
+    let mut null_out = d;
+    null_out.saved_mean = std::ptr::null_mut();
+    assert_eq!(stats(&null_out), "a batch norm's buffer pointer is null");
+    // Huge kept size must not overflow make_plan (lanes = nout * group) into a division by zero.
+    let mut huge_kept = d.kept;
+    huge_kept.ndim = 1;
+    huge_kept.sizes[0] = 1i64 << 61;
+    huge_kept.strides[0] = 1;
+    let mut huge_red = d.red;
+    huge_red.ndim = 1;
+    huge_red.sizes[0] = 64;
+    huge_red.strides[0] = 1;
+    let mut bytes = -1i64;
+    // SAFETY: valid descriptions; the call only reads their sizes and strides.
+    let huge_s =
+        status(unsafe { ffi::hmr_batch_norm_workspace(&huge_kept, &huge_red, 0, &mut bytes) });
+    assert_eq!(huge_s, "ok");
+    assert_eq!(bytes, 0);
+}
+
+/// A batch norm whose launch fails panics with the device's message, writes neither running
+/// statistic, and isn't counted.
+#[test]
+fn failed_batch_norms_panic() {
+    use crate::nn::functional::{BatchNormOptions, batch_norm};
+    let _lock = memory_lock();
+    let gpu = crate::Device::Rocm(0);
+    let x = crate::arange_with(24, gpu)
+        .to(crate::DType::F32)
+        .reshape([4, 3, 2]);
+    let (rm, rv) = (crate::zeros_with([3], gpu), crate::ones_with([3], gpu));
+    let training = BatchNormOptions {
+        training: true,
+        ..Default::default()
+    };
+    let calls = || {
+        let mut c = [0i64; 5];
+        // SAFETY: writes five counts.
+        unsafe { ffi::hmr_test_batch_norm_calls(c.as_mut_ptr()) };
+        c
+    };
+    let before = calls();
+    for (out_of_memory, text) in [(true, "out of memory"), (false, "invalid resource handle")] {
+        fail_data(1, out_of_memory);
+        let message =
+            panic_message(|| drop(batch_norm(&x, Some(&rm), Some(&rv), None, None, training)));
+        assert!(message.contains(text), "{message}");
+        assert_eq!(rm.to_vec::<f32>(), [0.0; 3]);
+        assert_eq!(rv.to_vec::<f32>(), [1.0; 3]);
+    }
+    fail_data(0, false);
+    assert_eq!(calls(), before);
+    batch_norm(&x, Some(&rm), Some(&rv), None, None, training);
+    assert!(rm.to_vec::<f32>().iter().all(|&v| v != 0.0));
+    assert_eq!(calls()[0] - before[0], 1);
 }

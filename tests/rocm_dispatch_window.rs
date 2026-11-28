@@ -566,3 +566,75 @@ fn conv_in_dispatch_window() {
         }
     }
 }
+
+/// BatchNorm kernels (`stats_kernel`, `eval_stats_kernel`, `apply_slice_kernel` G=32 & G=256,
+/// `backward_reduce`, `input_grad_slice_kernel`) with natural grids inside the k = 1 and k = 2
+/// slow dispatch windows.
+#[test]
+fn batch_norm_in_dispatch_window() {
+    use homura::autograd::{self, GradOptions};
+    use homura::nn::functional::{BatchNormOptions, batch_norm};
+    unsafe extern "C" {
+        fn hmr_test_force_batch_norm_composite(on: i32);
+    }
+    let shapes: &[&[usize]] = &[
+        // G=256 slice path (inner = 1024, bps = 1 for F32): nc = 256 -> 256 blocks (k = 1).
+        &[4, 64, 32, 32],
+        // G=256 slice path (inner = 1024, bps = 1 for F32): nc = 512 -> 512 blocks (k = 2).
+        &[8, 64, 32, 32],
+        // G=32 slice path (inner = 196, 8 slices/block): nc = 2048 -> 256 blocks (k = 1).
+        &[4, 512, 14, 14],
+        // eval_stats_kernel: C = 65536 -> 256 blocks (k = 1).
+        &[2, 65536],
+    ];
+    for (j, &shape) in shapes.iter().enumerate() {
+        let x_cpu = small_ints(shape, 700 + j as u64);
+        let g_cpu = small_ints(shape, 800 + j as u64);
+        let c = shape[1];
+        for training in [true, false] {
+            let run = |composite: bool| {
+                // SAFETY: sets a thread-local test flag.
+                unsafe { hmr_test_force_batch_norm_composite(composite as i32) };
+                let x = x_cpu.to(GPU);
+                x.requires_grad_(true);
+                let w = homura::ones([c]).to(GPU);
+                w.requires_grad_(true);
+                let b = homura::zeros([c]).to(GPU);
+                b.requires_grad_(true);
+                let (rm, rv) = (homura::zeros([c]).to(GPU), homura::ones([c]).to(GPU));
+                let opts = BatchNormOptions {
+                    training,
+                    ..Default::default()
+                };
+                let y = batch_norm(&x, Some(&rm), Some(&rv), Some(&w), Some(&b), opts);
+                let gs = autograd::grad(
+                    &[&y],
+                    &[&x, &w, &b],
+                    GradOptions {
+                        grad_outputs: vec![Some(g_cpu.to(GPU))],
+                        ..Default::default()
+                    },
+                );
+                // SAFETY: restores the thread-local test flag.
+                unsafe { hmr_test_force_batch_norm_composite(0) };
+                [
+                    y.detach(),
+                    rm,
+                    rv,
+                    gs[0].clone().unwrap(),
+                    gs[1].clone().unwrap(),
+                    gs[2].clone().unwrap(),
+                ]
+            };
+            let kern = run(false);
+            let comp = run(true);
+            for (k, name) in ["y", "rm", "rv", "gx", "gw", "gb"].iter().enumerate() {
+                assert_same(
+                    &kern[k],
+                    &comp[k],
+                    &format!("batch_norm {name} shape={shape:?} training={training}"),
+                );
+            }
+        }
+    }
+}

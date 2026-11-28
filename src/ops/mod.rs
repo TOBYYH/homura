@@ -12,6 +12,7 @@ use crate::tensor::{Layout, TensorData};
 use crate::{DType, Device, Scalar, Shape, Tensor};
 
 mod advanced_index;
+pub(crate) mod batch_norm;
 mod binary;
 mod composite;
 mod conv;

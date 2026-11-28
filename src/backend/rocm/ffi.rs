@@ -120,6 +120,13 @@ pub const HMR_CONV_BACKWARD_WEIGHT: i32 = 2;
 pub const HMR_CONV_C7X: i32 = 0;
 pub const HMR_CONV_C7X_SPLIT: i32 = 1;
 pub const HMR_CONV_PATHS: i32 = 2;
+pub const HMR_BN_HAS_WEIGHT: i32 = 1;
+pub const HMR_BN_HAS_BIAS: i32 = 2;
+pub const HMR_BN_TRAINING: i32 = 4;
+pub const HMR_BN_UPDATE: i32 = 8;
+pub const HMR_BN_GRAD_INPUT: i32 = 16;
+pub const HMR_BN_GRAD_WEIGHT: i32 = 32;
+pub const HMR_BN_GRAD_BIAS: i32 = 64;
 pub type hmr_status = i32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -197,6 +204,34 @@ pub struct hmr_conv_desc {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct hmr_batch_norm_desc {
+    pub dtype: i32,
+    pub param_dtype: i32,
+    pub flags: i32,
+    pub reserved: i32,
+    pub channels: i64,
+    pub count: i64,
+    pub eps: f64,
+    pub momentum: f64,
+    pub kept: hmr_tensor_desc,
+    pub red: hmr_tensor_desc,
+    pub grad: *const ::core::ffi::c_void,
+    pub mean: *const ::core::ffi::c_void,
+    pub invstd: *const ::core::ffi::c_void,
+    pub sum: *const ::core::ffi::c_void,
+    pub weight: *const ::core::ffi::c_void,
+    pub bias: *const ::core::ffi::c_void,
+    pub running_mean: hmr_tensor_desc,
+    pub running_var: hmr_tensor_desc,
+    pub saved_mean: *mut ::core::ffi::c_void,
+    pub saved_invstd: *mut ::core::ffi::c_void,
+    pub coef_a: *mut ::core::ffi::c_void,
+    pub coef_b: *mut ::core::ffi::c_void,
+    pub grad_weight: *mut ::core::ffi::c_void,
+    pub grad_bias: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct hmr_abi_info {
     pub abi_info_size: u32,
     pub properties_size: u32,
@@ -214,6 +249,8 @@ pub struct hmr_abi_info {
     pub gemm_desc_align: u32,
     pub conv_desc_size: u32,
     pub conv_desc_align: u32,
+    pub batch_norm_desc_size: u32,
+    pub batch_norm_desc_align: u32,
 }
 unsafe extern "C" {
     pub fn hmr_last_error() -> *const ::core::ffi::c_char;
@@ -574,6 +611,45 @@ unsafe extern "C" {
         workspace: *mut ::core::ffi::c_void,
         workspace_bytes: i64,
     ) -> hmr_status;
+    pub fn hmr_batch_norm_workspace(
+        kept: *const hmr_tensor_desc,
+        red: *const hmr_tensor_desc,
+        backward: i32,
+        bytes: *mut i64,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_stats(
+        ctx: hmr_context_t,
+        desc: *const hmr_batch_norm_desc,
+        workspace: *mut ::core::ffi::c_void,
+        workspace_bytes: i64,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_eval_stats(
+        ctx: hmr_context_t,
+        desc: *const hmr_batch_norm_desc,
+        backward: i32,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_apply(
+        ctx: hmr_context_t,
+        out: *const hmr_tensor_desc,
+        x: *const hmr_tensor_desc,
+        alpha: *const ::core::ffi::c_void,
+        beta: *const ::core::ffi::c_void,
+        channels: i64,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_backward_reduce(
+        ctx: hmr_context_t,
+        desc: *const hmr_batch_norm_desc,
+        workspace: *mut ::core::ffi::c_void,
+        workspace_bytes: i64,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_backward_input(
+        ctx: hmr_context_t,
+        out: *const hmr_tensor_desc,
+        grad: *const hmr_tensor_desc,
+        x: *const hmr_tensor_desc,
+        desc: *const hmr_batch_norm_desc,
+    ) -> hmr_status;
+    pub fn hmr_batch_norm_composite_forced() -> i32;
     pub fn hmr_built_archs() -> *const ::core::ffi::c_char;
     pub fn hmr_abi_check(out: *mut hmr_abi_info);
     pub fn hmr_test_fail_stream_create(n: i32);
@@ -604,6 +680,8 @@ unsafe extern "C" {
     pub fn hmr_test_force_gemm_path(path: i32);
     pub fn hmr_test_force_conv_path(path: i32);
     pub fn hmr_test_conv_calls(counts: *mut i64);
+    pub fn hmr_test_force_batch_norm_composite(on: i32);
+    pub fn hmr_test_batch_norm_calls(counts: *mut i64);
     pub fn hmr_test_pool_candidates(
         geometry: *const i64,
         height: i64,

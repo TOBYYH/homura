@@ -4,7 +4,7 @@
 use crate::autograd::node::{ApplyContext, Node};
 use crate::autograd::record::record;
 use crate::autograd::saved::SavedId;
-use crate::{DType, Shape, Tensor};
+use crate::{DType, Shape, Tensor, ops};
 
 /// What a layer norm computes with besides its tensors.
 #[derive(Clone, Copy, Debug)]
@@ -238,14 +238,17 @@ pub(crate) struct Running<'a> {
 }
 
 /// Records `out = batch_norm(input, weight, bias)`. `weight` is saved, as in PyTorch, and the
-/// running statistics in evaluation mode (`running`), which the gradients use; the batch
-/// statistics are computed again from the saved input.
+/// running statistics in evaluation mode (`running`), which the gradients use. The batch
+/// statistics are computed again from the saved input, unless the forward pass ran the batch
+/// norm kernels (`ops::batch_norm`), which give the saved mean and invstd (`saved`, the bits a
+/// computation again would give) to the backward pass's kernels.
 #[track_caller]
 pub(crate) fn batch_norm(
     input: &Tensor,
     weight: Option<&Tensor>,
     bias: Option<&Tensor>,
     running: Option<Running<'_>>,
+    saved: Option<&[Tensor; 2]>,
     args: BatchNorm,
     out: &Tensor,
 ) {
@@ -255,6 +258,7 @@ pub(crate) fn batch_norm(
             weight: weight.map(|w| b.save(w)),
             bias_shape: bias.map(|t| t.shape()),
             running: running.map(|r| (b.save(r.mean), b.save(r.var))),
+            saved: saved.map(|[m, v]| (b.save(m), b.save(v))),
             args,
         }
     });
@@ -271,11 +275,16 @@ pub(crate) fn batch_norm(
 /// with `create_graph` the computation is recorded, so that the gradients depend on the input
 /// through them too, as PyTorch's `batchnorm_double_backward` describes. In evaluation mode
 /// `invstd = 1 / √(running_var + eps)` is computed in `F64`, as PyTorch's backward kernel does.
+///
+/// Without `create_graph`, on a backend with batch norm kernels (`ops::batch_norm`), the kernels
+/// compute the same gradients, with the statistics the forward pass saved in training.
 struct NativeBatchNormBackward0 {
     input: SavedId,
     weight: Option<SavedId>,
     bias_shape: Option<Shape>,
     running: Option<(SavedId, SavedId)>,
+    /// The forward kernels' saved mean and invstd (training).
+    saved: Option<(SavedId, SavedId)>,
     args: BatchNorm,
 }
 
@@ -290,6 +299,27 @@ impl Node for NativeBatchNormBackward0 {
         let input = ctx.unpack(self.input);
         let weight = self.weight.map(|w| ctx.unpack(w));
         let running = self.running.map(|(m, v)| (ctx.unpack(m), ctx.unpack(v)));
+        let needs = [
+            ctx.needs_input_grad(0),
+            ctx.needs_input_grad(1) && weight.is_some(),
+            ctx.needs_input_grad(2) && self.bias_shape.is_some(),
+        ];
+        if (needs[0] || needs[1])
+            && ops::batch_norm::uses_kernels(&input)
+            && !crate::autograd::is_grad_enabled()
+        {
+            let saved = self.saved.map(|(m, v)| (ctx.unpack(m), ctx.unpack(v)));
+            let stats = match (&running, &saved) {
+                (Some((mean, var)), _) => Some(ops::batch_norm::Stats::Running(mean, var)),
+                (None, Some((mean, invstd))) => Some(ops::batch_norm::Stats::Saved(mean, invstd)),
+                (None, None) => None,
+            };
+            if let Some(stats) = stats {
+                let bias_shape = self.bias_shape.as_ref();
+                let w = weight.as_ref();
+                return ops::batch_norm::backward(&g, &input, w, bias_shape, stats, needs, &args);
+            }
+        }
         let (dtype, opmath) = (args.dtype, args.opmath);
         let axes = BatchNorm::axes(input.num_dims());
         let channels = BatchNorm::channel_shape(&input);

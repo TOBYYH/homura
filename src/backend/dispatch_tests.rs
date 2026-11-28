@@ -23,7 +23,7 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
 
 /// The kernels that the ROCm backend implements: with the `rocm` feature they reach the
 /// placeholder storage and panic there.
-const IMPLEMENTED: [&str; 41] = [
+const IMPLEMENTED: [&str; 46] = [
     "write_host",
     "read_host",
     "copy",
@@ -65,6 +65,11 @@ const IMPLEMENTED: [&str; 41] = [
     "conv2d",
     "conv2d_backward_input",
     "conv2d_backward_weight",
+    "batch_norm_stats",
+    "batch_norm_eval_stats",
+    "batch_norm_apply",
+    "batch_norm_backward_reduce",
+    "batch_norm_backward_input",
 ];
 
 /// Asserts that `f` panics in the ROCm arm of the dispatch layer, in `kernel`.
@@ -332,6 +337,54 @@ fn convolutions() {
             )
         });
     }
+}
+
+/// Batch norms of ROCm tensors reach the ROCm kernels, which only that backend has: the
+/// training statistics and the evaluation ones through `batch_norm`, the normalization and the
+/// backward pass's sums and input gradient.
+#[test]
+fn batch_norms() {
+    use crate::backend::{self, BatchNormKernel};
+    use crate::nn::functional::{BatchNormOptions, batch_norm};
+    let training = BatchNormOptions {
+        training: true,
+        ..Default::default()
+    };
+    reaches("batch_norm_stats", || {
+        drop(batch_norm(
+            &gpu(&[2, 3, 4]),
+            None,
+            None,
+            None,
+            None,
+            training,
+        ))
+    });
+    reaches("batch_norm_eval_stats", || {
+        let (m, v) = (gpu(&[3]), gpu(&[3]));
+        let x = gpu(&[2, 3, 4]);
+        drop(batch_norm(
+            &x,
+            Some(&m),
+            Some(&v),
+            None,
+            None,
+            Default::default(),
+        ))
+    });
+    let k = BatchNormKernel::new(DType::F32, true, 1e-5, 0.1);
+    reaches("batch_norm_apply", || {
+        let (x, c) = (gpu(&[2, 3, 4]), gpu(&[3]));
+        backend::batch_norm_apply(&x.data(), &x.data(), &c.data(), &c.data())
+    });
+    reaches("batch_norm_backward_reduce", || {
+        let x = gpu(&[2, 3, 4]);
+        backend::batch_norm_backward_reduce(&x.data(), &x.data(), &k, true)
+    });
+    reaches("batch_norm_backward_input", || {
+        let x = gpu(&[2, 3, 4]);
+        backend::batch_norm_backward_input(&x.data(), &x.data(), &x.data(), &k)
+    });
 }
 
 /// Copies and conversions between the CPU and ROCm pass the device-pair checks and reach the

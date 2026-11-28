@@ -13,6 +13,7 @@ mod ffi;
 mod index;
 mod matmul;
 mod memory;
+mod norm;
 mod pool;
 pub(crate) mod random;
 mod reduce;
@@ -35,6 +36,10 @@ pub(crate) use matmul::gemm;
 pub(crate) use memory::{
     DeviceBuffer, allocate, empty_cache, memory_stats, out_of_memory_message,
     reset_peak_memory_stats,
+};
+pub(crate) use norm::{
+    batch_norm_apply, batch_norm_backward_input, batch_norm_backward_reduce, batch_norm_eval_stats,
+    batch_norm_kernels, batch_norm_stats,
 };
 pub(crate) use pool::{
     adaptive_avg_pool2d, adaptive_avg_pool2d_backward, max_pool2d, unfold_backward,

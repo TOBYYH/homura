@@ -73,8 +73,19 @@ All notable changes to this project are documented in this file. The format is b
   same inputs give the same bits in every process (`HOMURA_ROCM_GEMM_LOG=1` prints the
   choices). Batches that share the right factor, as in `linear` without a bias on 3-D input,
   are computed as one product of all their rows, as PyTorch's `matmul` does. `addr` is one elementwise kernel on both devices, for every dtype, with the steps
-  and roundings of the separate operations it was computed with before. Convolutions don't run
-  on the GPU yet.
+  and roundings of the separate operations it was computed with before.
+- 2-D convolutions on ROCm GPUs (`conv2d`, and so `Conv2d`) of every dtype but `Bool`, with
+  homura's own kernels, every stride, padding (also `Same` with even kernels), dilation and
+  group count, and inputs in any layout (copied into contiguous memory first). On the GPU a
+  convolution is recorded as one `ConvolutionBackward0` and its gradients as
+  `ConvolutionBackwardBackward0`, as in PyTorch, made of the same three kernels (the forward
+  pass and the gradients of the input and of the weight), so derivatives of every order work;
+  gradients nobody needs aren't computed. Floats accumulate with fused multiply-adds in f32
+  (f64 for `F64`) and are rounded once; integers wrap like the CPU's, with its bits. The kernel
+  is chosen by fixed rules (`HOMURA_ROCM_CONV_LOG=1` prints the choices), and long weight
+  gradients are summed in chunks of a length the shape fixes, so the same inputs give the same
+  bits in every process. This first kernel is a generic one, not yet tuned for speed. The CPU
+  keeps its composite convolution and graph.
 - `Tensor::try_to`, `try_zeros_with`, `try_ones_with` and `try_full_with` return
   `Error::OutOfMemory` (`OutOfMemoryError`: the device, the requested bytes and a message like
   PyTorch's) when a device refuses memory, including the staging of a transfer and a GPU's first

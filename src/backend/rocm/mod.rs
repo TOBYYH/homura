@@ -5,6 +5,7 @@
 //! call into the library on this thread.
 
 mod context;
+mod conv;
 mod copy;
 mod elementwise;
 #[allow(clippy::all, unsafe_op_in_unsafe_fn)]
@@ -20,6 +21,7 @@ use std::ffi::CStr;
 use std::sync::OnceLock;
 
 pub(crate) use context::{context, exec};
+pub(crate) use conv::{conv2d, conv2d_backward_input, conv2d_backward_weight};
 pub(crate) use copy::{download, read_bytes, read_host, try_copy, try_fill, upload, write_host};
 pub(crate) use elementwise::{
     addr, binary, binary_constant, binary_scalar, flip, fused, triangle, unary, where_,

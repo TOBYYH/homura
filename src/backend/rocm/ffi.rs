@@ -114,6 +114,12 @@ pub const HMR_GEMM_NT: i32 = 1;
 pub const HMR_GEMM_TN: i32 = 2;
 pub const HMR_GEMM_TT: i32 = 3;
 pub const HMR_GEMM_STRIDED: i32 = 4;
+pub const HMR_CONV_FORWARD: i32 = 0;
+pub const HMR_CONV_BACKWARD_DATA: i32 = 1;
+pub const HMR_CONV_BACKWARD_WEIGHT: i32 = 2;
+pub const HMR_CONV_C7X: i32 = 0;
+pub const HMR_CONV_C7X_SPLIT: i32 = 1;
+pub const HMR_CONV_PATHS: i32 = 2;
 pub type hmr_status = i32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -166,6 +172,31 @@ pub struct hmr_gemm_desc {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct hmr_conv_desc {
+    pub dtype: i32,
+    pub direction: i32,
+    pub has_bias: i32,
+    pub reserved: i32,
+    pub n: i64,
+    pub c: i64,
+    pub h: i64,
+    pub w: i64,
+    pub k: i64,
+    pub kh: i64,
+    pub kw: i64,
+    pub oh: i64,
+    pub ow: i64,
+    pub groups: i64,
+    pub stride: [i64; 2usize],
+    pub dilation: [i64; 2usize],
+    pub padding: [i64; 4usize],
+    pub x: *mut ::core::ffi::c_void,
+    pub weight: *mut ::core::ffi::c_void,
+    pub y: *mut ::core::ffi::c_void,
+    pub bias: *const ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct hmr_abi_info {
     pub abi_info_size: u32,
     pub properties_size: u32,
@@ -181,6 +212,8 @@ pub struct hmr_abi_info {
     pub max_dims: i32,
     pub gemm_desc_size: u32,
     pub gemm_desc_align: u32,
+    pub conv_desc_size: u32,
+    pub conv_desc_align: u32,
 }
 unsafe extern "C" {
     pub fn hmr_last_error() -> *const ::core::ffi::c_char;
@@ -530,6 +563,17 @@ unsafe extern "C" {
         workspace: *mut ::core::ffi::c_void,
         workspace_bytes: i64,
     ) -> hmr_status;
+    pub fn hmr_conv_select(desc: *const hmr_conv_desc, path: *mut i32) -> hmr_status;
+    pub fn hmr_conv_path_name(path: i32, name: *mut *const ::core::ffi::c_char) -> hmr_status;
+    pub fn hmr_conv_workspace(desc: *const hmr_conv_desc, path: i32, bytes: *mut i64)
+    -> hmr_status;
+    pub fn hmr_conv(
+        ctx: hmr_context_t,
+        desc: *const hmr_conv_desc,
+        path: i32,
+        workspace: *mut ::core::ffi::c_void,
+        workspace_bytes: i64,
+    ) -> hmr_status;
     pub fn hmr_built_archs() -> *const ::core::ffi::c_char;
     pub fn hmr_abi_check(out: *mut hmr_abi_info);
     pub fn hmr_test_fail_stream_create(n: i32);
@@ -558,6 +602,8 @@ unsafe extern "C" {
     ) -> hmr_status;
     pub fn hmr_test_wide_pool(on: i32);
     pub fn hmr_test_force_gemm_path(path: i32);
+    pub fn hmr_test_force_conv_path(path: i32);
+    pub fn hmr_test_conv_calls(counts: *mut i64);
     pub fn hmr_test_pool_candidates(
         geometry: *const i64,
         height: i64,

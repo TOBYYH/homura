@@ -14,6 +14,7 @@ use crate::{DType, Device, Scalar, Shape, Tensor};
 mod advanced_index;
 mod binary;
 mod composite;
+mod conv;
 mod matmul;
 mod overload;
 mod pad;
@@ -27,6 +28,7 @@ mod unary;
 pub(crate) use advanced_index::{META_VALUES, check_index_dtype, check_index_put_target};
 pub use binary::where_;
 pub(crate) use binary::{binary_op, check_no_overlap, check_writable, copy_error};
+pub(crate) use conv::{Conv2dGeometry, convolution, convolution_backward};
 pub use overload::Number;
 pub(crate) use pad::constant_pad_nd;
 pub(crate) use pool::{

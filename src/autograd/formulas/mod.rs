@@ -8,6 +8,7 @@
 mod addc;
 mod binary;
 mod clamp;
+pub(crate) mod conv;
 pub(crate) mod embedding;
 mod index;
 mod inplace;

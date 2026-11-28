@@ -23,7 +23,7 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
 
 /// The kernels that the ROCm backend implements: with the `rocm` feature they reach the
 /// placeholder storage and panic there.
-const IMPLEMENTED: [&str; 38] = [
+const IMPLEMENTED: [&str; 41] = [
     "write_host",
     "read_host",
     "copy",
@@ -62,6 +62,9 @@ const IMPLEMENTED: [&str; 38] = [
     "unfold_backward",
     "gemm",
     "addr",
+    "conv2d",
+    "conv2d_backward_input",
+    "conv2d_backward_weight",
 ];
 
 /// Asserts that `f` panics in the ROCm arm of the dispatch layer, in `kernel`.
@@ -294,6 +297,41 @@ fn indexing_and_pooling() {
             1,
         ))
     });
+}
+
+/// Convolutions of ROCm tensors reach the ROCm kernels, which only that backend has: the forward
+/// pass through `conv2d` and the gradients of the input and the weight.
+#[test]
+fn convolutions() {
+    use crate::nn::functional::conv2d;
+    reaches("conv2d", || {
+        drop(conv2d(
+            &gpu(&[1, 2, 4, 4]),
+            &gpu(&[3, 2, 3, 3]),
+            None,
+            Default::default(),
+        ))
+    });
+    let g = crate::ops::Conv2dGeometry {
+        stride: [1, 1],
+        padding: [[0, 0], [0, 0]],
+        dilation: [1, 1],
+        groups: 1,
+    };
+    for (kernel, mask) in [
+        ("conv2d_backward_input", [true, false, false]),
+        ("conv2d_backward_weight", [false, true, false]),
+    ] {
+        reaches(kernel, || {
+            crate::ops::convolution_backward(
+                &gpu(&[1, 3, 2, 2]),
+                &gpu(&[1, 2, 4, 4]),
+                &gpu(&[3, 2, 3, 3]),
+                g,
+                mask,
+            )
+        });
+    }
 }
 
 /// Copies and conversions between the CPU and ROCm pass the device-pair checks and reach the

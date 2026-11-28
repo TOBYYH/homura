@@ -56,6 +56,9 @@ fn the_abi_matches_the_library() {
     type G = ffi::hmr_gemm_desc;
     assert_eq!(abi.gemm_desc_size as usize, size_of::<G>());
     assert_eq!(abi.gemm_desc_align as usize, align_of::<G>());
+    type C = ffi::hmr_conv_desc;
+    assert_eq!(abi.conv_desc_size as usize, size_of::<C>());
+    assert_eq!(abi.conv_desc_align as usize, align_of::<C>());
 }
 
 #[test]
@@ -2934,4 +2937,189 @@ fn s9v2_4byte_aligned_output_and_workspace_match_the_cpu() {
         dev_free(b_dev);
         dev_free(out_base);
     }
+}
+
+/// A description of an F32 convolution of `direction` with the input `[n, c, h, w]`, `k` output
+/// channels, a square kernel of `r` and a stride of 1 without padding (only the sizes matter to
+/// the selection; nothing is read).
+fn conv_desc(direction: i32, [n, c, h, w]: [i64; 4], k: i64, r: i64) -> ffi::hmr_conv_desc {
+    // SAFETY: all-zero bytes are a valid description.
+    let mut d: ffi::hmr_conv_desc = unsafe { std::mem::zeroed() };
+    d.dtype = crate::DType::F32 as i32;
+    d.direction = direction;
+    (d.n, d.c, d.h, d.w, d.k, d.kh, d.kw) = (n, c, h, w, k, r, r);
+    (d.oh, d.ow) = (h - r + 1, w - r + 1);
+    d.groups = 1;
+    d.stride = [1, 1];
+    d.dilation = [1, 1];
+    d
+}
+
+/// The rules split the weight's gradient when it has fewer than 2^14 elements and at least 257
+/// terms per element, into chunks of at least 256 terms, as many as bring the threads up to
+/// 2^19: the boundaries of the conditions, and the workspace of the chunks' sums (4 bytes for
+/// F32, 8 for F64 and integers).
+#[test]
+fn conv_selection_splits_long_weight_gradients() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let (c7x, split) = (ffi::HMR_CONV_C7X, ffi::HMR_CONV_C7X_SPLIT);
+    assert_eq!(super::conv::path_name(c7x), "c7x");
+    assert_eq!(super::conv::path_name(split), "c7x_split");
+    // [direction, input, k, kernel] -> path, workspace bytes.
+    let cases: [(i32, [i64; 4], i64, i64, i32, i64); 10] = [
+        (F, [4, 3, 32, 32], 8, 7, c7x, 0),
+        (D, [4, 3, 32, 32], 8, 7, c7x, 0),
+        // 1176 elements, 4 * 26 * 26 = 2704 terms: 11 chunks of 246.
+        (W, [4, 3, 32, 32], 8, 7, split, 11 * 1176 * 4),
+        // 256 terms: one chunk; 257: two of 129.
+        (W, [1, 1, 16, 16], 1, 1, c7x, 0),
+        (W, [1, 1, 1, 257], 1, 1, split, 2 * 4),
+        // 2^14 elements (1 x 1 kernels of one channel): not split; one fewer: 4 chunks of 256.
+        (W, [1, 1, 32, 32], 16384, 1, c7x, 0),
+        (W, [1, 1, 32, 32], 16383, 1, split, 4 * 16383 * 4),
+        // An empty batch has no terms: the generic path writes zeros.
+        (W, [0, 3, 8, 8], 4, 3, c7x, 0),
+        // 8 * 6 * 6 = 288 terms: two chunks of 144.
+        (W, [8, 3, 8, 8], 4, 3, split, 2 * 108 * 4),
+        (D, [0, 3, 8, 8], 4, 3, c7x, 0),
+    ];
+    for (i, &(direction, x, k, r, path, bytes)) in cases.iter().enumerate() {
+        let d = conv_desc(direction, x, k, r);
+        assert_eq!(super::conv::select(&d), path, "case {i}");
+        assert_eq!(super::conv::workspace_bytes(&d, path), bytes, "case {i}");
+    }
+    let mut d = conv_desc(W, [8, 3, 8, 8], 4, 3);
+    for (dtype, size) in [
+        (crate::DType::F64, 8),
+        (crate::DType::I8, 8),
+        (crate::DType::F16, 4),
+    ] {
+        d.dtype = dtype as i32;
+        assert_eq!(
+            super::conv::workspace_bytes(&d, split),
+            2 * 108 * size,
+            "{dtype}"
+        );
+    }
+}
+
+/// Forced paths: the generic path takes everything, the split path only weight gradients with
+/// two terms or more (in at least two chunks); the library refuses invalid descriptions with
+/// their reason.
+#[test]
+fn conv_paths_can_be_forced_and_descriptions_are_checked() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let message = |f: &dyn Fn()| panic_message(f);
+    let select = |d: &ffi::hmr_conv_desc| {
+        let _ = super::conv::select(d);
+    };
+    super::conv::force_path(Some(ffi::HMR_CONV_C7X));
+    assert_eq!(super::conv::select(&conv_desc(W, [4, 3, 32, 32], 8, 7)), 0);
+    super::conv::force_path(Some(ffi::HMR_CONV_C7X_SPLIT));
+    let d = conv_desc(W, [1, 1, 1, 2], 1, 1);
+    assert_eq!(super::conv::select(&d), 1);
+    assert_eq!(super::conv::workspace_bytes(&d, 1), 2 * 4);
+    for (d, why) in [
+        (
+            conv_desc(F, [1, 1, 4, 4], 1, 1),
+            "it computes weight gradients only",
+        ),
+        (
+            conv_desc(D, [1, 1, 4, 4], 1, 1),
+            "it computes weight gradients only",
+        ),
+        (
+            conv_desc(W, [1, 1, 1, 1], 1, 1),
+            "fewer than two terms per element",
+        ),
+    ] {
+        assert_eq!(
+            message(&|| select(&d)),
+            format!("convolution path 1 can't take this description: {why}")
+        );
+    }
+    super::conv::force_path(Some(ffi::HMR_CONV_PATHS));
+    assert_eq!(
+        message(&|| select(&conv_desc(F, [1, 1, 4, 4], 1, 1))),
+        "convolution path 2 can't take this description: unknown path 2"
+    );
+    super::conv::force_path(None);
+    assert!(message(&|| drop(super::conv::path_name(ffi::HMR_CONV_PATHS))).contains("unknown"));
+    let base = conv_desc(F, [1, 4, 6, 6], 2, 3);
+    type Change = fn(&mut ffi::hmr_conv_desc);
+    let invalid: [(&str, Change); 12] = [
+        ("conv2d is not supported for Bool tensors", |d| {
+            d.dtype = crate::DType::Bool as i32
+        }),
+        ("unknown convolution direction 3", |d| d.direction = 3),
+        ("only the forward convolution adds a bias", |d| {
+            d.direction = D;
+            d.has_bias = 1;
+        }),
+        ("invalid convolution sizes", |d| d.groups = 3),
+        ("invalid convolution sizes", |d| d.kh = 0),
+        ("invalid convolution geometry", |d| d.stride[1] = 0),
+        ("invalid convolution geometry", |d| d.padding[3] = -1),
+        (
+            "the output size doesn't match the convolution's geometry",
+            |d| d.ow = 5,
+        ),
+        // R178: output_size() returns -1 when padded <= span; oh = ow = -1 must still be rejected.
+        (
+            "the output size doesn't match the convolution's geometry",
+            |d| {
+                (d.h, d.w, d.kh, d.kw, d.oh, d.ow) = (1, 1, 3, 3, -1, -1);
+                d.padding = [0; 4];
+            },
+        ),
+        ("too many convolution elements", |d| {
+            (d.n, d.h, d.w) = (1 << 40, 1 << 20, 1 << 20);
+            (d.oh, d.ow) = (d.h - 2, d.w - 2);
+        }),
+        // R178: n == 0 must still reject overflowing per-image input or output element counts.
+        ("too many convolution elements", |d| {
+            d.direction = W;
+            (d.n, d.c, d.h, d.w, d.k, d.kh, d.kw) = (0, 1 << 20, 1 << 25, 1 << 25, 1, 1, 1);
+            (d.oh, d.ow, d.groups) = (1 << 25, 1 << 25, 1);
+        }),
+        ("too many convolution elements", |d| {
+            d.direction = W;
+            (d.n, d.c, d.h, d.w, d.k, d.kh, d.kw) = (0, 1, 1 << 25, 1 << 25, 1 << 20, 1, 1);
+            (d.oh, d.ow, d.groups) = (1 << 25, 1 << 25, 1);
+        }),
+    ];
+    for (text, change) in invalid {
+        let mut d = base;
+        change(&mut d);
+        assert_eq!(message(&|| select(&d)), text);
+    }
+}
+
+/// The convolutions of a failed launch panic with the device's message (`hmr_test_fail_data`),
+/// and the calls that queue work are counted per direction.
+#[test]
+fn failed_convolutions_panic() {
+    use crate::nn::functional::conv2d;
+    let _lock = memory_lock();
+    let gpu = crate::Device::Rocm(0);
+    let x = crate::ones_with([1, 2, 5, 5], gpu);
+    let w = crate::ones_with([3, 2, 3, 3], gpu);
+    let before = super::conv::calls();
+    for (out_of_memory, text) in [(true, "out of memory"), (false, "invalid resource handle")] {
+        fail_data(1, out_of_memory);
+        assert!(panic_message(|| drop(conv2d(&x, &w, None, Default::default()))).contains(text));
+    }
+    fail_data(0, false);
+    assert_eq!(super::conv::calls(), before);
+    let y = conv2d(&x, &w, None, Default::default());
+    assert_eq!(y.to_vec::<f32>(), [18.0; 27]);
+    let after = super::conv::calls();
+    assert_eq!(
+        [
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2]
+        ],
+        [1, 0, 0]
+    );
 }

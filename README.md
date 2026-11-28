@@ -59,7 +59,9 @@ Implemented so far:
   (accumulated in f64 like the CPU's, in another order, with the GPU's exp and log in softmax),
   and indexing, embedding, `nll_loss` and pooling (bit for bit, positions checked on the GPU).
   Matrix products run there with homura's own kernels, WMMA instructions for `F16` and `BF16`
-  (integers bit for bit, floats accumulated in f32, or f64 for `F64`); convolutions don't yet.
+  (integers bit for bit, floats accumulated in f32, or f64 for `F64`), and so do 2-D
+  convolutions and their gradients of every order, recorded as PyTorch's
+  `ConvolutionBackward0` (a generic kernel for now; the fast ones come next).
 
 Not available yet: most operations on GPUs (ROCm comes first), most neural network layers,
 autograd hooks, and in-place operations on views that require grad.

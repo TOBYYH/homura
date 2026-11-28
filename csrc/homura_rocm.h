@@ -595,6 +595,82 @@ hmr_status hmr_gemm_workspace(const hmr_gemm_desc *desc, int32_t path, int64_t *
 hmr_status hmr_gemm(hmr_context_t ctx, const hmr_gemm_desc *desc, int32_t path, void *workspace,
                     int64_t workspace_bytes);
 
+/*
+ * 2-D convolutions (csrc/conv.hip): the forward pass and the gradients of homura's conv2d on
+ * ROCm, as three operations of the same geometry. For an input x [n, c, h, w], a weight
+ * w [k, c / groups, kh, kw] and an output y [n, k, oh, ow], output channel `o` sees the input
+ * channels of its group (o / (k / groups)), and
+ *   F (HMR_CONV_FORWARD):         y[n][o][i][j] = sum over the group's channels c', r < kh,
+ *                                 s < kw of x[n][c'][i * stride_h - pad_top + r * dilation_h]
+ *                                 [j * stride_w - pad_left + s * dilation_w] * w[o][c'][r][s],
+ *                                 plus bias[o] if there is one;
+ *   D (HMR_CONV_BACKWARD_DATA):   x = the gradient of the input for the output gradient y,
+ *                                 the sum of the terms of F's sums that the input element
+ *                                 takes part in (with y in place of the products' results);
+ *   W (HMR_CONV_BACKWARD_WEIGHT): w = the gradient of the weight for the input x and the
+ *                                 output gradient y, the sum over n, i and j of F's terms.
+ * In F and W the positions of the padding are zeros that take part (0 * inf is NaN, as on the
+ * CPU); in D only the terms that exist are summed (a stride that skips an input element leaves
+ * it without terms: zero). oh and ow are the output sizes of the padding on all four sides.
+ *
+ * Every tensor is contiguous (row-major) and given by the address of its first element; the
+ * operation writes the one of its direction (y, x or w) and reads the others it needs. Floats
+ * accumulate in their computation type (f32 for F16, BF16 and F32, f64 for F64) with fused
+ * multiply-adds in a fixed order, add the bias there and are rounded to the dtype once;
+ * integers wrap in 64 bits and are truncated once. Bool has no path.
+ */
+#define HMR_CONV_FORWARD 0
+#define HMR_CONV_BACKWARD_DATA 1
+#define HMR_CONV_BACKWARD_WEIGHT 2
+
+typedef struct hmr_conv_desc {
+    int32_t dtype;
+    int32_t direction;
+    /* Nonzero: the forward pass adds bias (k elements); zero for the gradients. */
+    int32_t has_bias;
+    int32_t reserved;
+    int64_t n, c, h, w;
+    int64_t k, kh, kw;
+    int64_t oh, ow;
+    int64_t groups;
+    /* Height, then width. */
+    int64_t stride[2];
+    int64_t dilation[2];
+    /* Top, bottom, left, right. */
+    int64_t padding[4];
+    void *x;
+    void *weight;
+    void *y;
+    const void *bias;
+} hmr_conv_desc;
+
+/* The paths of hmr_conv, named by the rocm-exp programs they were ported from. HMR_CONV_C7X
+ * (rocm-exp's generic fallback, C7-0) takes every description: one thread per output element.
+ * HMR_CONV_C7X_SPLIT takes the weight gradients with at least two terms per element: it splits
+ * the sum over (n, i, j) into chunks of a length fixed by the shape, sums each in a workspace and
+ * then the chunks in order. */
+#define HMR_CONV_C7X 0
+#define HMR_CONV_C7X_SPLIT 1
+#define HMR_CONV_PATHS 2
+
+/*
+ * The path hmr_conv takes for a description, by fixed rules of its direction, dtype and sizes
+ * (no timing). HMR_INVALID for a description no path takes (with the reason), or that a path
+ * forced by hmr_test_force_conv_path doesn't take.
+ */
+hmr_status hmr_conv_select(const hmr_conv_desc *desc, int32_t *path);
+
+/* The name of a path, for HOMURA_ROCM_CONV_LOG; HMR_INVALID for an unknown one. */
+hmr_status hmr_conv_path_name(int32_t path, const char **name);
+
+/* The bytes of workspace a path needs for a description (0: none). */
+hmr_status hmr_conv_workspace(const hmr_conv_desc *desc, int32_t path, int64_t *bytes);
+
+/* Queues the operation on the context's stream along `path`, which hmr_conv_select chose (or a
+ * path that takes the description), with at least the workspace hmr_conv_workspace reported. */
+hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, void *workspace,
+                    int64_t workspace_bytes);
+
 /* The architectures this library was built for, separated by ';' (HOMURA_OFFLOAD_ARCH). */
 const char *hmr_built_archs(void);
 
@@ -614,6 +690,8 @@ typedef struct hmr_abi_info {
     int32_t max_dims;
     uint32_t gemm_desc_size;
     uint32_t gemm_desc_align;
+    uint32_t conv_desc_size;
+    uint32_t conv_desc_align;
 } hmr_abi_info;
 
 void hmr_abi_check(hmr_abi_info *out);
@@ -630,9 +708,9 @@ void hmr_abi_check(hmr_abi_info *out);
  * with HMR_HIP_ERROR, to test that a context created before such a failure is destroyed.
  * hmr_test_fail_data(n, out_of_memory): the calling thread's next n data operations (hmr_copy,
  * hmr_fill, hmr_copy_device, hmr_copy_to_host, hmr_copy_from_host, and the kernels, samplers,
- * reductions, indexing, pooling and matrix product entries above) fail before queueing any
- * work, as their HIP call would: with hipErrorOutOfMemory if out_of_memory is nonzero, else with
- * hipErrorInvalidHandle (review round 124, R148 and R149).
+ * reductions, indexing, pooling, matrix product and convolution entries above) fail before
+ * queueing any work, as their HIP call would: with hipErrorOutOfMemory if out_of_memory is
+ * nonzero, else with hipErrorInvalidHandle (review round 124, R148 and R149).
  * hmr_test_reduce_plan(): the plan hmr_reduce chooses for a reduction (csrc/reduce.hpp): the
  * lanes per output, the number of chunks of the reduced range and their size, to test that the
  * tests reach every path. hmr_test_softmax_plan(): the same for hmr_softmax: whether it splits
@@ -650,6 +728,10 @@ void hmr_abi_check(hmr_abi_info *out);
  * visits exactly the covering windows (review round 135, R159).
  * hmr_test_force_gemm_path(path): hmr_gemm_select on the calling thread chooses `path` (-1: its
  * own rules), or fails if that path doesn't take the description, to test every path.
+ * hmr_test_force_conv_path(path): the same for hmr_conv_select.
+ * hmr_test_conv_calls(): the number of hmr_conv calls on the calling thread that queued work, per
+ * direction (counts[HMR_CONV_FORWARD] and so on), to test that gradients nobody needs aren't
+ * computed.
  * hmr_test_live_streams(): the number of streams the calling thread created and hasn't destroyed.
  * hmr_test_current_device(): the calling thread's current HIP device (hipGetDevice).
  * hmr_test_set_current_device(): hipSetDevice for the calling thread.
@@ -667,6 +749,8 @@ hmr_status hmr_test_index_value(hmr_context_t ctx, const hmr_tensor_desc *index,
                                 uint64_t *slot);
 void hmr_test_wide_pool(int32_t on);
 void hmr_test_force_gemm_path(int32_t path);
+void hmr_test_force_conv_path(int32_t path);
+void hmr_test_conv_calls(int64_t *counts);
 hmr_status hmr_test_pool_candidates(const int64_t *geometry, int64_t height, int64_t width,
                                     int64_t out_h, int64_t out_w, int64_t *count);
 int32_t hmr_test_live_streams(void);

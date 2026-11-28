@@ -53,16 +53,26 @@ impl Default for Conv2dOptions {
 /// The 2-D convolution (cross-correlation) of `input`, `[N, C, H, W]` or `[C, H, W]`, with
 /// `weight`, `[O, C / groups, kh, kw]`, plus `bias`, `[O]`: PyTorch's `F.conv2d`.
 ///
-/// It is computed from differentiable operations, like an `im2col`: the padded input
-/// ([`pad`](super::pad)) is unfolded into windows ([`Tensor::unfold`]), whose elements are
-/// rearranged into rows and multiplied with the weight ([`Tensor::matmul`]), and the bias is
-/// added. So its gradients of any order follow from those operations, and the graph holds their
-/// nodes instead of PyTorch's single `ConvolutionBackward0`. `F16` and `BF16` are computed in
-/// `F32` and rounded once at the end, like PyTorch, so that a bias can cancel products that
-/// would overflow the dtype. The matrix product accumulates in `F64` (see
-/// [`Tensor::matmul`]), so `F32` results can differ from PyTorch's in the last bits. Integer
-/// convolutions wrap on overflow, like PyTorch's. An unbatched input is unsqueezed and the
-/// result squeezed back, as in PyTorch.
+/// On a ROCm GPU it runs homura's own convolution kernels and is recorded as one
+/// `ConvolutionBackward0`, like PyTorch's; its gradients are recorded as
+/// `ConvolutionBackwardBackward0`, made of the same kernels, so derivatives of every order
+/// follow. Floats accumulate in their computation type (`F32` for `F16`, `BF16` and `F32`, `F64`
+/// for `F64`), add the bias there and are rounded once; the same tensors give the same bits in
+/// every run and process.
+///
+/// On the CPU (and the meta device) it is computed from differentiable operations, like an
+/// `im2col`: the padded input ([`pad`](super::pad)) is unfolded into windows
+/// ([`Tensor::unfold`]), whose elements are rearranged into rows and multiplied with the weight
+/// ([`Tensor::matmul`]), and the bias is added. So its gradients of any order follow from those
+/// operations, and the graph holds their nodes instead of PyTorch's single
+/// `ConvolutionBackward0`. `F16` and `BF16` are computed in `F32` and rounded once at the end,
+/// like PyTorch, so that a bias can cancel products that would overflow the dtype. The matrix
+/// product accumulates in `F64` (see [`Tensor::matmul`]), so `F32` results can differ from
+/// PyTorch's in the last bits.
+///
+/// On both, integer convolutions wrap on overflow, like PyTorch's, and the positions of the
+/// padding are zeros that take part in the sums (an infinite weight there gives NaN, as in
+/// PyTorch). An unbatched input is unsqueezed and the result squeezed back, as in PyTorch.
 ///
 /// ```
 /// use homura::nn::functional::{Conv2dOptions, conv2d};
@@ -240,6 +250,16 @@ pub fn conv2d(
     }
     if dtype == DType::Bool {
         panic!("conv2d is not implemented for bool tensors");
+    }
+    if let crate::Device::Rocm(_) = x.device() {
+        let geometry = crate::ops::Conv2dGeometry {
+            stride,
+            padding: pads,
+            dilation,
+            groups,
+        };
+        let out = crate::ops::convolution(&x, weight, bias, geometry);
+        return if unbatched { out.squeeze_dim(0) } else { out };
     }
     // Half precision is computed in F32 and rounded once.
     let half = matches!(dtype, DType::F16 | DType::BF16);

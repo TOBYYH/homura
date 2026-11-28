@@ -347,6 +347,8 @@ void hmr_abi_check(hmr_abi_info *out) {
     out->max_dims = HMR_MAX_DIMS;
     out->gemm_desc_size = sizeof(hmr_gemm_desc);
     out->gemm_desc_align = alignof(hmr_gemm_desc);
+    out->conv_desc_size = sizeof(hmr_conv_desc);
+    out->conv_desc_align = alignof(hmr_conv_desc);
 }
 
 void hmr_test_fail_stream_create(int32_t n) { hmr::failing_stream_creations = n; }

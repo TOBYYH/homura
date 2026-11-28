@@ -3,7 +3,8 @@
 //! Operations call the free functions of this module, which have the signatures of the CPU
 //! backend's kernels and pick the backend by device. The meta device has no data: callers return
 //! before dispatching for meta tensors, which the dispatch functions treat as an internal error.
-//! Every kernel has a ROCm counterpart.
+//! Every kernel has a ROCm counterpart. The convolution kernels exist only on ROCm: the CPU
+//! computes convolutions from other operations (`nn::functional::conv2d`).
 
 #[cfg(any(feature = "rocm", test))]
 pub(crate) mod caching;
@@ -17,7 +18,7 @@ pub(crate) use cpu::{Branch, Fused};
 #[cfg(test)]
 mod dispatch_tests;
 
-use crate::ops::{BinaryOp, Pool2d, ReduceOp, UnaryOp};
+use crate::ops::{BinaryOp, Conv2dGeometry, Pool2d, ReduceOp, UnaryOp};
 use crate::storage::AllocError;
 use crate::tensor::{Tensor, TensorData};
 use crate::{Device, Element, Scalar};
@@ -52,6 +53,28 @@ macro_rules! dispatch_rocm {
             Device::Meta => meta(stringify!($kernel)),
         }
     };
+}
+
+/// `match` on the device of `$data` for a kernel that only the ROCm backend has: the ROCm kernel
+/// `rocm::$kernel($args)` (which panics without the `rocm` feature), or an internal error for
+/// the CPU and meta tensors.
+macro_rules! dispatch_rocm_only {
+    ($data:expr, $kernel:ident($($arg:expr),* $(,)?)) => {{
+        // Used by the ROCm arm only, which a build without the `rocm` feature lacks.
+        #[cfg(not(feature = "rocm"))]
+        let _ = ($(&$arg),*);
+        match $data.device() {
+            Device::Cpu => panic!(
+                "internal error: {} dispatched for CPU tensors, which have no such kernel",
+                stringify!($kernel)
+            ),
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => rocm::$kernel($($arg),*),
+            #[cfg(not(feature = "rocm"))]
+            Device::Rocm(i) => rocm_todo(stringify!($kernel), i),
+            Device::Meta => meta(stringify!($kernel)),
+        }
+    }};
 }
 
 /// Runs `f` while holding the execution lock of `device` (see `cpu::exec`), so that writes and
@@ -589,4 +612,42 @@ pub(crate) fn addr(out: &TensorData, o: &Outer) {
 #[track_caller]
 pub(crate) fn gemm(out: &TensorData, g: &Gemm) {
     dispatch_rocm!(out, gemm(out, g))
+}
+
+/// `out = F(x, w) + bias`, the 2-D convolution of `x` (`[N, C, H, W]`) with `w`
+/// (`[O, C / groups, kh, kw]`) and `bias` (`[O]`) into the new `out` (`[N, O, OH, OW]`), all of
+/// one dtype; see `ops::convolution`. ROCm only.
+#[track_caller]
+pub(crate) fn conv2d(
+    out: &TensorData,
+    x: &TensorData,
+    w: &TensorData,
+    bias: Option<&TensorData>,
+    g: &Conv2dGeometry,
+) {
+    dispatch_rocm_only!(out, conv2d(out, x, w, bias, g))
+}
+
+/// `out = D(grad, w)`, the gradient of a convolution's input (the new `out`, of the input's
+/// shape) for the output gradient `grad`. ROCm only.
+#[track_caller]
+pub(crate) fn conv2d_backward_input(
+    out: &TensorData,
+    grad: &TensorData,
+    w: &TensorData,
+    g: &Conv2dGeometry,
+) {
+    dispatch_rocm_only!(out, conv2d_backward_input(out, grad, w, g))
+}
+
+/// `out = W(x, grad)`, the gradient of a convolution's weight (the new `out`, of the weight's
+/// shape) for the input `x` and the output gradient `grad`. ROCm only.
+#[track_caller]
+pub(crate) fn conv2d_backward_weight(
+    out: &TensorData,
+    x: &TensorData,
+    grad: &TensorData,
+    g: &Conv2dGeometry,
+) {
+    dispatch_rocm_only!(out, conv2d_backward_weight(out, x, grad, g))
 }

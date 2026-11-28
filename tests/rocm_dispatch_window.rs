@@ -499,3 +499,70 @@ fn gemm_in_dispatch_window() {
         check_gemm_rank2(dtype, 4, 16, 256, 4096, "NT");
     }
 }
+
+/// Small integers in [-2, 2] as F32 of `shape`: every sum of products is exact on both sides.
+fn small_ints(shape: &[usize], seed: u64) -> Tensor {
+    let mut w = rocm::Words::new(seed);
+    let n: usize = shape.iter().product();
+    let v: Vec<f32> = (0..n).map(|_| (w.next() % 5) as f32 - 2.0).collect();
+    Tensor::from_vec(v, shape)
+}
+
+/// The three directions of the convolution with natural grids in the k = 1 and k = 2 windows:
+/// the forward pass writes `blocks * 256` outputs, the input's gradient `blocks * 256` inputs
+/// and the weight's gradient `blocks * 256` weights. Exact values give the CPU's bits.
+#[test]
+fn conv_in_dispatch_window() {
+    use homura::autograd::{self, GradOptions};
+    use homura::nn::functional::{Conv2dOptions, conv2d};
+    let grads = |x: &Tensor, w: &Tensor, options: Conv2dOptions, device: Device, seed: u64| {
+        let (x, w) = (x.to(device), w.to(device));
+        x.requires_grad_(true);
+        w.requires_grad_(true);
+        let y = conv2d(&x, &w, None, options);
+        let g = small_ints(&y.shape(), seed).to(device);
+        let gs = autograd::grad(
+            &[&y],
+            &[&x, &w],
+            GradOptions {
+                grad_outputs: vec![Some(g)],
+                ..Default::default()
+            },
+        );
+        [y.detach(), gs[0].clone().unwrap(), gs[1].clone().unwrap()]
+    };
+    let padded = Conv2dOptions {
+        padding: 1.into(),
+        ..Default::default()
+    };
+    let strided = Conv2dOptions {
+        stride: [2, 2],
+        padding: 1.into(),
+        ..Default::default()
+    };
+    for blocks in [241usize, 256, 280, 497, 512, 536] {
+        let shapes = [
+            // The forward pass: [1, blocks, 16, 16] outputs.
+            ([1, 2, 16, 16], [blocks, 2, 3, 3], padded),
+            // The input's gradient (stride 1): [1, blocks, 16, 16] inputs.
+            ([1, blocks, 16, 16], [2, blocks, 3, 3], padded),
+            // The input's gradient (stride 2, phase-grouped kernel): [1, blocks, 16, 16] inputs.
+            ([1, blocks, 16, 16], [2, blocks, 3, 3], strided),
+            // The weight's gradient: [blocks, 16, 4, 4] weights.
+            ([1, 16, 5, 5], [blocks, 16, 4, 4], Conv2dOptions::default()),
+        ];
+        for (j, (xs, ws, options)) in shapes.into_iter().enumerate() {
+            let seed = (blocks * 10 + j) as u64;
+            let (x, w) = (small_ints(&xs, seed), small_ints(&ws, seed + 1));
+            let cpu = grads(&x, &w, options, Device::Cpu, seed + 2);
+            let gpu = grads(&x, &w, options, GPU, seed + 2);
+            for (k, name) in ["y", "gx", "gw"].iter().enumerate() {
+                assert_same(
+                    &gpu[k],
+                    &cpu[k],
+                    &format!("conv2d {name} blocks={blocks} shape {j}"),
+                );
+            }
+        }
+    }
+}

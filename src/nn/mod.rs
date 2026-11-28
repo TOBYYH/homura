@@ -246,11 +246,12 @@
 //!   where an operator needs the tensor (`&*param * 2.0`).
 //! - [`pad`](functional::pad) has only the constant mode, and always returns a contiguous
 //!   tensor; PyTorch keeps the strides of a non-contiguous input when nothing is padded.
-//! - [`conv2d`](functional::conv2d) records the operations it is computed with (padding,
-//!   unfolding, a matrix product) instead of PyTorch's `ConvolutionBackward0`, and its `F32`
-//!   matrix product accumulates in `F64`. It rejects inputs without channels, tensors on
-//!   different devices, and a bias of another dtype also with `Valid` or `Same` padding, which
-//!   PyTorch accepts.
+//! - [`conv2d`](functional::conv2d) on the CPU (and meta device) records the operations it is
+//!   computed with (padding, unfolding, a matrix product) instead of PyTorch's
+//!   `ConvolutionBackward0`, and its `F32` matrix product accumulates in `F64`; on ROCm it records
+//!   `ConvolutionBackward0` and `ConvolutionBackwardBackward0` and accumulates `F32` in `F32`. It
+//!   rejects inputs without channels, tensors on different devices, and a bias of another dtype
+//!   also with `Valid` or `Same` padding, which PyTorch accepts.
 //! - [`max_pool2d`](functional::max_pool2d) rejects windows that cover only padding (possible
 //!   with a dilation above 1), where PyTorch returns `-inf` with an index outside the input,
 //!   and bool inputs also on the meta device. An [`adaptive_avg_pool2d`](functional::adaptive_avg_pool2d)

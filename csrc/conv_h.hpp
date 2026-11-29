@@ -42,9 +42,32 @@ const HalfConvPath *half_forward_paths();
 const HalfConvPath *half_backward_data_paths();
 const HalfConvPath *half_backward_weight_paths();
 
+// Step 9 path tables: F32 direct (S9v2 1x1, c8n/c8i/c8w), depthwise 3x3 (c7d, F16/BF16/F32),
+// and grouped 3x3 (k8g F16/BF16, k8v F32).
+constexpr int kF32S9Paths = 11;
+constexpr int kF32DirectPaths = 24;
+constexpr int kDwPaths = 47;
+constexpr int kK8gPaths = 7;
+constexpr int kK8vPaths = 16;
+// Static LDS reserved by __syncthreads_or in k8g_fwd / k8g_bwd (0 for k8g_wrw).
+// Both gconv_lds_bytes (csrc/conv.hip) and k8g_plan (csrc/conv_k8g.hip) count this
+// against the 64 KiB hardware budget.
+constexpr int64_t kK8gStaticLds = 256;
+const HalfConvPath *f32_s9_paths();
+const HalfConvPath *f32_direct_paths();
+const HalfConvPath *dw_paths();
+const HalfConvPath *k8g_paths();
+const HalfConvPath *k8v_paths();
+
 // The split of the reduction of weight-gradient path `name` for `d` (csrc/conv.hip): the K9
 // rules' "/sS" when they choose that path for `d`, else 1.
 int64_t half_weight_split(const hmr_conv_desc &d, const char *name);
+
+// Runtime split / block-size / tile parameters chosen by csrc/conv.hip for Step 9 paths.
+int64_t f32_conv_split(const hmr_conv_desc &d, const char *name);
+int64_t dw_wrw_split(const hmr_conv_desc &d, const char *name);
+int dw_wrw_threads(const hmr_conv_desc &d, const char *name);
+void gconv_runtime_params(const hmr_conv_desc &d, const char *name, int &th, int &ni, int &splits);
 
 // hmr_test_conv_extra_blocks: blocks added along x to every launch of these paths on the calling
 // thread (0 normally), so that tests see every kernel ignore the blocks past its work, as the
@@ -124,6 +147,58 @@ inline void launch_x(Kernel kernel, dim3 grid, unsigned threads, hipStream_t str
                      const Args &...args) {
     grid.x += half_test_extra_blocks();
     launch<Pad::XOnly>(kernel, grid, dim3(threads), 0, stream, args...);
+}
+
+template <class Kernel, class... Args>
+inline void launch_x_lds(Kernel kernel, dim3 grid, unsigned threads, size_t shared,
+                         hipStream_t stream, const Args &...args) {
+    grid.x += half_test_extra_blocks();
+    launch<Pad::XOnly>(kernel, grid, dim3(threads), shared, stream, args...);
+}
+
+// Fast exact F32 -> BF16 round-to-nearest-even for a group of values (rocm-exp common/bf16_round.hpp).
+// One NaN check per group via the group sum; non-NaN values use bfe + add3 + v_perm_b32.
+__device__ __forceinline__ unsigned bf16_rne_nonnan(float x) {
+    const unsigned u = __float_as_uint(x);
+    return u + 0x7fffu + ((u >> 16) & 1u);
+}
+
+__device__ __forceinline__ u16 bf16_rne(float x) {
+    return __builtin_bit_cast(u16, __bf16(x));
+}
+
+template <int NV>
+__device__ __forceinline__ void bf16_pack(const float *v, unsigned *d) {
+    static_assert(NV % 2 == 0, "even groups");
+    float s = v[0];
+#pragma unroll
+    for (int i = 1; i < NV; ++i) s += v[i];
+    if (__builtin_expect(s != s, 0)) {
+#pragma unroll
+        for (int i = 0; i < NV / 2; ++i) {
+            d[i] = unsigned(bf16_rne(v[2 * i])) | (unsigned(bf16_rne(v[2 * i + 1])) << 16);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < NV / 2; ++i) {
+            d[i] = __builtin_amdgcn_perm(bf16_rne_nonnan(v[2 * i + 1]), bf16_rne_nonnan(v[2 * i]),
+                                         0x07060302u);
+        }
+    }
+}
+
+template <int NV>
+__device__ __forceinline__ void bf16_each(const float *v, u16 *h) {
+    float s = v[0];
+#pragma unroll
+    for (int i = 1; i < NV; ++i) s += v[i];
+    if (__builtin_expect(s != s, 0)) {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) h[i] = bf16_rne(v[i]);
+    } else {
+#pragma unroll
+        for (int i = 0; i < NV; ++i) h[i] = static_cast<u16>(bf16_rne_nonnan(v[i]) >> 16);
+    }
 }
 
 inline const u16 *in16(const void *p) { return static_cast<const u16 *>(p); }

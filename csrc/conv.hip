@@ -36,31 +36,46 @@ thread_local unsigned extra_blocks = 0;
 thread_local int64_t conv_calls[3] = {0, 0, 0};
 
 static_assert(HMR_CONV_HALF_FIRST == 2 &&
+                  HMR_CONV_STEP9_FIRST ==
+                      HMR_CONV_HALF_FIRST + kHalfForwardPaths + kHalfBackwardDataPaths +
+                          kHalfBackwardWeightPaths &&
                   HMR_CONV_PATHS ==
-                      HMR_CONV_HALF_FIRST + kHalfForwardPaths + kHalfBackwardDataPaths + kHalfBackwardWeightPaths,
+                      HMR_CONV_STEP9_FIRST + kF32S9Paths + kF32DirectPaths + kDwPaths +
+                          kK8gPaths + kK8vPaths,
               "the path numbers of homura_rocm.h and the tables of csrc/conv_h.hpp");
 
-// The half-precision path of a number (nullptr for the generic paths): the forward table, then
-// the input's gradient, then the weight's.
-const HalfConvPath *half_path(int32_t path) {
+// The fast path of a number (nullptr for the generic paths): Step 8 half-precision dense paths
+// (fwd, bwd, wrw), followed by Step 9 paths (F32 S9v2, F32 direct, depthwise c7d, grouped k8g/k8v).
+const HalfConvPath *fast_path(int32_t path) {
     if (path < HMR_CONV_HALF_FIRST || path >= HMR_CONV_PATHS) return nullptr;
     int32_t i = path - HMR_CONV_HALF_FIRST;
     if (i < kHalfForwardPaths) return &half_forward_paths()[i];
     i -= kHalfForwardPaths;
     if (i < kHalfBackwardDataPaths) return &half_backward_data_paths()[i];
-    return &half_backward_weight_paths()[i - kHalfBackwardDataPaths];
+    i -= kHalfBackwardDataPaths;
+    if (i < kHalfBackwardWeightPaths) return &half_backward_weight_paths()[i];
+    i -= kHalfBackwardWeightPaths;
+    if (i < kF32S9Paths) return &f32_s9_paths()[i];
+    i -= kF32S9Paths;
+    if (i < kF32DirectPaths) return &f32_direct_paths()[i];
+    i -= kF32DirectPaths;
+    if (i < kDwPaths) return &dw_paths()[i];
+    i -= kDwPaths;
+    if (i < kK8gPaths) return &k8g_paths()[i];
+    return &k8v_paths()[i - kK8gPaths];
 }
 
 const char *path_name(int32_t path) {
     if (path == HMR_CONV_C7X) return "c7x";
     if (path == HMR_CONV_C7X_SPLIT) return "c7x_split";
-    return half_path(path)->name;
+    return fast_path(path)->name;
 }
 
-// The number of the half-precision path `name` of `direction`, or -1.
-int32_t half_path_number(const char *name, int direction) {
+// The number of the fast path `name` of `direction`, or -1.
+int32_t fast_path_number(const char *name, int direction) {
+    if (name == nullptr) return -1;
     for (int32_t p = HMR_CONV_HALF_FIRST; p < HMR_CONV_PATHS; ++p) {
-        const HalfConvPath *h = half_path(p);
+        const HalfConvPath *h = fast_path(p);
         if (h->direction == direction && std::strcmp(h->name, name) == 0) return p;
     }
     return -1;
@@ -552,10 +567,13 @@ std::string half_common_refusal(const hmr_conv_desc &d) {
 }
 
 std::string refusal(int32_t path, const hmr_conv_desc &d) {
-    if (const HalfConvPath *h = half_path(path)) {
+    if (const HalfConvPath *h = fast_path(path)) {
         if (d.direction != h->direction) return "it computes another direction";
-        std::string why = half_common_refusal(d);
-        return why.empty() ? h->refusal(d) : why;
+        if (path < HMR_CONV_STEP9_FIRST) {
+            std::string why = half_common_refusal(d);
+            return why.empty() ? h->refusal(d) : why;
+        }
+        return h->refusal(d);
     }
     if (path == HMR_CONV_C7X) return "";
     if (path == HMR_CONV_C7X_SPLIT) {
@@ -832,24 +850,700 @@ int32_t half_choice(const hmr_conv_desc &d) {
                        : d.direction == HMR_CONV_BACKWARD_DATA ? half_backward_data_rule(d)
                                                                : half_weight_rule(d).name;
     if (name == nullptr) return -1;
-    const int32_t p = half_path_number(name, d.direction);
+    const int32_t p = fast_path_number(name, d.direction);
     if (p >= 0 && refusal(p, d).empty()) return p;
     const char *alts[4] = {};
     const int n = half_fallbacks(d, alts);
     for (int i = 0; i < n; ++i) {
         if (std::strcmp(alts[i], name) == 0) continue;
-        const int32_t q = half_path_number(alts[i], d.direction);
+        const int32_t q = fast_path_number(alts[i], d.direction);
         if (q >= 0 && refusal(q, d).empty()) return q;
     }
     return -1;
 }
 
-// The path the rules choose: a half-precision path where one takes the description; else the
+// ---- Step 9 selection rules: F32 direct, depthwise c7d, grouped k8g / k8v -------------------
+
+// Physics-based split-K for c8s9_wrw (rocm-exp conv/f32_rules.py wrw_split_v4):
+// target ~128 blocks, capped by reduction length N * P and 64.
+int64_t f32_wrw_split_v4(int64_t n, int64_t P, int64_t c, int64_t k, int64_t s, int64_t bm,
+                         int64_t bn) {
+    int64_t n_blks = 0;
+    if (!checked_mul(ceil_div(k, bm), ceil_div(c, bn), n_blks) || n_blks < 1) n_blks = 128;
+    int64_t nP = 0;
+    if (!checked_mul(n, P, nP)) nP = INT64_MAX;
+    if (s == 1 && n_blks >= 64 && nP <= 2048) return 1;
+    const int64_t max_by_k = pow2_floor(std::max<int64_t>(1, nP / (s == 2 ? 196 : 384)));
+    const int64_t target = 128 / std::max<int64_t>(1, n_blks);
+    return std::min<int64_t>({64, max_by_k, pow2_floor(std::max<int64_t>(1, target))});
+}
+
+int64_t f32_scaled_split(int64_t base_s, int64_t n, int64_t cap) {
+    int64_t scaled = 0;
+    if (!checked_mul(base_s, n, scaled)) return cap;
+    const int64_t s = pow2_floor(std::max<int64_t>(1, scaled / 32));
+    return std::min(s, cap);
+}
+
+// rocm-exp conv/f32_rules.py (direct paths + Step 9 direct fallback for Step 10 Winograd shapes,
+// review/M4.md step 9 decision 9-2).
+WeightChoice f32_direct_rule(const hmr_conv_desc &d) {
+    const int64_t n = d.n, c = d.c, k = d.k, h = d.h, kh = d.kh, s = d.stride[0];
+    const int64_t P = d.oh * d.ow;
+    const bool small = n <= 4;
+    const int dir = d.direction;
+
+    // 7 x 7 stride-2 stem
+    if (kh == 7) {
+        if (dir == HMR_CONV_FORWARD) {
+            return {small ? "c8i:f:64x64t4x4k16.W" : "c8i:f:64x128t8x8k16.W", 1};
+        }
+        if (dir == HMR_CONV_BACKWARD_WEIGHT) {
+            if (n <= 16) return {"c8w:w:64x64t4x4k16", 32};
+            return {"c8w:w:64x64t8x8k16", f32_scaled_split(128, n, kLaunchMaxGridYZ)};
+        }
+        return {nullptr, 1};
+    }
+
+    // 1 x 1 (pad 0, stride 1 / 2)
+    if (kh == 1) {
+        if (dir == HMR_CONV_FORWARD) {
+            if (!small) {
+                if (s == 2) {
+                    return {(c <= 128 && k >= 256) ? "c8s9_fwds2:f:256x128.S"
+                                                   : "c8s9_fwds2:f:128x128.S",
+                            1};
+                }
+                if (k <= 64) return {"c8s9:f:64x256", 1};
+                if (c <= 64 && k >= 256) return {"c8s9:f:256x128", 1};
+                return {"c8s9:f:128x128", 1};
+            }
+            if (s == 2) {
+                if (c <= 64) return {"c8n:f:64x64t4x4k16", 1};
+                if (c <= 128) return {"c8n:f:32x64t4x4k16", 1};
+                if (c <= 256) {
+                    return P >= 784 ? WeightChoice{"c8n:f:128x128t8x8k16", 1}
+                                    : WeightChoice{"c8n:f:64x64t4x4k16", 4};
+                }
+                if (c <= 512) return {"c8n:f:128x64t8x8k8", 4};
+                return {"c8n:f:64x64t8x8k16", 8};
+            }
+            if (P >= 3136) {
+                if (k <= 64) {
+                    return {c <= 64 ? "c8n:f:64x64t4x4k16" : "c8n:f:32x64t4x4k16", 1};
+                }
+                return {"c8n:f:128x128t8x8k16", 1};
+            }
+            if (c <= 128) return {"c8n:f:128x128t8x8k16", 1};
+            if (c <= 256) return {"c8n:f:128x64t8x4k16", 1};
+            if (c == 512) return {"c8n:f:128x64t8x8k8", 4};
+            if (c == 1024) {
+                return k <= 256 ? WeightChoice{"c8n:f:64x64t4x4k16", 4}
+                                : WeightChoice{"c8n:f:64x64t8x8k16", 8};
+            }
+            return {"c8n:f:64x64t4x4k16", 8};
+        }
+
+        if (dir == HMR_CONV_BACKWARD_DATA) {
+            if (!small) {
+                const int64_t bm = c <= 64 ? 64 : 128;
+                const int64_t bn = c <= 64 ? 256 : 128;
+                int64_t nP = 0, n_blks = 0;
+                const bool ok_mul =
+                    checked_mul(n, P, nP) && checked_mul(ceil_div(c, bm), ceil_div(nP, bn), n_blks);
+                if (!ok_mul || n_blks >= 24 || k < 256) {
+                    return {c <= 64 ? "c8s9_bwd:b:64x256" : "c8s9_bwd:b:128x128", 1};
+                }
+            }
+            const int64_t sp_cap = pow2_floor(std::max<int64_t>(1, kLaunchMaxGridYZ / std::max<int64_t>(1, n)));
+            if (s == 2) {
+                if (c >= 256 && P >= 196) {
+                    return {"c8n:b:64x64t8x8k16", std::min<int64_t>(P >= 784 ? 4 : 8, sp_cap)};
+                }
+                return {"c8n:b:64x64t4x4k16", std::min<int64_t>(P >= 196 ? 4 : 8, sp_cap)};
+            }
+            if (P >= 3136) {
+                return {c <= 64 ? "c8n:b:64x64t4x4k16" : "c8n:b:128x128t8x8k16", 1};
+            }
+            if (k >= 1024) return {"c8n:b:64x64t4x4k16", std::min<int64_t>(8, sp_cap)};
+            if (k == 512) {
+                if (c <= 128) return {"c8n:b:32x64t4x4k16", std::min<int64_t>(4, sp_cap)};
+                return {c == 1024 ? "c8n:b:64x64t8x8k16" : "c8n:b:64x64t4x4k16",
+                        std::min<int64_t>(4, sp_cap)};
+            }
+            if (c >= 1024) return {"c8n:b:64x64t4x4k16", 1};
+            return {"c8n:b:128x64t8x4k16", 1};
+        }
+
+        // 1 x 1 wrw
+        if (!small) {
+            if (s == 1 && c <= 64 && k <= 64) {
+                if (n <= 8) return {"c8n:w:64x64t4x4k16", 32};
+                return {"c8n:w:64x64t8x8k16", f32_scaled_split(128, n, kLaunchMaxGridYZ)};
+            }
+            int64_t bm = 128, bn = 128;
+            const char *name = "c8s9_wrw:w:128x128";
+            if (s == 2) {
+                if (c <= 64 && k <= 128) {
+                    bm = 128;
+                    bn = 128;
+                    name = "c8s9_wrw:w:128x128";
+                } else {
+                    bm = 256;
+                    bn = 128;
+                    name = "c8s9_wrw:w:256x128";
+                }
+            } else if (k <= 64) {
+                bm = 64;
+                bn = 256;
+                name = "c8s9_wrw:w:64x256";
+            } else if (c <= 64) {
+                bm = 256;
+                bn = 64;
+                name = "c8s9_wrw:w:256x64";
+            }
+            return {name, f32_wrw_split_v4(n, P, c, k, s, bm, bn)};
+        }
+        if (P >= 3136) {
+            if (c <= 64 && k >= 256) return {"c8n:w:128x64t8x4k16", 32};
+            if (c >= 256 && k == 128) return {"c8n:w:64x64t8x8k16", 32};
+            return {"c8n:w:64x64t4x4k16", 32};
+        }
+        if (P >= 784) {
+            if (s == 2 && c <= 64) return {"c8n:w:32x64t4x4k16", 32};
+            if (c >= 512 && k == 256) return {"c8n:w:64x64t8x8k16", 8};
+            return {"c8n:w:128x64t8x4k16", 8};
+        }
+        if (P >= 196) {
+            if (s == 2 && c <= 128) return {"c8n:w:32x64t4x4k16", 8};
+            return {"c8n:w:128x64t8x4k16", 1};
+        }
+        if (s == 2 && c <= 256) return {"c8n:w:64x64t4x4k16", 1};
+        return {"c8n:w:128x64t8x4k16", 1};
+    }
+
+    // 3 x 3 (pad 1, stride 1 / 2)
+    if (s == 1) {
+        if (dir == HMR_CONV_FORWARD) {
+            // 3 x 3 stride-1 forward uses Step 10 Winograd; remains on c7x in Step 9.
+            return {nullptr, 1};
+        }
+        if (dir == HMR_CONV_BACKWARD_DATA) {
+            // Step 9 direct fallback for Step 10 Winograd bwd.
+            return {"c8n:c:32x64t4x4k16", 1};
+        }
+        // 3 x 3 stride-1 wrw
+        if (small || (P >= 784 && n <= 8)) {
+            if (P >= 784) return {"c8w:w:128x64t8x4k16", 8};
+            return {"c8w:w:128x64t8x4k16", 1};
+        }
+        if (P >= 3136) {
+            return {"c8w:w:64x64t8x8k16", f32_scaled_split(128, n, kLaunchMaxGridYZ)};
+        }
+        return {"c8w:w:128x128t8x8k16", f32_scaled_split(P >= 784 ? 32 : 8, n, kLaunchMaxGridYZ)};
+    }
+
+    // 3 x 3 stride 2
+    if (dir == HMR_CONV_FORWARD) {
+        if (small) {
+            if (h >= 56) return {"c8i:f:64x64t4x4k16.W", 1};  // Step 9 direct fallback for k5w
+            return {"c8i:f:64x64t4x4k16", 8};
+        }
+        return {"c8i:f:128x64t8x8k16.W", 1};
+    }
+    if (dir == HMR_CONV_BACKWARD_DATA) {
+        if (small && c < k && h <= 14) return {"c8n:c:32x64t4x4k16", 4};
+        return {"c8n:c:32x64t4x4k16", 1};
+    }
+    if (small) {
+        if (P >= 784) return {"c8w:w:128x64t8x4k16", 8};
+        if (P >= 196) return {c <= 128 ? "c8w:w:64x64t4x4k16" : "c8w:w:128x64t8x4k16", 1};
+        return {c < k ? "c8w:w:64x64t8x8k16" : "c8w:w:128x64t8x4k16", 1};
+    }
+    const int64_t base_s = (P >= 784 || c <= 128) ? 32 : 8;
+    return {"c8w:w:128x128t8x8k16", f32_scaled_split(base_s, n, kLaunchMaxGridYZ)};
+}
+
+int f32_direct_fallbacks(const hmr_conv_desc &d, const char *(&out)[4]) {
+    const int64_t kh = d.kh;
+    if (d.direction == HMR_CONV_FORWARD) {
+        if (kh == 1) {
+            out[0] = "c8n:f:128x128t8x8k16";
+            out[1] = "c8n:f:64x64t4x4k16";
+            return 2;
+        }
+        if (d.stride[0] == 2) {
+            out[0] = "c8i:f:128x64t8x8k16.W";
+            out[1] = "c8i:f:64x128t8x8k16.W";
+            out[2] = "c8i:f:64x64t4x4k16.W";
+            return 3;
+        }
+        return 0;
+    }
+    if (d.direction == HMR_CONV_BACKWARD_DATA) {
+        if (kh == 1) {
+            out[0] = "c8n:b:128x128t8x8k16";
+            out[1] = "c8n:b:64x64t4x4k16";
+            return 2;
+        }
+        return 0;
+    }
+    if (kh == 1) {
+        out[0] = "c8n:w:128x64t8x4k16";
+        out[1] = "c8n:w:64x64t4x4k16";
+        return 2;
+    }
+    out[0] = "c8w:w:128x128t8x8k16";
+    out[1] = "c8w:w:64x64t4x4k16";
+    return 2;
+}
+
+int32_t f32_direct_choice(const hmr_conv_desc &d) {
+    if (d.dtype != HMR_F32 || d.n <= 0 || d.groups != 1) return -1;
+    if (d.dilation[0] != 1 || d.dilation[1] != 1) return -1;
+    if (d.kh != d.kw || d.stride[0] != d.stride[1]) return -1;
+    if (d.padding[1] != d.padding[0] || d.padding[2] != d.padding[0] ||
+        d.padding[3] != d.padding[0]) {
+        return -1;
+    }
+    const int64_t kh = d.kh, s = d.stride[0], pad = d.padding[0];
+    const bool covered = (kh == 1 && pad == 0 && (s == 1 || s == 2)) ||
+                         (kh == 3 && pad == 1 && (s == 1 || s == 2)) ||
+                         (kh == 7 && pad == 3 && s == 2);
+    if (!covered) return -1;
+    const WeightChoice choice = f32_direct_rule(d);
+    if (choice.name == nullptr) return -1;
+    const int32_t p = fast_path_number(choice.name, d.direction);
+    if (p >= 0 && refusal(p, d).empty()) return p;
+    const char *alts[4] = {};
+    const int n = f32_direct_fallbacks(d, alts);
+    for (int i = 0; i < n; ++i) {
+        if (std::strcmp(alts[i], choice.name) == 0) continue;
+        const int32_t q = fast_path_number(alts[i], d.direction);
+        if (q >= 0 && refusal(q, d).empty()) return q;
+    }
+    return -1;
+}
+
+// Depthwise 3 x 3 rule (rocm-exp conv/dw_rules.py, with uninstantiated whole-row and t1024 fixes).
+struct DwChoice {
+    const char *name;
+    int64_t split;
+    int threads;
+};
+
+const char *dw_name_fb(int dir, int v, int r, bool odd) {
+    if (dir == HMR_CONV_FORWARD) {
+        if (odd) return v == 4 ? "c7d:f:v4r1o" : v == 2 ? "c7d:f:v2r1o" : "c7d:f:v1r1o";
+        switch (v) {
+            case 14: return r == 2 ? "c7d:f:v14r2" : "c7d:f:v14r1";
+            case 7: return r == 2 ? "c7d:f:v7r2" : "c7d:f:v7r1";
+            case 8: return r == 2 ? "c7d:f:v8r2" : "c7d:f:v8r1";
+            case 4: return r == 2 ? "c7d:f:v4r2" : "c7d:f:v4r1";
+            case 2: return r == 2 ? "c7d:f:v2r2" : "c7d:f:v2r1";
+            default: return r == 2 ? "c7d:f:v1r2" : "c7d:f:v1r1";
+        }
+    }
+    if (odd) return v == 4 ? "c7d:b:v4r1o" : v == 2 ? "c7d:b:v2r1o" : "c7d:b:v1r1o";
+    switch (v) {
+        case 14: return r == 2 ? "c7d:b:v14r2" : "c7d:b:v14r1";
+        case 7: return r == 2 ? "c7d:b:v7r2" : "c7d:b:v7r1";
+        case 8: return r == 2 ? "c7d:b:v8r2" : "c7d:b:v8r1";
+        case 4: return r == 2 ? "c7d:b:v4r2" : "c7d:b:v4r1";
+        case 2: return r == 2 ? "c7d:b:v2r2" : "c7d:b:v2r1";
+        default: return r == 2 ? "c7d:b:v1r2" : "c7d:b:v1r1";
+    }
+}
+
+const char *dw_name_w(int v, int r, bool odd, bool t1024) {
+    if (odd) return v == 4 ? "c7d:w:v4r1o" : v == 2 ? "c7d:w:v2r1o" : "c7d:w:v1r1o";
+    if (t1024) {
+        if (v == 8) return r == 2 ? "c7d:w:v8r2t1024" : "c7d:w:v8r1t1024";
+        return r == 2 ? "c7d:w:v2r2t1024" : "c7d:w:v2r1t1024";
+    }
+    switch (v) {
+        case 14: return r == 2 ? "c7d:w:v14r2" : "c7d:w:v14r1";
+        case 7: return r == 2 ? "c7d:w:v7r2" : "c7d:w:v7r1";
+        case 8: return r == 2 ? "c7d:w:v8r2" : "c7d:w:v8r1";
+        case 2: return r == 2 ? "c7d:w:v2r2" : "c7d:w:v2r1";
+        default: return r == 2 ? "c7d:w:v1r2" : "c7d:w:v1r1";
+    }
+}
+
+DwChoice dw_rule(const hmr_conv_desc &d) {
+    const int64_t n = d.n, c = d.c, oh = d.oh, ow = d.ow, s = d.stride[0];
+    if (d.w % s != 0) {
+        const int v = (ow % 4 == 0) ? 4 : (ow % 2 == 0) ? 2 : 1;
+        const char *name = d.direction == HMR_CONV_BACKWARD_WEIGHT ? dw_name_w(v, 1, true, false)
+                                                                   : dw_name_fb(d.direction, v, 1, true);
+        return {name, 1, 256};
+    }
+    // Whole-row HX=2 templates are instantiated only for OW in {7, 14}.
+    const bool whole = (ow == 7 || ow == 14);
+    if (d.direction != HMR_CONV_BACKWARD_WEIGHT) {
+        const int v = whole ? static_cast<int>(ow)
+                            : (ow % 8 == 0 ? 8 : ow % 4 == 0 ? 4 : ow % 2 == 0 ? 2 : 1);
+        const bool is_bwd = d.direction == HMR_CONV_BACKWARD_DATA;
+        const int r = (s == 1 && !(whole && n < 32) && (n >= 4 || is_bwd)) ? 2 : 1;
+        return {dw_name_fb(d.direction, v, r, false), 1, 256};
+    }
+    const int v = whole ? static_cast<int>(ow) : (ow % 8 == 0 ? 8 : ow % 2 == 0 ? 2 : 1);
+    const bool small = n < 32;
+    int r = 1, threads = 256;
+    if (whole) {
+        if (small) {
+            r = 1;
+            threads = 64;
+        } else {
+            r = 2;
+            threads = (s == 1) ? 128 : 64;
+        }
+    } else if (small) {
+        r = (s == 2 && v == 8) ? 2 : 1;
+        threads = 256;
+    } else {
+        r = (s == 1 || v != 8) ? 2 : 1;
+        threads = (v == 2) ? 256 : 128;
+    }
+    if (!small) {
+        int64_t terms_s = 0;
+        int64_t lim = std::min<int64_t>(64, 1152 / std::max<int64_t>(1, c));
+        if (checked_mul(n, oh, terms_s) && checked_mul(terms_s, ow, terms_s) &&
+            checked_mul(terms_s, s, terms_s)) {
+            lim = std::min(lim, terms_s / 12544);
+        }
+        int64_t S = 1;
+        while (S * 2 <= lim) S *= 2;
+        return {dw_name_w(v, r, false, false), S, threads};
+    }
+    // t1024 templates are instantiated only for V in {2, 8}.
+    if (c < 64 && s == 1 && (v == 2 || v == 8)) {
+        return {dw_name_w(v, r, false, true), 1, 1024};
+    }
+    return {dw_name_w(v, r, false, false), 1, threads};
+}
+
+int32_t dw_choice(const hmr_conv_desc &d) {
+    if (d.dtype != HMR_F16 && d.dtype != HMR_BF16 && d.dtype != HMR_F32) return -1;
+    if (d.n <= 0 || d.groups <= 1 || d.groups != d.c || d.groups != d.k) return -1;
+    if (d.kh != 3 || d.kw != 3 || d.padding[0] != 1 || d.padding[1] != 1 || d.padding[2] != 1 ||
+        d.padding[3] != 1 || d.dilation[0] != 1 || d.dilation[1] != 1 ||
+        (d.stride[0] != 1 && d.stride[0] != 2) || d.stride[1] != d.stride[0]) {
+        return -1;
+    }
+    const DwChoice ch = dw_rule(d);
+    const int32_t p = fast_path_number(ch.name, d.direction);
+    return (p >= 0 && refusal(p, d).empty()) ? p : -1;
+}
+
+// Grouped 3 x 3 rule (rocm-exp conv/k9b_rules.py gconv_rule_k9b + conv/gconv_rules.py).
+struct GconvTableEntry {
+    int th;
+    int ni;
+    int nw;
+    int v;
+    bool wl;
+    int splits;  // -1 means "u" (all units)
+};
+
+int gconv_bucket(int64_t x) { return x >= 42 ? 56 : x >= 21 ? 28 : x >= 10 ? 14 : 7; }
+
+int gconv_batch_thresh(bool f32, int dir, int64_t h) {
+    if (!f32) {
+        if (dir == HMR_CONV_BACKWARD_WEIGHT) return 16;
+        return h <= 7 ? 8 : 4;
+    }
+    if (dir == HMR_CONV_BACKWARD_WEIGHT) return 4;
+    return h <= 7 ? 16 : 8;
+}
+
+bool gconv_lookup_exact(bool f32, int dir, int plane, int s, bool large, GconvTableEntry &e) {
+    if (!f32) {
+        if (dir == HMR_CONV_FORWARD) {
+            if (plane == 56 && s == 1) { e = large ? GconvTableEntry{8, 1, 8, 0, false, 1} : GconvTableEntry{4, 1, 8, 0, false, 1}; return true; }
+            if (plane == 28 && s == 2) { e = {4, 1, 8, 0, false, 1}; return true; }
+            if (plane == 28 && s == 1) { e = {4, 1, 4, 0, false, 1}; return true; }
+            if (plane == 14 && s == 2) { e = large ? GconvTableEntry{14, 1, 8, 0, false, 1} : GconvTableEntry{4, 1, 4, 0, false, 1}; return true; }
+            if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 2, 8, 0, false, 1} : GconvTableEntry{4, 1, 4, 0, false, 1}; return true; }
+            if (plane == 7 && s == 2) { e = large ? GconvTableEntry{7, 2, 8, 0, false, 1} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+            if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 4, 8, 0, false, 1} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+            return false;
+        }
+        if (dir == HMR_CONV_BACKWARD_DATA) {
+            if (plane == 56) { e = {8, 1, 8, 0, false, 1}; return true; }
+            if (plane == 28 && s == 1) { e = large ? GconvTableEntry{4, 1, 4, 0, false, 1} : GconvTableEntry{4, 1, 8, 0, false, 1}; return true; }
+            if (plane == 28 && s == 2) { e = large ? GconvTableEntry{8, 1, 4, 0, false, 1} : GconvTableEntry{8, 1, 8, 0, false, 1}; return true; }
+            if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 2, 8, 0, false, 1} : GconvTableEntry{4, 1, 4, 0, false, 1}; return true; }
+            if (plane == 14 && s == 2) { e = {14, 1, 8, 0, false, 1}; return true; }
+            if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 4, 8, 0, false, 1} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+            return false;
+        }
+        if (plane == 56 && s == 1) { e = large ? GconvTableEntry{4, 1, 4, 0, false, 32} : GconvTableEntry{4, 1, 4, 0, false, -1}; return true; }
+        if (plane == 28 && s == 1) { e = large ? GconvTableEntry{4, 1, 4, 0, false, 32} : GconvTableEntry{4, 1, 4, 0, false, -1}; return true; }
+        if (plane == 28 && s == 2) { e = large ? GconvTableEntry{4, 1, 4, 0, false, 16} : GconvTableEntry{4, 1, 4, 0, false, -1}; return true; }
+        if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 1, 4, 0, false, 8} : GconvTableEntry{14, 1, 8, 0, false, 1}; return true; }
+        if (plane == 14 && s == 2) { e = large ? GconvTableEntry{14, 1, 8, 0, false, 8} : GconvTableEntry{14, 1, 8, 0, false, 1}; return true; }
+        if (plane == 7 && s == 2) { e = large ? GconvTableEntry{7, 1, 4, 0, false, 8} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+        if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 1, 4, 0, false, 8} : GconvTableEntry{7, 1, 4, 0, false, 1}; return true; }
+        return false;
+    }
+    if (dir == HMR_CONV_FORWARD) {
+        if (plane == 56 && s == 1) { e = {2, 1, 8, 2, false, 1}; return true; }
+        if (plane == 28 && s == 2) { e = {4, 1, 8, 2, false, 1}; return true; }
+        if (plane == 28 && s == 1) { e = {8, 1, 8, 2, false, 1}; return true; }
+        if (plane == 14 && s == 2) { e = large ? GconvTableEntry{4, 2, 8, 2, false, 1} : GconvTableEntry{4, 1, 4, 2, true, 1}; return true; }
+        if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 2, 8, 4, false, 1} : GconvTableEntry{14, 1, 8, 2, false, 1}; return true; }
+        if (plane == 7 && s == 2) { e = {7, 1, 8, 2, false, 1}; return true; }
+        if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 2, 8, 4, false, 1} : GconvTableEntry{7, 1, 8, 2, true, 1}; return true; }
+        return false;
+    }
+    if (dir == HMR_CONV_BACKWARD_DATA) {
+        if (plane == 56 && s == 1) { e = large ? GconvTableEntry{2, 1, 8, 2, false, 1} : GconvTableEntry{4, 1, 8, 4, false, 1}; return true; }
+        if (plane == 56 && s == 2) { e = {8, 1, 8, 2, false, 1}; return true; }
+        if (plane == 28 && s == 1) { e = {8, 1, 8, 2, false, 1}; return true; }
+        if (plane == 28 && s == 2) { e = {8, 1, 4, 2, true, 1}; return true; }
+        if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 2, 8, 2, false, 1} : GconvTableEntry{14, 1, 8, 2, false, 1}; return true; }
+        if (plane == 14 && s == 2) { e = large ? GconvTableEntry{14, 4, 8, 4, false, 1} : GconvTableEntry{14, 1, 8, 2, true, 1}; return true; }
+        if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 4, 8, 4, false, 1} : GconvTableEntry{7, 1, 8, 2, true, 1}; return true; }
+        return false;
+    }
+    if (plane == 56 && s == 1) { e = large ? GconvTableEntry{2, 1, 8, 0, false, 32} : GconvTableEntry{4, 1, 8, 0, false, -1}; return true; }
+    if (plane == 28 && s == 1) { e = large ? GconvTableEntry{2, 1, 4, 0, false, 32} : GconvTableEntry{4, 1, 4, 0, false, -1}; return true; }
+    if (plane == 28 && s == 2) { e = large ? GconvTableEntry{2, 1, 8, 0, false, 16} : GconvTableEntry{4, 1, 8, 0, false, -1}; return true; }
+    if (plane == 14 && s == 1) { e = large ? GconvTableEntry{14, 1, 8, 0, false, 8} : GconvTableEntry{14, 1, 8, 0, false, 1}; return true; }
+    if (plane == 14 && s == 2) { e = large ? GconvTableEntry{2, 1, 4, 0, false, 16} : GconvTableEntry{2, 1, 4, 0, false, -1}; return true; }
+    if (plane == 7 && s == 2) { e = large ? GconvTableEntry{7, 1, 8, 0, false, 8} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+    if (plane == 7 && s == 1) { e = large ? GconvTableEntry{7, 1, 8, 0, false, 8} : GconvTableEntry{7, 1, 8, 0, false, 1}; return true; }
+    return false;
+}
+
+GconvTableEntry gconv_lookup(bool f32, int dir, int plane, int s, bool large) {
+    GconvTableEntry e{};
+    if (gconv_lookup_exact(f32, dir, plane, s, large, e)) return e;
+    if (gconv_lookup_exact(f32, dir, plane, 3 - s, large, e)) return e;
+    const int planes[4] = {56, 28, 14, 7};
+    int best_p = 56, best_d = 1000;
+    for (int p : planes) {
+        const int dist = p > plane ? p - plane : plane - p;
+        if (dist < best_d &&
+            (gconv_lookup_exact(f32, dir, p, s, large, e) ||
+             gconv_lookup_exact(f32, dir, p, 3 - s, large, e))) {
+            best_d = dist;
+            best_p = p;
+        }
+    }
+    if (!gconv_lookup_exact(f32, dir, best_p, s, large, e)) {
+        gconv_lookup_exact(f32, dir, best_p, 3 - s, large, e);
+    }
+    return e;
+}
+
+// Overflow-safe LDS bytes for k8g / k8v (matches conv_k8g.hip and conv_k8v.hip).
+int64_t gconv_lds_bytes(bool f32, const hmr_conv_desc &d, int64_t cg, int th_req, int ni_req,
+                        int nw, bool wl, bool mc) {
+    const int64_t cb = cg < 16 ? 16 : cg;
+    const int64_t s = d.stride[0];
+    const int dir = d.direction;
+    int64_t th = 0, ni = std::min<int64_t>(ni_req, d.n), ic = 0, ich = 0, icw = 0, ir = 0;
+    if (dir == HMR_CONV_FORWARD || dir == HMR_CONV_BACKWARD_WEIGHT) {
+        th = std::min<int64_t>(th_req, d.oh);
+        ic = (d.ow - 1) * s + 3;
+        ich = (ic + 1) / 2;
+        icw = s == 1 ? ic : 2 * ich;
+        ir = (th - 1) * s + 3;
+    } else {
+        th = std::min<int64_t>(th_req, d.h);
+        if (s == 2) th += th & 1;
+        ic = s == 1 ? d.ow + 2 : d.ow + 1;
+        ich = (ic + 1) / 2;
+        icw = ic;
+        ir = s == 1 ? th + 2 : th / 2 + 1;
+    }
+    if (dir == HMR_CONV_BACKWARD_WEIGHT) {
+        int64_t zb = 0, xp = 0, y_el = 0, x_el = 0, sum_el = 0, tile_b = 0;
+        if (!checked_mul(ir, icw, zb) || !checked_add(zb, 2 * icw + ich + 3, xp)) return INT64_MAX;
+        xp |= 1;
+        if (!f32) {
+            int64_t tho = 0;
+            if (!checked_mul(th, d.ow, tho) || !checked_add(tho, int64_t{15}, tho)) return INT64_MAX;
+            const int64_t yp = (tho / 16) * 16 + 8;
+            if (!checked_mul(cb, yp, y_el) || !checked_mul(cb, xp, x_el) ||
+                !checked_add(y_el, x_el, sum_el) || !checked_mul(sum_el, int64_t{2}, tile_b)) {
+                return INT64_MAX;
+            }
+            const int64_t roles = (cb / 16) * (cb / 16);
+            const int64_t ns = nw / roles;
+            return std::max(tile_b, (ns / 2) * roles * 9 * 256 * 4);
+        }
+        int64_t tho = 0;
+        if (!checked_mul(th, d.ow, tho)) return INT64_MAX;
+        const int64_t yp = tho | 1;
+        if (!checked_mul(cb, yp, y_el) || !checked_mul(cb, xp, x_el) ||
+            !checked_add(y_el, x_el, sum_el) || !checked_mul(sum_el, int64_t{4}, tile_b)) {
+            return INT64_MAX;
+        }
+        const int64_t ko = cg < 8 ? cg : 8;
+        const int64_t roles = (cb / ko) * cg;
+        const int64_t ns = (nw * 32) / roles;
+        return std::max(tile_b, (ns / 2) * ko * 9 * roles * 4);
+    }
+    int64_t tile = 0;
+    if (!checked_mul(ni, ir, tile) || !checked_mul(tile, icw, tile)) return INT64_MAX;
+    if (!f32) {
+        int64_t x_el = 0, e = 0, stg_el = 0, tot_el = 0, tot_b = 0, dyn = 0, lds = 0;
+        if (!checked_mul(tile, cb + 8, x_el) || !checked_add(x_el, int64_t{9} * cb * (cb + 8), e)) {
+            return INT64_MAX;
+        }
+        if (dir == HMR_CONV_FORWARD) {
+            return (checked_mul(e, int64_t{2}, dyn) && checked_add(dyn, kK8gStaticLds, lds))
+                       ? lds
+                       : INT64_MAX;
+        }
+        if (s == 2 && !mc) {
+            if (!checked_mul(ni, cb, stg_el) || !checked_mul(stg_el, th, stg_el) ||
+                !checked_mul(stg_el, d.w, stg_el)) {
+                return INT64_MAX;
+            }
+        }
+        if (!checked_add(e, stg_el, tot_el) || !checked_mul(tot_el, int64_t{2}, tot_b) ||
+            !checked_add(tot_b, cb * 4, dyn) || !checked_add(dyn, kK8gStaticLds, lds)) {
+            return INT64_MAX;
+        }
+        return lds;
+    }
+    int64_t x_el = 0, x_b = 0, lds = 0;
+    const int64_t extra = cb * 4 + (wl ? cb * cg * 9 * 4 : 0);
+    if (!checked_mul(tile, cb + 4, x_el) || !checked_mul(x_el, int64_t{4}, x_b) ||
+        !checked_add(x_b, extra, lds)) {
+        return INT64_MAX;
+    }
+    return lds;
+}
+
+struct GconvChoice {
+    const char *name;
+    int th;
+    int ni;
+    int splits;
+};
+
+const char *gconv_path_name(bool f32, int dir, int nw, int v, bool wl, bool mc) {
+    if (!f32) {
+        if (dir == HMR_CONV_FORWARD) return nw == 4 ? "k8g:f:w4" : "k8g:f:w8";
+        if (dir == HMR_CONV_BACKWARD_DATA) {
+            if (mc) return "k8g:b:w8m";
+            return nw == 4 ? "k8g:b:w4" : "k8g:b:w8";
+        }
+        return nw == 4 ? "k8g:w:w4" : "k8g:w:w8";
+    }
+    if (dir == HMR_CONV_FORWARD) {
+        if (nw == 4) return wl ? "k8v:f:w4v2l" : "k8v:f:w4v2";
+        if (v == 4) return "k8v:f:w8v4";
+        return wl ? "k8v:f:w8v2l" : "k8v:f:w8v2";
+    }
+    if (dir == HMR_CONV_BACKWARD_DATA) {
+        if (nw == 4) return wl ? "k8v:b:w4v2l" : "k8v:b:w4v2";
+        if (v == 4) return "k8v:b:w8v4";
+        return wl ? "k8v:b:w8v2l" : "k8v:b:w8v2";
+    }
+    if (nw == 4) return v == 4 ? "k8v:w:w4v4" : v == 2 ? "k8v:w:w4v2" : "k8v:w:w4v1";
+    return v == 4 ? "k8v:w:w8v4" : v == 2 ? "k8v:w:w8v2" : "k8v:w:w8v1";
+}
+
+GconvChoice gconv_rule(const hmr_conv_desc &d) {
+    const bool f32 = d.dtype == HMR_F32;
+    const int dir = d.direction;
+    const int s = static_cast<int>(d.stride[0]);
+    const int64_t cg = d.c / d.groups;
+    const int thresh = gconv_batch_thresh(f32, dir, d.h);
+    const bool large = d.n >= thresh;
+    const int64_t orig_n = large ? 32 : 1;
+    const int plane = gconv_bucket(dir == HMR_CONV_BACKWARD_DATA ? d.h : d.oh);
+    GconvTableEntry e = gconv_lookup(f32, dir, plane, s, large);
+
+    int th = e.th, ni = e.ni, nw = e.nw, v = e.v;
+    bool wl = e.wl, mc = false;
+    int64_t splits = 1;
+
+    if (dir == HMR_CONV_BACKWARD_WEIGHT) {
+        ni = 1;
+        const int64_t tiles_orig = ceil_div(d.oh, std::min<int64_t>(th, d.oh));
+        const int64_t units_orig = orig_n * tiles_orig;
+        const int64_t s_orig = e.splits < 0 ? units_orig : std::min<int64_t>(e.splits, units_orig);
+        int64_t units_actual = 0;
+        if (!checked_mul(d.n, tiles_orig, units_actual)) units_actual = INT64_MAX;
+        splits = std::min(s_orig, units_actual);
+        if (f32) v = (d.ow % 4 == 0) ? 4 : (d.ow % 2 == 0) ? 2 : 1;
+    }
+
+    // R4e (K9a s6): apply b:...m override before the 64 KiB LDS halving loop.
+    if (!f32 && dir == HMR_CONV_BACKWARD_DATA && s == 2) {
+        const int h_plane = gconv_bucket(d.h);
+        if (!large) {
+            th = h_plane >= 28 ? 14 : 16;
+            ni = 1;
+            nw = 8;
+            mc = true;
+        } else if (h_plane >= 56) {
+            th = 8;
+            ni = 1;
+            nw = 8;
+            mc = true;
+        }
+    }
+
+    const int min_th = (dir == HMR_CONV_BACKWARD_DATA && s == 2) ? 2 : 1;
+    while (gconv_lds_bytes(f32, d, cg, th, ni, nw, wl, mc) > 65536) {
+        if (f32 && wl) {
+            wl = false;
+        } else if (ni > 1) {
+            ni /= 2;
+        } else if (th > min_th) {
+            th = std::max(min_th, th / 2);
+        } else {
+            break;
+        }
+    }
+    if (dir == HMR_CONV_BACKWARD_WEIGHT) {
+        const int64_t tiles_final = ceil_div(d.oh, std::min<int64_t>(th, d.oh));
+        int64_t units_final = 0;
+        if (!checked_mul(d.n, tiles_final, units_final)) units_final = INT64_MAX;
+        splits = std::min(splits, units_final);
+    }
+
+    return {gconv_path_name(f32, dir, nw, v, wl, mc), th, ni,
+            static_cast<int>(std::max<int64_t>(1, splits))};
+}
+
+int32_t gconv_choice(const hmr_conv_desc &d) {
+    if (d.dtype != HMR_F16 && d.dtype != HMR_BF16 && d.dtype != HMR_F32) return -1;
+    if (d.n <= 0 || d.groups <= 1 || d.c != d.k) return -1;
+    if (d.kh != 3 || d.kw != 3 || d.padding[0] != 1 || d.padding[1] != 1 || d.padding[2] != 1 ||
+        d.padding[3] != 1 || d.dilation[0] != 1 || d.dilation[1] != 1 ||
+        (d.stride[0] != 1 && d.stride[0] != 2) || d.stride[1] != d.stride[0]) {
+        return -1;
+    }
+    const int64_t cg = d.c / d.groups;
+    if (cg != 4 && cg != 8 && cg != 16 && cg != 32) return -1;
+    const GconvChoice ch = gconv_rule(d);
+    const int32_t p = fast_path_number(ch.name, d.direction);
+    return (p >= 0 && refusal(p, d).empty()) ? p : -1;
+}
+
+// The path the rules choose: dedicated Step 8 / Step 9 paths where their conditions hold; else the
 // generic path, split for a weight gradient whose elements are too few to fill the GPU while
 // each has many terms.
 int32_t choose(const hmr_conv_desc &d) {
-    const int32_t half = half_choice(d);
-    if (half >= 0) return half;
+    if (d.groups > 1) {
+        const int32_t gp = (d.groups == d.c && d.groups == d.k) ? dw_choice(d) : gconv_choice(d);
+        if (gp >= 0) return gp;
+    } else if (d.dtype == HMR_F16 || d.dtype == HMR_BF16) {
+        const int32_t half = half_choice(d);
+        if (half >= 0) return half;
+    } else if (d.dtype == HMR_F32) {
+        const int32_t f32 = f32_direct_choice(d);
+        if (f32 >= 0) return f32;
+    }
     if (d.direction != HMR_CONV_BACKWARD_WEIGHT) return HMR_CONV_C7X;
     int64_t m = 0, terms = 0;
     weight_sizes(d, m, terms);
@@ -860,7 +1554,7 @@ int32_t choose(const hmr_conv_desc &d) {
 
 hmr_status workspace_of(int32_t path, const hmr_conv_desc &d, int64_t &bytes) {
     bytes = 0;
-    if (const HalfConvPath *h = half_path(path)) {
+    if (const HalfConvPath *h = fast_path(path)) {
         if (!h->workspace(d, bytes)) return fail(HMR_INVALID, "the workspace is too large");
         return HMR_OK;
     }
@@ -942,6 +1636,82 @@ int64_t half_weight_split(const hmr_conv_desc &d, const char *name) {
     return 1;
 }
 
+int64_t f32_conv_split(const hmr_conv_desc &d, const char *name) {
+    if (d.dtype != HMR_F32 || d.n <= 0 || d.groups != 1 || d.dilation[0] != 1 ||
+        d.dilation[1] != 1 || d.kh != d.kw || d.stride[0] != d.stride[1]) {
+        return 1;
+    }
+    const WeightChoice chosen = f32_direct_rule(d);
+    if (chosen.name != nullptr && std::strcmp(chosen.name, name) == 0) return chosen.split;
+    return 1;
+}
+
+int64_t dw_wrw_split(const hmr_conv_desc &d, const char *name) {
+    if (d.n <= 0 || d.direction != HMR_CONV_BACKWARD_WEIGHT || d.groups <= 1 ||
+        d.groups != d.c || d.groups != d.k || d.kh != 3 || d.kw != 3) {
+        return 1;
+    }
+    const DwChoice chosen = dw_rule(d);
+    if (std::strcmp(chosen.name, name) == 0) return chosen.split;
+    return 1;
+}
+
+int dw_wrw_threads(const hmr_conv_desc &d, const char *name) {
+    if (std::strstr(name, "t1024") != nullptr) return 1024;
+    if (d.n > 0 && d.direction == HMR_CONV_BACKWARD_WEIGHT && d.groups > 1 && d.groups == d.c &&
+        d.groups == d.k && d.kh == 3 && d.kw == 3) {
+        const DwChoice chosen = dw_rule(d);
+        if (std::strcmp(chosen.name, name) == 0) return chosen.threads;
+    }
+    return 256;
+}
+
+void gconv_runtime_params(const hmr_conv_desc &d, const char *name, int &th, int &ni,
+                          int &splits) {
+    const GconvChoice chosen = gconv_rule(d);
+    if (std::strcmp(chosen.name, name) == 0) {
+        th = chosen.th;
+        ni = chosen.ni;
+        splits = chosen.splits;
+        return;
+    }
+    // Path was forced on a shape where the rule picks another k8g / k8v path: start from the
+    // rule's tile/split (or R4e's tile when forcing k8g:b:w8m) and halve to fit 64 KiB LDS for
+    // the forced path's actual (nw, wl, mc).
+    const bool f32 = std::strncmp(name, "k8v:", 4) == 0;
+    const size_t nlen = std::strlen(name);
+    const bool wl = f32 && nlen > 0 && name[nlen - 1] == 'l';
+    const bool mc = !f32 && nlen > 0 && name[nlen - 1] == 'm';
+    const int nw = std::strstr(name, ":w4") != nullptr ? 4 : 8;
+    const int64_t cg = d.c / d.groups;
+
+    th = chosen.th;
+    ni = chosen.ni;
+    splits = (d.direction == HMR_CONV_BACKWARD_WEIGHT) ? chosen.splits : 1;
+    if (mc) {
+        const int thresh = gconv_batch_thresh(false, d.direction, d.h);
+        const int h_plane = gconv_bucket(d.h);
+        th = (d.n >= thresh && h_plane >= 56) ? 8 : (h_plane >= 28 ? 14 : 16);
+        ni = 1;
+    }
+    const int min_th = (d.direction == HMR_CONV_BACKWARD_DATA && d.stride[0] == 2) ? 2 : 1;
+    while (gconv_lds_bytes(f32, d, cg, th, ni, nw, wl, mc) > 65536) {
+        if (ni > 1) {
+            ni /= 2;
+        } else if (th > min_th) {
+            th = std::max(min_th, th / 2);
+        } else {
+            break;
+        }
+    }
+    if (d.direction == HMR_CONV_BACKWARD_WEIGHT) {
+        const int64_t tiles = ceil_div(d.oh, std::min<int64_t>(th, d.oh));
+        int64_t units = 0;
+        if (!checked_mul(d.n, tiles, units)) units = INT64_MAX;
+        splits = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(splits, units)));
+    }
+}
+
 }  // namespace hmr
 
 extern "C" {
@@ -1001,7 +1771,7 @@ hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, 
             return hmr::launch_on(ctx, "hmr_conv", [](hipStream_t) { return true; });
         }
         hmr_status s = hmr::launch_on(ctx, "hmr_conv", [&](hipStream_t stream) {
-            if (const hmr::HalfConvPath *h = hmr::half_path(path)) {
+            if (const hmr::HalfConvPath *h = hmr::fast_path(path)) {
                 h->launch(d, workspace, stream);
                 return true;
             }

@@ -651,13 +651,17 @@ typedef struct hmr_conv_desc {
  * then the chunks in order. */
 #define HMR_CONV_C7X 0
 #define HMR_CONV_C7X_SPLIT 1
-/* Paths HMR_CONV_HALF_FIRST to HMR_CONV_PATHS - 1 take F16 / BF16 descriptions of groups 1 with
- * WMMA (rocm-exp's C series, csrc/conv_h.hpp), each with its own conditions (among them tensors
- * at 16-byte aligned addresses and below 2^29 elements); hmr_conv_path_name names them
- * "<program>:<configuration>". The rules choose one where its conditions hold, the generic path
- * otherwise; a weight gradient's path may split its sum into F32 parts the workspace holds. */
+/* Paths HMR_CONV_HALF_FIRST to HMR_CONV_STEP9_FIRST - 1 take F16 / BF16 descriptions of groups 1
+ * with WMMA (rocm-exp's C series, csrc/conv_h.hpp), each with its own conditions (among them
+ * tensors at 16-byte aligned addresses and below 2^29 elements). Paths HMR_CONV_STEP9_FIRST to
+ * HMR_CONV_PATHS - 1 add F32 direct convolutions (S9v2 1 x 1, c8n, c8i, c8w), depthwise 3 x 3
+ * (c7d, F16 / BF16 / F32) and grouped 3 x 3 (k8g F16 / BF16, k8v F32). hmr_conv_path_name names
+ * every fast path "<program>:<configuration>". The rules choose one where its conditions hold,
+ * the generic path otherwise; a split reduction writes F32 parts to the workspace and sums them
+ * in split order. */
 #define HMR_CONV_HALF_FIRST 2
-#define HMR_CONV_PATHS 78
+#define HMR_CONV_STEP9_FIRST 78
+#define HMR_CONV_PATHS 183
 
 /*
  * The path hmr_conv takes for a description, by fixed rules of its direction, dtype and sizes

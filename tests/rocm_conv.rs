@@ -717,7 +717,7 @@ fn saved_tensors_are_checked_and_freed() {
 /// The convolutions of `logged_cases` on the GPU: the forward pass and its gradients.
 fn logged() -> Vec<Tensor> {
     let mut out = vec![];
-    for (i, case) in [CASES[3], CASES[14]].iter().enumerate() {
+    for (i, case) in [CASES[3], CASES[13], CASES[14]].iter().enumerate() {
         let x = inputs(case, DType::F32, 40 + i as u64);
         let y_shape = run(case, &x, None, Device::Cpu)[0].shape();
         let g = normal(&y_shape, DType::F32, 50 + i as u64);
@@ -765,12 +765,18 @@ fn results_are_the_same_in_every_run_and_process() {
              padding=2,2,1,1 dilation=1x1 groups=1 bias=0 -> c7x",
             "homura: conv2d backward_weight f32 n=2 c=2 h=9 w=6 k=3 kernel=5x3 stride=2x1 \
              padding=2,2,1,1 dilation=1x1 groups=1 bias=0 -> c7x",
+            "homura: conv2d forward f32 n=8 c=8 h=10 w=10 k=8 kernel=3x3 stride=1x1 \
+             padding=0,0,0,0 dilation=1x1 groups=1 bias=1 -> c7x",
+            "homura: conv2d backward_data f32 n=8 c=8 h=10 w=10 k=8 kernel=3x3 stride=1x1 \
+             padding=0,0,0,0 dilation=1x1 groups=1 bias=0 -> c7x",
+            "homura: conv2d backward_weight f32 n=8 c=8 h=10 w=10 k=8 kernel=3x3 stride=1x1 \
+             padding=0,0,0,0 dilation=1x1 groups=1 bias=0 -> c7x_split",
             "homura: conv2d forward f32 n=4 c=3 h=32 w=32 k=8 kernel=7x7 stride=2x2 \
-             padding=3,3,3,3 dilation=1x1 groups=1 bias=0 -> c7x",
+             padding=3,3,3,3 dilation=1x1 groups=1 bias=0 -> c8i:f:64x64t4x4k16.W",
             "homura: conv2d backward_data f32 n=4 c=3 h=32 w=32 k=8 kernel=7x7 stride=2x2 \
              padding=3,3,3,3 dilation=1x1 groups=1 bias=0 -> c7x",
             "homura: conv2d backward_weight f32 n=4 c=3 h=32 w=32 k=8 kernel=7x7 stride=2x2 \
-             padding=3,3,3,3 dilation=1x1 groups=1 bias=0 -> c7x_split",
+             padding=3,3,3,3 dilation=1x1 groups=1 bias=0 -> c8w:w:64x64t4x4k16",
         ]
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

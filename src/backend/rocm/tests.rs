@@ -3412,6 +3412,463 @@ fn half_conv_c6g_reorder_ignores_extra_blocks() {
     );
 }
 
+/// Step 9 selection follows rocm-exp's K9b rules (`conv/k9b_rules.py`) on all 369 K9b
+/// confirmation rows (F32 direct, depthwise `c7d`, grouped `k8g`/`k8v`) plus 551 held-out
+/// N = 4 / 8 / 16 rows, matching both path name and workspace byte count.
+#[test]
+fn step9_conv_selection_follows_the_k9_rules() {
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let table = include_str!("conv_rules_step9.txt");
+    let mut rows = 0;
+    for line in table.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let dtype = match f[0] {
+            "f16" => crate::DType::F16,
+            "bf16" => crate::DType::BF16,
+            _ => crate::DType::F32,
+        };
+        let direction = match f[1] {
+            "fwd" => F,
+            "bwd" => D,
+            _ => W,
+        };
+        let num = |i: usize| f[i].parse::<i64>().unwrap();
+        let (n, c, k, h, w, r, s, p, g) = (
+            num(2),
+            num(3),
+            num(4),
+            num(5),
+            num(6),
+            num(7),
+            num(8),
+            num(9),
+            num(10),
+        );
+        let mut d = conv_desc(direction, [n, c, h, w], k, r);
+        d.dtype = dtype as i32;
+        d.groups = g;
+        d.stride = [s, s];
+        d.padding = [p; 4];
+        (d.oh, d.ow) = ((h + 2 * p - r) / s + 1, (w + 2 * p - r) / s + 1);
+        let path = super::conv::select(&d);
+        assert_eq!(super::conv::path_name(path), f[11], "{line}");
+        assert_eq!(super::conv::workspace_bytes(&d, path), num(12), "{line}");
+        rows += 1;
+    }
+    assert_eq!(rows, 920);
+}
+
+/// Helper for Step 9 descriptions (F32, F16, or BF16 with explicit groups).
+#[allow(clippy::too_many_arguments)]
+fn step9_conv_desc(
+    dtype: crate::DType,
+    direction: i32,
+    x: [i64; 4],
+    k: i64,
+    r: i64,
+    s: i64,
+    p: i64,
+    groups: i64,
+) -> ffi::hmr_conv_desc {
+    let mut d = conv_desc(direction, x, k, r);
+    d.dtype = dtype as i32;
+    d.groups = groups;
+    d.stride = [s, s];
+    d.padding = [p; 4];
+    (d.oh, d.ow) = ((x[2] + 2 * p - r) / s + 1, (x[3] + 2 * p - r) / s + 1);
+    d
+}
+
+/// Step 9 refusal boundaries (review/M4.md step 9 audit): C % max(16, cg) != 0, 64 KiB LDS and
+/// huge-W int32-overflow guards, weight/tensor element limits, HIP grid.y/z limits, c7d C > 65535,
+/// empty batches, k8g 16-byte output alignment, k8g b:w8m stride-2 requirement, uninstantiated
+/// depthwise OW / t1024 gaps, and Step 9 direct fallbacks for Step 10 Winograd shapes.
+#[test]
+fn step9_conv_paths_refuse_what_they_cant_take() {
+    use crate::DType::{F16, F32};
+    use ffi::{HMR_CONV_BACKWARD_DATA as D, HMR_CONV_BACKWARD_WEIGHT as W, HMR_CONV_FORWARD as F};
+    let c7x = ffi::HMR_CONV_C7X;
+
+    // 1. k8g / k8v C % max(16, cg) != 0 (cg = 4 with C = 12, groups = 3): refused -> c7x.
+    for (dt, path) in [(F16, "k8g:f:w4"), (F32, "k8v:f:w4v2")] {
+        let d = step9_conv_desc(dt, F, [2, 12, 14, 14], 12, 3, 1, 1, 3);
+        assert!(conv_refusal(path, &d).unwrap().contains("divisible"));
+        assert_eq!(super::conv::select(&d), c7x);
+    }
+
+    // 2. k8g / k8v LDS > 64 KiB and huge-W int32-overflow guard: cleanly refused -> c7x.
+    for (dt, path) in [(F16, "k8g:f:w8"), (F32, "k8v:f:w8v2")] {
+        let d = step9_conv_desc(dt, F, [1, 32, 1, 2000], 32, 3, 1, 1, 2);
+        assert!(conv_refusal(path, &d).unwrap().contains("64 KiB"));
+        assert_eq!(super::conv::select(&d), c7x);
+        // Huge W that would wrap int32 if LDS were computed in 32-bit math.
+        let d_huge = step9_conv_desc(dt, F, [1, 32, 1, 1 << 20], 32, 3, 1, 1, 2);
+        assert!(conv_refusal(path, &d_huge).is_some());
+        assert_eq!(super::conv::select(&d_huge), c7x);
+    }
+    // 2b. R185: k8g fwd / bwd reserve 256 B static LDS (__syncthreads_or) within the 64 KiB
+    // budget. At N=H=1, C=K=16, groups=4 (cg=4, cb=16, th=1, s=1):
+    //   fwd W=403 -> dyn 65,232 + static 256 = 65,488 <= 65,536 (accepted);
+    //   fwd W=404 -> dyn 65,376 + static 256 = 65,632 >  65,536 (refused, falls back to c7x);
+    //   fwd W=405 -> dyn 65,520 + static 256 = 65,776 >  65,536 (refused, falls back to c7x);
+    //   bwd W=402 -> dyn 65,152 + static 256 = 65,408 <= 65,536 (accepted);
+    //   bwd W=403 -> dyn 65,296 + static 256 = 65,552 >  65,536 (refused, falls back to c7x).
+    for dt in [F16, crate::DType::BF16] {
+        let df_ok = step9_conv_desc(dt, F, [1, 16, 1, 403], 16, 3, 1, 1, 4);
+        assert_eq!(conv_refusal("k8g:f:w8", &df_ok), None);
+        assert_eq!(
+            super::conv::path_name(super::conv::select(&df_ok)),
+            "k8g:f:w8"
+        );
+        for w_over in [404i64, 405] {
+            let df_over = step9_conv_desc(dt, F, [1, 16, 1, w_over], 16, 3, 1, 1, 4);
+            assert!(
+                conv_refusal("k8g:f:w8", &df_over)
+                    .unwrap()
+                    .contains("64 KiB"),
+                "k8g fwd W={w_over} must refuse total LDS > 64 KiB"
+            );
+            assert_eq!(super::conv::select(&df_over), c7x);
+        }
+        let db_ok = step9_conv_desc(dt, D, [1, 16, 1, 402], 16, 3, 1, 1, 4);
+        assert_eq!(conv_refusal("k8g:b:w8", &db_ok), None);
+        assert_eq!(
+            super::conv::path_name(super::conv::select(&db_ok)),
+            "k8g:b:w8"
+        );
+        let db_over = step9_conv_desc(dt, D, [1, 16, 1, 403], 16, 3, 1, 1, 4);
+        assert!(
+            conv_refusal("k8g:b:w8", &db_over)
+                .unwrap()
+                .contains("64 KiB"),
+            "k8g bwd W=403 must refuse total LDS > 64 KiB"
+        );
+        assert_eq!(super::conv::select(&db_over), c7x);
+        // Auto-halving check (H=2, W=303): at th=2 dyn is 65,472 (fwd) / 65,536 (bwd) <= 65,536,
+        // but total with +256 static LDS exceeds 64 KiB; gconv_rule must halve th=2 -> 1 so
+        // k8g_plan accepts and select() picks k8g instead of falling back to c7x.
+        let df_halve = step9_conv_desc(dt, F, [1, 16, 2, 303], 16, 3, 1, 1, 4);
+        assert_eq!(
+            super::conv::path_name(super::conv::select(&df_halve)),
+            "k8g:f:w8"
+        );
+        let db_halve = step9_conv_desc(dt, D, [1, 16, 2, 303], 16, 3, 1, 1, 4);
+        assert_eq!(
+            super::conv::path_name(super::conv::select(&db_halve)),
+            "k8g:b:w8"
+        );
+    }
+
+    // 3. k8g 16-byte output alignment (fwd y, bwd dx); k8v allows 4-byte aligned pointers.
+    let mut d = step9_conv_desc(F16, F, [1, 128, 14, 14], 128, 3, 1, 1, 32);
+    d.y = 18 as *mut _;
+    assert!(conv_refusal("k8g:f:w4", &d).unwrap().contains("16-byte"));
+    assert_eq!(super::conv::select(&d), c7x);
+    let mut d = step9_conv_desc(F16, D, [1, 128, 14, 14], 128, 3, 2, 1, 32);
+    d.x = 18 as *mut _;
+    assert!(conv_refusal("k8g:b:w8m", &d).unwrap().contains("16-byte"));
+    assert_eq!(super::conv::select(&d), c7x);
+    // k8g:b:w8m requires stride 2.
+    let d_s1 = step9_conv_desc(F16, D, [1, 128, 14, 14], 128, 3, 1, 1, 32);
+    assert!(
+        conv_refusal("k8g:b:w8m", &d_s1)
+            .unwrap()
+            .contains("stride 2")
+    );
+    // k8v accepts 4-byte aligned pointers (e.g. offset by 1 float = 4 bytes).
+    let mut d_k8v = step9_conv_desc(F32, F, [1, 128, 14, 14], 128, 3, 1, 1, 32);
+    d_k8v.x = 4 as *mut _;
+    d_k8v.weight = 4 as *mut _;
+    d_k8v.y = 4 as *mut _;
+    assert_eq!(conv_refusal("k8v:f:w8v2", &d_k8v), None);
+    assert_eq!(conv_refusal("k8v:f:w4v2l", &d_k8v), None);
+    d_k8v.weight = 2 as *mut _;
+    assert!(
+        conv_refusal("k8v:f:w4v2l", &d_k8v)
+            .unwrap()
+            .contains("unaligned")
+    );
+
+    // 4. k8g / k8v tensor element limits (2^29 for half, 2^28 for F32).
+    let d_k8v_big = step9_conv_desc(F32, F, [16, 128, 512, 256], 128, 3, 1, 1, 32);
+    assert!(
+        conv_refusal("k8v:f:w8v2", &d_k8v_big)
+            .unwrap()
+            .contains("2^28")
+    );
+    assert_eq!(super::conv::select(&d_k8v_big), c7x);
+
+    // 5. c7d C > 65535 (grid.y hardware limit on wrw), uninstantiated OW = 10 & t1024 on OW = 7.
+    let d_dw_bigc = step9_conv_desc(F32, W, [1, 65536, 7, 7], 65536, 3, 1, 1, 65536);
+    assert!(
+        conv_refusal("c7d:w:v7r1", &d_dw_bigc)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    assert_eq!(super::conv::select(&d_dw_bigc), c7x);
+    // OW = 10 (<= 14, not in {7, 14}): must select v2 (not uninstantiated v10).
+    let d_dw_10 = step9_conv_desc(F32, F, [1, 32, 10, 10], 32, 3, 1, 1, 32);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_dw_10)),
+        "c7d:f:v2r1"
+    );
+    // C < 64, N < 32, s = 1, OW = 7: must NOT pick uninstantiated v7r1t1024.
+    let d_dw_7w = step9_conv_desc(F32, W, [1, 32, 7, 7], 32, 3, 1, 1, 32);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_dw_7w)),
+        "c7d:w:v7r1"
+    );
+    // Odd W at stride 2: selects element-load "o" path.
+    let d_dw_odd = step9_conv_desc(F16, F, [1, 32, 15, 15], 32, 3, 2, 1, 32);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_dw_odd)),
+        "c7d:f:v4r1o"
+    );
+
+    // 6. S9v2 F32 buffer limit (weight >= 2 GiB) and HIP grid limits.
+    let d_s9_wbig = step9_conv_desc(F32, F, [8, 32768, 1, 1], 16384, 1, 1, 0, 1);
+    assert!(
+        conv_refusal("c8s9:f:128x128", &d_s9_wbig)
+            .unwrap()
+            .contains("buffer limit")
+    );
+    let d_c8n_grid = step9_conv_desc(F32, F, [65536, 32, 1, 1], 32, 1, 1, 0, 1);
+    assert!(
+        conv_refusal("c8n:f:64x64t4x4k16", &d_c8n_grid)
+            .unwrap()
+            .contains("HIP launch limits")
+    );
+    // 6b. R184: near-INT_MAX reduction dimensions where (dim + 15) would overflow int32 if not
+    // rounded with 64-bit ceil_div: accepted when dim <= INT_MAX and refused past INT_MAX.
+    let d_r184_c8n = step9_conv_desc(F32, W, [1, 1, 1, 2_147_483_640], 1, 1, 1, 0, 1);
+    assert_eq!(conv_refusal("c8n:w:64x64t4x4k16", &d_r184_c8n), None);
+    let d_r184_c8n_over = step9_conv_desc(F32, W, [1, 1, 1, i32::MAX as i64 + 1], 1, 1, 1, 0, 1);
+    assert!(conv_refusal("c8n:w:64x64t4x4k16", &d_r184_c8n_over).is_some());
+    let d_r184_c8w = step9_conv_desc(F32, W, [1, 1, 1, 2_147_483_640], 1, 3, 1, 1, 1);
+    assert_eq!(conv_refusal("c8w:w:128x64t8x4k16", &d_r184_c8w), None);
+    let d_r184_c8i = step9_conv_desc(F32, F, [1, 238_609_294, 1, 1], 1, 3, 2, 1, 1);
+    assert_eq!(conv_refusal("c8i:f:64x64t4x4k16", &d_r184_c8i), None);
+    let d_r184_c8i_over = step9_conv_desc(F32, F, [1, 238_609_295, 1, 1], 1, 3, 2, 1, 1);
+    assert!(conv_refusal("c8i:f:64x64t4x4k16", &d_r184_c8i_over).is_some());
+    // 6c. R188: c8i / c8w compute padded input coordinates in int32 on the device (including the
+    // tail columns c8i maps past P and the +3 look-ahead of 4-wide loads), so the largest one must
+    // fit: accepted at the last fitting size, refused one step past it, and select falls back.
+    let coords = |path: &str, d: &ffi::hmr_conv_desc| {
+        conv_refusal(path, d).is_some_and(|why| why.contains("input coordinates overflow int32"))
+    };
+    let h_max = i32::MAX as i64;
+    // c8i 128x64 (BN = 64), 7x7 s2 pad 3, W = 1: max row = 2 * (tn * 64 - 1) + 3.
+    let d_c8i_fit = step9_conv_desc(F32, F, [1, 1, h_max - 128, 1], 1, 7, 2, 3, 1);
+    assert_eq!(conv_refusal("c8i:f:128x64t8x8k16.W", &d_c8i_fit), None);
+    let d_c8i_over = step9_conv_desc(F32, F, [1, 1, h_max - 126, 1], 1, 7, 2, 3, 1);
+    assert!(coords("c8i:f:128x64t8x8k16.W", &d_c8i_over));
+    let d_c8i_rev = step9_conv_desc(F32, F, [1, 1, h_max, 1], 1, 7, 2, 3, 1);
+    assert!(coords("c8i:f:128x64t8x8k16.W", &d_c8i_rev));
+    assert!(!super::conv::path_name(super::conv::select(&d_c8i_rev)).starts_with("c8i"));
+    // c8w 7x7 s2 pad 3, W = 1: max row = 2 * (OH - 1) + 3.
+    let d_c8w_fit = step9_conv_desc(F32, W, [1, 1, h_max - 2, 1], 1, 7, 2, 3, 1);
+    assert_eq!(conv_refusal("c8w:w:64x64t4x4k16", &d_c8w_fit), None);
+    let d_c8w_rev = step9_conv_desc(F32, W, [1, 1, h_max, 1], 1, 7, 2, 3, 1);
+    assert!(coords("c8w:w:64x64t4x4k16", &d_c8w_rev));
+    assert!(!super::conv::path_name(super::conv::select(&d_c8w_rev)).starts_with("c8w"));
+    // c8w 3x3 s1 pad 1, H = 1: max column = (OW - 1) + 1 + 3.
+    let d_c8w_col_fit = step9_conv_desc(F32, W, [1, 1, 1, h_max - 3], 1, 3, 1, 1, 1);
+    assert_eq!(conv_refusal("c8w:w:128x64t8x4k16", &d_c8w_col_fit), None);
+    let d_c8w_col_over = step9_conv_desc(F32, W, [1, 1, 1, h_max - 2], 1, 3, 1, 1, 1);
+    assert!(coords("c8w:w:128x64t8x4k16", &d_c8w_col_over));
+
+    // 7. Empty batch across all Step 9 families falls back to c7x.
+    for (dt, dir, r, s, p, g, probe) in [
+        (F32, F, 1, 1, 0, 1, "c8s9:f:128x128"),
+        (F32, D, 1, 1, 0, 1, "c8n:b:64x64t4x4k16"),
+        (F32, W, 3, 2, 1, 1, "c8w:w:128x128t8x8k16"),
+        (F16, F, 3, 1, 1, 32, "c7d:f:v7r1"),
+        (F16, F, 3, 1, 1, 8, "k8g:f:w4"),
+        (F32, F, 3, 1, 1, 8, "k8v:f:w4v2"),
+    ] {
+        let d0 = step9_conv_desc(dt, dir, [0, 32, 7, 7], 32, r, s, p, g);
+        assert!(conv_refusal(probe, &d0).is_some(), "empty batch {probe}");
+        assert_eq!(super::conv::select(&d0), c7x, "empty batch {probe}");
+    }
+
+    // 8. Decision 9-2: Step 10 Winograd F32 3 x 3 shapes fall back to Step 9 direct paths
+    // (3 x 3 s1 fwd remains on c7x until Step 10).
+    let d_wino_f = step9_conv_desc(F32, F, [32, 64, 56, 56], 64, 3, 1, 1, 1);
+    assert_eq!(super::conv::select(&d_wino_f), c7x);
+    let d_wino_b = step9_conv_desc(F32, D, [32, 64, 56, 56], 64, 3, 1, 1, 1);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_wino_b)),
+        "c8n:c:32x64t4x4k16"
+    );
+    let d_wino_fs2 = step9_conv_desc(F32, F, [1, 64, 56, 56], 128, 3, 2, 1, 1);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_wino_fs2)),
+        "c8i:f:64x64t4x4k16.W"
+    );
+    let d_wino_w = step9_conv_desc(F32, W, [32, 64, 56, 56], 64, 3, 1, 1, 1);
+    assert_eq!(
+        super::conv::path_name(super::conv::select(&d_wino_w)),
+        "c8w:w:64x64t8x8k16"
+    );
+}
+
+/// Extra-block canary on Step 9 kernels (`c7d`, `c8s9` kFast fwd, `c8s9_wrw`, `k8g`, `k8v`):
+/// trailing sentinel words after the output stay untouched AND output values match the `extra=0`
+/// baseline with 37 extra blocks along x.
+#[test]
+fn step9_conv_wrw_extra_blocks_leave_sentinel_untouched() {
+    let _guard = memory_lock();
+    let gpu = crate::Device::Rocm(0);
+    let margin = 4096usize;
+    let cases = [
+        (
+            "c7d:w:v7r1",
+            crate::DType::F32,
+            ffi::HMR_CONV_BACKWARD_WEIGHT,
+            [2, 16, 7, 7],
+            16,
+            3,
+            1,
+            1,
+            16,
+        ),
+        (
+            "c8s9:f:128x128",
+            crate::DType::F32,
+            ffi::HMR_CONV_FORWARD,
+            [8, 32, 4, 4],
+            32,
+            1,
+            1,
+            0,
+            1,
+        ),
+        (
+            "c8s9_wrw:w:128x128",
+            crate::DType::F32,
+            ffi::HMR_CONV_BACKWARD_WEIGHT,
+            [8, 32, 7, 7],
+            32,
+            1,
+            1,
+            0,
+            1,
+        ),
+        (
+            "k8g:w:w4",
+            crate::DType::F16,
+            ffi::HMR_CONV_BACKWARD_WEIGHT,
+            [2, 32, 7, 7],
+            32,
+            3,
+            1,
+            1,
+            8,
+        ),
+        (
+            "k8v:w:w4v1",
+            crate::DType::F32,
+            ffi::HMR_CONV_BACKWARD_WEIGHT,
+            [2, 32, 7, 7],
+            32,
+            3,
+            1,
+            1,
+            8,
+        ),
+    ];
+    for (name, dtype, dir, xsh, k, r, s, p, g) in cases {
+        let [n, c, h, w] = xsh;
+        let oh = (h + 2 * p - r) / s + 1;
+        let ow = (w + 2 * p - r) / s + 1;
+        let w_elems = (k * (c / g) * r * r) as usize;
+        let y_elems = (n * k * oh * ow) as usize;
+        let out_elems = if dir == ffi::HMR_CONV_FORWARD {
+            y_elems
+        } else {
+            w_elems
+        };
+        let x = crate::ones_with(
+            [n as usize, c as usize, h as usize, w as usize],
+            (dtype, gpu),
+        );
+        let in_other = if dir == ffi::HMR_CONV_FORWARD {
+            crate::ones_with(
+                [k as usize, (c / g) as usize, r as usize, r as usize],
+                (dtype, gpu),
+            )
+        } else {
+            crate::ones_with(
+                [n as usize, k as usize, oh as usize, ow as usize],
+                (dtype, gpu),
+            )
+        };
+        let path = conv_path(name);
+        let run = |extra: u32| -> crate::Tensor {
+            let out = if dtype == crate::DType::F16 {
+                let sv = half::f16::from_bits(0x5A5A);
+                crate::Tensor::from_vec(vec![sv; out_elems + margin], [out_elems + margin]).to(gpu)
+            } else {
+                let sv = f32::from_bits(0x3F123456);
+                crate::Tensor::from_vec(vec![sv; out_elems + margin], [out_elems + margin]).to(gpu)
+            };
+            let mut d = step9_conv_desc(dtype, dir, xsh, k, r, s, p, g);
+            d.x = super::copy::buffer("s9_eb", &x.data()).ptr().cast();
+            if dir == ffi::HMR_CONV_FORWARD {
+                d.weight = super::copy::buffer("s9_eb", &in_other.data()).ptr().cast();
+                d.y = super::copy::buffer("s9_eb", &out.data()).ptr().cast();
+            } else {
+                d.y = super::copy::buffer("s9_eb", &in_other.data()).ptr().cast();
+                d.weight = super::copy::buffer("s9_eb", &out.data()).ptr().cast();
+            }
+            let bytes = super::conv::workspace_bytes(&d, path);
+            let work = super::workspace(bytes, gpu);
+            let ws_ptr = work.as_ref().map_or(std::ptr::null_mut(), |t| {
+                super::copy::buffer("s9_eb", &t.data()).ptr().cast()
+            });
+            let out_data = out.data();
+            let ctx = super::copy::buffer("s9_eb", &out_data).context();
+            // SAFETY: valid device buffers with `margin` trailing sentinel elements.
+            unsafe { ffi::hmr_test_conv_extra_blocks(extra) };
+            let res = super::context::exec(0, || {
+                // SAFETY: as above.
+                super::call(unsafe { ffi::hmr_conv(ctx.raw(), &d, path, ws_ptr, bytes) })
+            });
+            // SAFETY: restore thread-local hook.
+            unsafe { ffi::hmr_test_conv_extra_blocks(0) };
+            super::expect(res);
+            out.to(crate::Device::Cpu)
+        };
+        let base = run(0);
+        let padded = run(37);
+        if dtype == crate::DType::F16 {
+            let b: Vec<half::f16> = base.to_vec();
+            let p: Vec<half::f16> = padded.to_vec();
+            assert!(
+                p[out_elems..].iter().all(|v| v.to_bits() == 0x5A5A),
+                "{name}: wrote past output into sentinel region"
+            );
+            assert_eq!(
+                &p[..out_elems],
+                &b[..out_elems],
+                "{name}: extra blocks corrupted output values"
+            );
+        } else {
+            let b: Vec<f32> = base.to_vec();
+            let p: Vec<f32> = padded.to_vec();
+            assert!(
+                p[out_elems..].iter().all(|v| v.to_bits() == 0x3F123456),
+                "{name}: wrote past output into sentinel region"
+            );
+            assert_eq!(
+                &p[..out_elems],
+                &b[..out_elems],
+                "{name}: extra blocks corrupted output values"
+            );
+        }
+    }
+}
+
 /// The rules split the weight's gradient when it has fewer than 2^14 elements and at least 257
 /// terms per element, into chunks of at least 256 terms, as many as bring the threads up to
 /// 2^19: the boundaries of the conditions, and the workspace of the chunks' sums (4 bytes for
@@ -3422,26 +3879,29 @@ fn conv_selection_splits_long_weight_gradients() {
     let (c7x, split) = (ffi::HMR_CONV_C7X, ffi::HMR_CONV_C7X_SPLIT);
     assert_eq!(super::conv::path_name(c7x), "c7x");
     assert_eq!(super::conv::path_name(split), "c7x_split");
-    // [direction, input, k, kernel] -> path, workspace bytes.
-    let cases: [(i32, [i64; 4], i64, i64, i32, i64); 10] = [
-        (F, [4, 3, 32, 32], 8, 7, c7x, 0),
-        (D, [4, 3, 32, 32], 8, 7, c7x, 0),
+    // [direction, input, k, kernel, dilation] -> path, workspace bytes.
+    // The 1 x 1 generic-split boundary cases use dilation 2 (same output size and term count,
+    // outside Step 9's dilation-1 fast paths) so they still exercise c7x / c7x_split.
+    let cases = [
+        (F, [4, 3, 32, 32], 8, 7, 1, c7x, 0),
+        (D, [4, 3, 32, 32], 8, 7, 1, c7x, 0),
         // 1176 elements, 4 * 26 * 26 = 2704 terms: 11 chunks of 246.
-        (W, [4, 3, 32, 32], 8, 7, split, 11 * 1176 * 4),
+        (W, [4, 3, 32, 32], 8, 7, 1, split, 11 * 1176 * 4),
         // 256 terms: one chunk; 257: two of 129.
-        (W, [1, 1, 16, 16], 1, 1, c7x, 0),
-        (W, [1, 1, 1, 257], 1, 1, split, 2 * 4),
+        (W, [1, 1, 16, 16], 1, 1, 2, c7x, 0),
+        (W, [1, 1, 1, 257], 1, 1, 2, split, 2 * 4),
         // 2^14 elements (1 x 1 kernels of one channel): not split; one fewer: 4 chunks of 256.
-        (W, [1, 1, 32, 32], 16384, 1, c7x, 0),
-        (W, [1, 1, 32, 32], 16383, 1, split, 4 * 16383 * 4),
+        (W, [1, 1, 32, 32], 16384, 1, 2, c7x, 0),
+        (W, [1, 1, 32, 32], 16383, 1, 2, split, 4 * 16383 * 4),
         // An empty batch has no terms: the generic path writes zeros.
-        (W, [0, 3, 8, 8], 4, 3, c7x, 0),
+        (W, [0, 3, 8, 8], 4, 3, 1, c7x, 0),
         // 8 * 6 * 6 = 288 terms: two chunks of 144.
-        (W, [8, 3, 8, 8], 4, 3, split, 2 * 108 * 4),
-        (D, [0, 3, 8, 8], 4, 3, c7x, 0),
+        (W, [8, 3, 8, 8], 4, 3, 1, split, 2 * 108 * 4),
+        (D, [0, 3, 8, 8], 4, 3, 1, c7x, 0),
     ];
-    for (i, &(direction, x, k, r, path, bytes)) in cases.iter().enumerate() {
-        let d = conv_desc(direction, x, k, r);
+    for (i, &(direction, x, k, r, dil, path, bytes)) in cases.iter().enumerate() {
+        let mut d = conv_desc(direction, x, k, r);
+        d.dilation = [dil, dil];
         assert_eq!(super::conv::select(&d), path, "case {i}");
         assert_eq!(super::conv::workspace_bytes(&d, path), bytes, "case {i}");
     }

@@ -337,11 +337,6 @@ pub(super) fn snapshot<'a, K: AsRef<str>>(
                 "can't save meta tensor {name:?}: it has no data"
             )));
         }
-        if let Device::Rocm(_) = t.device() {
-            return Err(Error::Format(format!(
-                "can't save ROCm tensor {name:?} yet: move it to the CPU first"
-            )));
-        }
         out.push((name.to_string(), t.data()));
     }
     Ok(out)
@@ -354,6 +349,7 @@ pub(super) fn data_size(data: &TensorData) -> usize {
 
 /// Writes `tensors` (from [`snapshot`]) in the safetensors format, with `__metadata__` if
 /// `metadata` is given. Tensors are converted and written one at a time.
+#[track_caller]
 pub(super) fn write<W: Write>(
     w: &mut W,
     tensors: &[(String, TensorData)],

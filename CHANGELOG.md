@@ -111,6 +111,21 @@ All notable changes to this project are documented in this file. The format is b
   `Error::OutOfMemory` (`OutOfMemoryError`: the device, the requested bytes and a message like
   PyTorch's) when a device refuses memory, including the staging of a transfer and a GPU's first
   use, instead of panicking.
+- `Module::try_to`: `Module::to` all or nothing. It makes the new data of every parameter,
+  buffer and `.grad` first and returns `Error::OutOfMemory` with the module unchanged if any
+  memory is refused (on the target, the source or the host staging, or at a GPU's first use);
+  only then does it replace the data. While it runs the module needs its memory on both devices;
+  `to` keeps converting one tensor at a time.
+- Saving ROCm tensors: `homura::save`, `io::save_value` (with optimizers' state dicts on the
+  GPU) and the safetensors writers copy their data to the host one storage or tensor at a time,
+  and write the file that saving the same values from the CPU writes. `.pt` files record CPU
+  storages, so `torch.load` reads them on any machine (`torch.save` records `cuda:0`).
+- Optimizers' state dicts move between devices: a GPU optimizer's state dict, saved and loaded
+  into a CPU optimizer (or the other way round), continues the training bit for bit; per-parameter
+  state goes to the parameter's device, and Adam's step count stays on the CPU, as in PyTorch.
+- homura-models: `PretrainedOptions::device` moves the loaded model to a device, converting the
+  dtype on the way with one `Module::try_to` (the host copies are released when all tensors are
+  on the device); `PretrainedError::OutOfMemory` reports a device that can't hold the model.
 
 ### Changed
 

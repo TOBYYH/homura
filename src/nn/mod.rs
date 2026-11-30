@@ -298,7 +298,7 @@ pub mod init;
 mod layers;
 mod module;
 #[cfg(test)]
-mod module_tests;
+pub(crate) mod module_tests;
 mod parameter;
 mod state_dict;
 mod training;

@@ -556,18 +556,12 @@ pub(super) fn prepare(value: &Value) -> Result<Prepared> {
     let mut storages: Vec<(Arc<Storage>, DType)> = vec![];
     let pickle = pickle::dump(value, &mut |t| {
         let data = t.data();
-        match data.storage.device() {
-            Device::Cpu => {}
-            Device::Meta => {
-                return Err(Error::Format(
-                    "can't save a meta tensor: it has no data".into(),
-                ));
-            }
-            Device::Rocm(_) => {
-                return Err(Error::Format(
-                    "can't save a ROCm tensor yet: move it to the CPU first".into(),
-                ));
-            }
+        // A ROCm tensor's storage is copied to the host when it is written (`storage_bytes`),
+        // and saved as a CPU storage (M4.15 item 11, D30).
+        if data.storage.device() == Device::Meta {
+            return Err(Error::Format(
+                "can't save a meta tensor: it has no data".into(),
+            ));
         }
         let key = *keys.entry(Arc::as_ptr(&data.storage)).or_insert_with(|| {
             storages.push((data.storage.clone(), data.dtype));
@@ -587,6 +581,7 @@ pub(super) fn prepare(value: &Value) -> Result<Prepared> {
 }
 
 /// The bytes of a whole storage, little-endian.
+#[track_caller]
 fn storage_bytes(storage: &Arc<Storage>, dtype: DType) -> Vec<u8> {
     let size = dtype.size_in_bytes();
     let whole = TensorData {
@@ -624,6 +619,7 @@ impl Fnv {
 ///
 /// `.data/serialization_id` holds 40 decimal digits of homura's hash of the pickle and of the
 /// size and CRC of each storage record, so that equal values give equal files.
+#[track_caller]
 pub(super) fn write<W: Write>(prepared: &Prepared, w: W, force_zip64: bool) -> Result<W> {
     const DIR: &str = "archive";
     let mut zip = ZipWriter::new(w, force_zip64);

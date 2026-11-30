@@ -4416,3 +4416,69 @@ fn step10_wino_paths_refuse_what_they_cant_take() {
             .contains("empty")
     );
 }
+
+/// `Module::try_to` to, from and on the GPU converts all or nothing under every refused
+/// allocation, on the GPU and on the host (staging, contiguous copies), and leaks nothing
+/// (M4 step 11, M4.10 item 2).
+#[test]
+fn module_try_to_is_all_or_nothing_on_the_gpu() {
+    use crate::nn::module_tests::check_try_to_is_all_or_nothing;
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let allocated = || Some(memory_stats(0).allocated);
+    let up =
+        check_try_to_is_all_or_nothing(Device::Cpu, gpu.into(), &[gpu, Device::Cpu], &allocated);
+    let cast_up = check_try_to_is_all_or_nothing(
+        Device::Cpu,
+        (DType::F16, gpu).into(),
+        &[gpu, Device::Cpu],
+        &allocated,
+    );
+    let down =
+        check_try_to_is_all_or_nothing(gpu, Device::Cpu.into(), &[Device::Cpu, gpu], &allocated);
+    let on = check_try_to_is_all_or_nothing(gpu, DType::F64.into(), &[gpu], &allocated);
+    // Every tensor and `.grad` gets new data on the target (6 tensors and 2 `.grad`s moving, 7
+    // converting on the GPU); the strided parameter's host or GPU contiguous copy comes on top.
+    assert!(up[0] >= 8 && up[1] >= 1, "{up:?}");
+    assert!(cast_up[0] >= 8 && cast_up[1] >= 7, "{cast_up:?}");
+    assert!(down[0] >= 8 && down[1] >= 1, "{down:?}");
+    assert!(on[0] >= 7, "{on:?}");
+}
+
+/// A real refusal by the driver, without filling the GPU (its display) or the host: a parameter
+/// whose data is a 0-stride expansion of one element converts into more than the device has.
+/// `try_to` returns the refusal and leaves the module and the memory as they were (M4 step 11,
+/// decision 11-3).
+#[test]
+fn module_try_to_returns_a_real_refusal_of_the_driver() {
+    use crate::nn::{Module, Parameter};
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let total = properties(0).total_memory as usize;
+    let small = Parameter::new(crate::tensor(vec![1.0f32, 2.0]));
+    // A leaf (not a view) whose layout expands one element of its own storage.
+    let elements = 2 * total / 4;
+    let source = crate::full([1], 0.5);
+    let huge = Parameter::new(crate::Tensor::from_data(source.expand([elements]).data()));
+    drop(source);
+    assert_eq!(huge.shape(), [elements]);
+    let model = vec![small.clone(), huge.clone()];
+    let before = memory_stats(0);
+    match model.try_to(gpu) {
+        Err(crate::Error::OutOfMemory(e)) => {
+            assert_eq!(e.device(), gpu);
+            assert_eq!(e.requested(), elements * 4);
+        }
+        Err(e) => panic!("not out of memory: {e}"),
+        Ok(()) => panic!("{elements} F32 elements fit a device of {total} bytes"),
+    }
+    assert_eq!((small.device(), huge.device()), (Device::Cpu, Device::Cpu));
+    assert_eq!(small.to_vec::<f32>(), [1.0, 2.0]);
+    assert_eq!(huge.dtype(), DType::F32);
+    assert_eq!(memory_stats(0).allocated, before.allocated);
+    // The device still works: the small parameter alone moves.
+    vec![small.clone()].try_to(gpu).unwrap();
+    assert_eq!(small.to_vec::<f32>(), [1.0, 2.0]);
+}

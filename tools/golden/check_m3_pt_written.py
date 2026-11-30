@@ -11,7 +11,11 @@ Run the Rust tests first; they write the files under target/tmp/:
 - `cargo test -p homura-models --test resnet_pt_write`: m3_pt_written/resnet/<repo>/, the mini
   repositories of homura-models/tests/golden/repos saved as config.json + pytorch_model.bin, and,
   with `-- --ignored` in a release build and the cache of fetch_hf_repos.py,
-  m3_pt_written/resnet-18/ (checked when present; set HF_HUB_CACHE to target/hf-cache).
+  m3_pt_written/resnet-18/ (checked when present; set HF_HUB_CACHE to target/hf-cache);
+- `cargo test --features rocm --test rocm_module files_for_python` (M4 step 11, needs a ROCm
+  GPU): rocm_pt_written/, files saved from ROCm tensors (value.pt, state_dict.pt,
+  state_dict.safetensors, optimizer.pt) and the same values saved from the CPU (<name>_cpu.*).
+  Checked when present; `--require-rocm` makes them required.
 
 Every file is read with torch.load(weights_only=True), (weights_only=False) and (mmap=True), and:
 
@@ -26,6 +30,8 @@ Every file is read with torch.load(weights_only=True), (weights_only=False) and 
   have the same bytes; the only globals are OrderedDict, _rebuild_tensor_v2 and storage classes;
 - every record is 64-byte aligned, without data descriptors, and Python's zipfile tests the
   archive; the _zip64 files have ZIP64 end records and zipfile reads them;
+- the files saved from ROCm tensors read as the CPU's (CPU storages, the same structure, bytes
+  and storage sharing; safetensors through safetensors.torch.load_file);
 - the ResNet state dicts load strictly into transformers' ResNetForImageClassification built
   from the same config, equal the original repository's weights bit for bit, have its _metadata,
   give its logits exactly, and from_pretrained reads the saved repository without missing or
@@ -39,6 +45,7 @@ import os
 import pickle
 import pickletools
 import struct
+import sys
 import zipfile
 from pathlib import Path
 
@@ -53,6 +60,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TMP = ROOT / "target" / "tmp"
 FIXTURES = TMP / "m3_pt_written_fixtures"
 WRITTEN = TMP / "m3_pt_written"
+ROCM_WRITTEN = TMP / "rocm_pt_written"
+REQUIRE_ROCM = "--require-rocm" in sys.argv[1:]
 GOLDEN = ROOT / "tests" / "golden" / "m3_pt"
 REPOS = ROOT / "homura-models" / "tests" / "golden" / "repos"
 TENSOR_FILES = ["dtypes", "big_endian", "layouts", "layouts_p4", "layouts_p5", "layouts_repacked",
@@ -355,4 +364,28 @@ if (WRITTEN / "resnet-18").is_dir():
     print("microsoft/resnet-18: checked")
 else:
     print("microsoft/resnet-18: not written (run the ignored test), skipped")
+
+
+# 4. Files saved from ROCm tensors (M4 step 11).
+
+if ROCM_WRITTEN.is_dir():
+    from safetensors.torch import load_file
+
+    for name in ["value", "state_dict", "optimizer"]:
+        gpu, cpu = ROCM_WRITTEN / f"{name}.pt", ROCM_WRITTEN / f"{name}_cpu.pt"
+        assert gpu.read_bytes() == cpu.read_bytes(), gpu
+        expected = torch.load(cpu, weights_only=True)
+        for t in tensors_in(expected, []):
+            assert t.device.type == "cpu", (cpu, t.device)
+        check_file(gpu, expected)
+    gpu = load_file(ROCM_WRITTEN / "state_dict.safetensors")
+    cpu = load_file(ROCM_WRITTEN / "state_dict_cpu.safetensors")
+    same(gpu, cpu)
+    checks += 1
+    print("files saved from ROCm tensors: 4")
+elif REQUIRE_ROCM:
+    raise SystemExit(f"{ROCM_WRITTEN} is missing: run `cargo test --features rocm --test "
+                     "rocm_module files_for_python` first")
+else:
+    print("files saved from ROCm tensors: not written (run the rocm_module test), skipped")
 print(f"ok: {checks} files")

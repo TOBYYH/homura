@@ -43,6 +43,8 @@ The cache is found as huggingface_hub finds it (`HF_HUB_CACHE`, `HF_HOME`, then
 directory, and `Repo::local` a directory with the files. `from_pretrained` builds the model on
 the meta device and assigns it the weights, so they are read once; `from_pretrained_mmap` maps
 them into memory instead (it is `unsafe`: the files must not change while the model uses them).
+With the `rocm` feature, `PretrainedOptions::default().device(Device::Rocm(0))` moves the model
+to a GPU after reading the weights on the host (the dtype is converted on the way).
 
 ## One implementation per architecture
 
@@ -57,7 +59,8 @@ chooses are enums and `Sequential`s rather than type parameters.
 - No downloads, image preprocessing (`preprocessor_config.json`), tokenizers or datasets yet.
 - Missing weights are an error: transformers initializes them randomly (a classification head
   loaded from a base model's repository) and warns. There is no `ignore_mismatched_sizes`,
-  weight `variant` (`model.fp16.safetensors`), quantization, `device_map` or offloading.
+  weight `variant` (`model.fp16.safetensors`), quantization, offloading, or `device_map` beyond
+  one device (`PretrainedOptions::device`).
 - The ResNet has no `ResNetBackbone`, `output_hidden_states`, `return_dict`, or `labels` and
   loss in `forward`: `ResNetForImageClassification` returns the logits as a tensor, and
   `ResNetModel` the last hidden state and the pooled output.

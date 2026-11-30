@@ -10,7 +10,8 @@ use super::{
     Training,
 };
 use crate::nn::functional::Reduction;
-use crate::tensor::{TensorData, checked_nbytes, conversion_error, convert_data};
+use crate::storage::AllocError;
+use crate::tensor::{TensorData, checked_nbytes, conversion_error, convert_data, try_convert_data};
 use crate::{DType, Device, GeluApproximate, Tensor, TensorOptions, bf16, f16};
 
 /// The identity of a submodule shared through an [`Arc`]: the address of the `Arc`'s value,
@@ -447,20 +448,75 @@ pub trait Module: Member {
     /// original dtype and device: the data was replaced. PyTorch lets old graphs run.
     ///
     /// Every tensor is checked before anything is converted: when `to` panics for the reasons
-    /// below, the module is unchanged.
+    /// below, the module is unchanged. The tensors are then converted one at a time, each
+    /// replacing its old data before the next is converted, so the memory needed beyond the
+    /// module is one tensor's. If a device runs out of memory on the way, `to` panics with the
+    /// tensors before converted already; [`try_to`](Module::try_to) converts all or nothing.
     ///
     /// # Panics
     ///
     /// Panics if the dtype is not floating point, if a tensor or its `.grad` can't be moved to
     /// the device (out of the meta device, which has no data) or would be too large, if a tensor
     /// to convert is a view or has a history, or if its `.grad` has a history (clear it with
-    /// [`set_grad(None)`](Tensor::set_grad) first; PyTorch converts such gradients).
+    /// [`set_grad(None)`](Tensor::set_grad) first; PyTorch converts such gradients), and if a
+    /// device runs out of memory.
     #[track_caller]
     fn to(&self, options: impl Into<TensorOptions>)
     where
         Self: Sized,
     {
-        convert(self, options.into());
+        let changes = plan_changes(self, options.into(), "to");
+        for change in changes {
+            change.convert();
+        }
+    }
+
+    /// [`to`](Module::to), all or nothing: returns
+    /// [`Error::OutOfMemory`](crate::Error::OutOfMemory) and leaves the module unchanged if a
+    /// device refuses any memory of the conversion (the new data of a parameter, buffer or
+    /// `.grad`, a contiguous copy on the source device, the host staging between devices, or the
+    /// memory of a ROCm device's first use).
+    ///
+    /// All the new data is made before any of it replaces the old, so while it runs the module
+    /// needs its memory on both sides: the old data until the end, the new data of every tensor
+    /// on the target device (`to` needs one tensor's). Nothing is allocated after the first
+    /// tensor is replaced. A device's `reserved` memory may still change when it fails: its
+    /// cache is emptied to retry a refused request.
+    ///
+    /// ```
+    /// use homura::nn::{Linear, Module};
+    /// use homura::{DType, Error};
+    ///
+    /// let model = Linear::new(4, 2);
+    /// match model.try_to(DType::F64) {
+    ///     Ok(()) => assert_eq!(model.weight.dtype(), DType::F64),
+    ///     Err(Error::OutOfMemory(e)) => eprintln!("kept the model as it was: {e}"),
+    ///     Err(e) => panic!("{e}"),
+    /// }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics like [`to`](Module::to) for everything but running out of memory, before
+    /// allocating anything.
+    #[track_caller]
+    fn try_to(&self, options: impl Into<TensorOptions>) -> crate::Result<()>
+    where
+        Self: Sized,
+    {
+        let changes = plan_changes(self, options.into(), "try_to");
+        let mut prepared = Vec::with_capacity(changes.len());
+        for change in changes {
+            match change.prepare() {
+                Ok(p) => prepared.push(p),
+                // The error describes the memory at the failure, with the data prepared so far.
+                Err(e) => return Err(e.into_error()),
+            }
+        }
+        for p in prepared {
+            p.commit();
+        }
+        Ok(())
     }
 
     /// Sets every [`Training`] flag in the module tree to training mode (`train()`).
@@ -839,12 +895,87 @@ fn assign_error(target: &Tensor, data: &TensorData) -> Option<String> {
     }
 }
 
+/// A tensor of a module that [`Module::to`] or [`Module::try_to`] converts, checked: its
+/// current data, the target, and the data and `requires_grad` of its `.grad` taken when it was
+/// checked.
+struct Change<'a> {
+    tensor: &'a Tensor,
+    data: TensorData,
+    dtype: DType,
+    device: Device,
+    grad: Option<(TensorData, bool)>,
+}
+
+/// A [`Change`] with its new data made, ready to replace the old.
+struct Prepared<'a> {
+    tensor: &'a Tensor,
+    data: TensorData,
+    grad: Option<Tensor>,
+}
+
+impl<'a> Change<'a> {
+    /// Converts and replaces the data at once (`Module::to`).
+    #[track_caller]
+    fn convert(self) {
+        // Not `Option::map`: a closure would hide the caller's location from a failed
+        // conversion (review round 131).
+        let grad = match self.grad {
+            Some((grad, requires_grad)) => {
+                let g = Tensor::from_data(convert_data(&grad, self.dtype, self.device));
+                g.requires_grad_(requires_grad);
+                Some(g)
+            }
+            None => None,
+        };
+        crate::autograd::replace_leaf_data(
+            self.tensor,
+            convert_data(&self.data, self.dtype, self.device),
+            grad,
+        );
+    }
+
+    /// Makes the new data without replacing anything (`Module::try_to`).
+    #[track_caller]
+    fn prepare(self) -> Result<Prepared<'a>, AllocError> {
+        let grad = match self.grad {
+            Some((grad, requires_grad)) => {
+                let g = Tensor::from_data(try_convert_data(&grad, self.dtype, self.device)?);
+                g.requires_grad_(requires_grad);
+                Some(g)
+            }
+            None => None,
+        };
+        let data = try_convert_data(&self.data, self.dtype, self.device)?;
+        Ok(Prepared {
+            tensor: self.tensor,
+            data,
+            grad,
+        })
+    }
+}
+
+impl Prepared<'_> {
+    /// Replaces the data and `.grad`; allocates no tensor memory.
+    fn commit(self) {
+        crate::autograd::replace_leaf_data(self.tensor, self.data, self.grad);
+    }
+}
+
+/// The tensors of `module` that converting to `options` changes, each once under the first key
+/// it is found with, all checked for every error the conversion can run into except running out
+/// of memory. Panics for the first that fails, before anything is converted, naming `Module::method`.
 #[track_caller]
-fn convert<M: Member + ?Sized>(module: &M, options: TensorOptions) {
+fn plan_changes<'m, M: Member + ?Sized>(
+    module: &'m M,
+    options: TensorOptions,
+    method: &str,
+) -> Vec<Change<'m>> {
     if let Some(dtype) = options.dtype
         && !dtype.is_floating_point()
     {
-        panic!("Module::to only accepts floating point dtypes, but got desired dtype={dtype}");
+        panic!(
+            "Module::{method} only accepts floating point dtypes, but got desired dtype={dtype}"
+        );
     }
     // Each tensor once, under the first key it is found with.
     let mut seen = HashSet::new();
@@ -856,8 +987,6 @@ fn convert<M: Member + ?Sized>(module: &M, options: TensorOptions) {
         Item::Buffer(key, t, _) if seen.insert(t.id()) => tensors.push(("buffer", key, t)),
         _ => {}
     });
-    // Check every tensor that changes, and its gradient, before converting any: every error
-    // the conversion can run into except running out of memory.
     let mut changes = vec![];
     for (kind, key, t) in tensors {
         let data = t.data();
@@ -873,23 +1002,17 @@ fn convert<M: Member + ?Sized>(module: &M, options: TensorOptions) {
         // `#[track_caller]`.
         let grad = match check_change(t, &data, device, dtype) {
             Ok(grad) => grad,
-            Err(why) => panic!("Module::to can't convert {kind} {key:?}: {why}"),
+            Err(why) => panic!("Module::{method} can't convert {kind} {key:?}: {why}"),
         };
-        changes.push((t, data, dtype, device, grad));
+        changes.push(Change {
+            tensor: t,
+            data,
+            dtype,
+            device,
+            grad,
+        });
     }
-    for (t, data, dtype, device, grad) in changes {
-        // Not `Option::map`: a closure would hide the caller's location from a failed
-        // conversion (review round 131).
-        let grad = match grad {
-            Some((grad, requires_grad)) => {
-                let g = Tensor::from_data(convert_data(&grad, dtype, device));
-                g.requires_grad_(requires_grad);
-                Some(g)
-            }
-            None => None,
-        };
-        crate::autograd::replace_leaf_data(t, convert_data(&data, dtype, device), grad);
-    }
+    changes
 }
 
 /// Why the tensor `t` with the data `data` can't be converted in place to `dtype` on `device`, or

@@ -56,7 +56,11 @@
 //!   safetensors files, where the safetensors library keeps them, they are an error.
 //! - A saved `torch.nn.Parameter` loads as a plain tensor with the `requires_grad` saved with
 //!   it: homura's parameters belong to modules, not to state dicts.
-//! - Only CPU tensors are saved and loaded (`map_location="cpu"`).
+//! - Tensors are loaded on the CPU (`map_location="cpu"`). ROCm tensors are saved by copying
+//!   their data to the host one storage (`.pt`) or tensor (safetensors) at a time, and a `.pt`
+//!   file records them as CPU storages (`torch.save` records `cuda:0`), so that any machine
+//!   loads it without `map_location`; the file is the one saving the same values from the CPU
+//!   writes.
 //! - Mapping files is the `unsafe` [`load_mmap`], whose callers promise that the files don't
 //!   change while tensors use them; [`load`] never maps files.
 //! - Written `.pt` files are read by `torch.load` with `weights_only=True` and `mmap=True`, with

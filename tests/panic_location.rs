@@ -275,18 +275,31 @@ fn rocm_data_path_failures() {
         at!(failing(&g, oom).to_vec::<f32>());
         at!(failing(&gt, oom).to_vec::<f32>());
         at!(failing(&one, oom).item::<f32>());
+        // Saving ROCm tensors (`.pt` and safetensors, contiguous and strided).
+        at!(homura::io::save_value_to_bytes(&homura::io::Value::Tensor(
+            failing(&g, oom).clone()
+        )));
+        at!(homura::save_safetensors_to_bytes([("g", failing(&g, oom))]));
+        at!(homura::save_safetensors_to_bytes([(
+            "gt",
+            failing(&gt, oom)
+        )]));
     }
     // More dimensions than the kernels take (no two neighbours merge): refused like a failure
-    // of the device, also inside the in-place write and in a `try_` function.
+    // of the device, also inside the in-place write, saving and in a `try_` function.
     let deep = homura::zeros_with(vec![2usize; 26], (DType::U8, gpu))
         .permute((0..26).rev().collect::<Vec<i64>>());
     at!(deep.contiguous());
     at!(deep.fill_(1));
     at!(deep.try_to(Device::Cpu));
+    at!(homura::save_safetensors_to_bytes([("deep", &deep)]));
     drop(deep);
     // A non-OOM failure of a `try_` function is still a panic.
     at!(homura::try_ones_with([3], failing_gpu(false)));
     at!(failing(&g, false).try_to(DType::F16));
+    let lin = nn::Linear::new(3, 2);
+    lin.forward(&homura::ones([1, 3])).sum().backward();
+    at!(lin.try_to(failing_gpu(false)));
     // SAFETY: a testing hook without preconditions.
     unsafe { hmr_test_fail_data(0, 0) };
     assert_eq!(g.to_vec::<f32>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
@@ -496,10 +509,16 @@ fn module_methods() {
     };
     at!(net.to(DType::I64));
     at!(net.to(Device::Rocm(99)));
+    at!(net.try_to(DType::I64));
+    at!(net.try_to(Device::Rocm(99)));
+    let meta = nn::Linear::new(2, 2);
+    meta.to(Device::Meta);
+    at!(meta.try_to(Device::Cpu));
     let shared = std::sync::Arc::new(Net {
         fc: nn::Linear::new(3, 4),
     });
     at!(shared.to(DType::I32));
+    at!(shared.try_to(DType::I32));
     let sd = StateDict::new();
     at!(&sd["missing"]);
     let two: StateDict = [("a", homura::ones([1])), ("b", homura::ones([1]))]
@@ -849,6 +868,7 @@ fn module_tree_checks() {
         at!(m.load_state_dict(&sd));
         at!(m.load_state_dict_with(&sd, lax));
         at!(m.to(DType::F64));
+        at!(m.try_to(DType::F64));
         at!(m.train());
         at!(m.eval());
         at!(m.num_parameters());
@@ -866,6 +886,7 @@ fn module_tree_checks() {
     at!(cycle.train());
     at!(cycle.display());
     at!(cycle.num_parameters());
+    at!(cycle.try_to(DType::F64));
     finish();
     // A panic in the user's own `visit` keeps its location.
     let (file, line) = panic_location(|| drop(PanicsInVisit.parameters())).expect("no panic");

@@ -15,7 +15,7 @@ mod fmt;
 mod index;
 mod view;
 
-pub(crate) use convert::{conversion_error, convert_data};
+pub(crate) use convert::{conversion_error, convert_data, try_convert_data};
 pub use create::*;
 pub use index::{Ellipsis, IndexItem, IndexSpec, NewAxis, TensorIndex};
 pub(crate) use view::{select_position, slice_bounds};

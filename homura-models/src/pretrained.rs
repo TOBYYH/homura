@@ -5,7 +5,8 @@
 //! ([`Repo::weight_files`]), builds the model of the configuration on the meta device, reads the
 //! weights, renames them for the model (the base model's prefix, see below), assigns them to the
 //! model's parameters and buffers and converts them to the dtype (see
-//! [`PretrainedOptions::dtype`]). The model is returned in eval mode, as transformers returns it.
+//! [`PretrainedOptions::dtype`]) and the device ([`PretrainedOptions::device`]). The model is
+//! returned in eval mode, as transformers returns it.
 //! It only uses homura's public API; with homura's core alone, the same is:
 //!
 //! ```no_run
@@ -36,7 +37,7 @@
 //! (transformers loads one of them). The versions of a `.bin` file's `_metadata` aren't read,
 //! as transformers doesn't read them: a BatchNorm's count `num_batches_tracked` may be missing
 //! (it is then 0). Variants (`model.fp16.safetensors`), subfolders, GGUF, quantization and
-//! device maps aren't supported.
+//! device maps aren't supported: the whole model goes to one device.
 //!
 //! **Memory maps.** [`FromPretrained::from_pretrained`] always reads the weights into memory of
 //! their own. Only the unsafe [`FromPretrained::from_pretrained_mmap`] maps the weight files, so
@@ -106,7 +107,8 @@ pub trait FromPretrained: Module + Sized {
     /// # Errors
     ///
     /// Returns an error if the repository has no `config.json` or no weights, the configuration
-    /// isn't valid, the weights can't be read, or they don't fit the model ([`PretrainedError`]).
+    /// isn't valid, the weights can't be read, they don't fit the model, or moving the model to
+    /// the device of [`PretrainedOptions::device`] runs out of memory ([`PretrainedError`]).
     #[track_caller]
     fn from_pretrained(repo: &Repo, options: PretrainedOptions) -> Result<Self, PretrainedError> {
         Ok(Self::from_pretrained_with_info(repo, options)?.model)
@@ -129,8 +131,8 @@ pub trait FromPretrained: Module + Sized {
 
     /// Like [`from_pretrained_with_info`](FromPretrained::from_pretrained_with_info), but maps
     /// the weight files into memory ([`homura::io::load_mmap`]) instead of reading them: the
-    /// model's tensors use the pages of the files, unless the dtype conversion gives them memory
-    /// of their own.
+    /// model's tensors use the pages of the files, unless the dtype conversion or the device
+    /// gives them memory of their own.
     ///
     /// ```no_run
     /// use homura_models::hub::{Repo, Revision};
@@ -180,6 +182,7 @@ pub trait FromPretrained: Module + Sized {
 pub struct PretrainedOptions {
     format: Option<WeightFormat>,
     dtype: Option<DType>,
+    device: Option<Device>,
 }
 
 impl PretrainedOptions {
@@ -212,6 +215,34 @@ impl PretrainedOptions {
             "the dtype of a model must be floating point, found {dtype:?}"
         );
         self.dtype = Some(dtype);
+        self
+    }
+
+    /// Moves the model's parameters and buffers to `device` (`device_map=device` with one
+    /// device); by default they stay on the CPU. The weights are read into host memory (or
+    /// mapped) as without it; then every tensor is converted to the dtype and the device at once
+    /// ([`Module::try_to`]), each through the host one at a time, and the host copies are
+    /// released when all are on the device. Reading the weights straight into a device's memory
+    /// isn't supported.
+    ///
+    /// ```no_run
+    /// use homura::Device;
+    /// use homura_models::hub::{Repo, Revision};
+    /// use homura_models::pretrained::{FromPretrained, PretrainedOptions};
+    /// use homura_models::resnet::ResNetForImageClassification;
+    ///
+    /// let repo = Repo::cached("microsoft/resnet-50", Revision::main())?;
+    /// let options = PretrainedOptions::default().device(Device::Rocm(0));
+    /// let model = ResNetForImageClassification::from_pretrained(&repo, options)?;
+    /// let x = homura::zeros_with([1, 3, 224, 224], Device::Rocm(0));
+    /// let logits = homura::with_no_grad(|| model.forward(&x));
+    /// assert_eq!(logits.device(), Device::Rocm(0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    #[track_caller]
+    pub fn device(mut self, device: Device) -> Self {
+        self.device = Some(device);
         self
     }
 }
@@ -273,6 +304,9 @@ pub enum PretrainedError {
     /// The weights don't fit the model: missing keys (such as a classification head when
     /// loading from a base model's weights) or tensors of other shapes.
     Load(LoadError),
+    /// Moving the model to the device of [`PretrainedOptions::device`] ran out of memory, on the
+    /// device or on the host converting the dtype ([`Module::try_to`]); nothing was moved.
+    OutOfMemory(homura::OutOfMemoryError),
 }
 
 impl fmt::Display for PretrainedError {
@@ -285,6 +319,7 @@ impl fmt::Display for PretrainedError {
             }
             PretrainedError::Checkpoint(message) => f.write_str(message),
             PretrainedError::Load(e) => e.fmt(f),
+            PretrainedError::OutOfMemory(e) => write!(f, "can't convert the model: {e}"),
         }
     }
 }
@@ -297,6 +332,7 @@ impl std::error::Error for PretrainedError {
             PretrainedError::Weights { error, .. } => Some(error),
             PretrainedError::Checkpoint(_) => None,
             PretrainedError::Load(e) => Some(e),
+            PretrainedError::OutOfMemory(e) => Some(e),
         }
     }
 }
@@ -394,10 +430,28 @@ unsafe fn load<M: FromPretrained>(
             .state_dict()
             .values()
             .any(|t| t.is_floating_point() && t.dtype() != dtype);
-        if converted {
-            model.to(dtype);
-        }
         config.common_mut().dtype = Some(dtype);
+    }
+    // To another device, the dtype and the device at once and all or nothing: a tensor whose
+    // dtype changes is converted on the host and uploaded, without a host copy of the whole model
+    // in the new dtype, and the host copies are released when all are on the device (decision
+    // 11-2). On the host (default or explicit `Device::Cpu`), one tensor at a time as before,
+    // which keeps the peak at the model and one tensor (`try_to` would hold both dtypes of all of
+    // them).
+    let device = options.device.filter(|&d| d != Device::Cpu);
+    let moved = match (converted.then_some(dtype).flatten(), device) {
+        (Some(dtype), Some(device)) => model.try_to((dtype, device)),
+        (None, Some(device)) => model.try_to(device),
+        (Some(dtype), None) => {
+            model.to(dtype);
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    };
+    match moved {
+        Ok(()) => {}
+        Err(homura::Error::OutOfMemory(e)) => return Err(PretrainedError::OutOfMemory(e)),
+        Err(e) => unreachable!("Module::try_to returns only running out of memory: {e}"),
     }
     model.eval();
     let report = PretrainedReport {

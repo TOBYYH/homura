@@ -62,8 +62,8 @@ Implemented so far:
   (integers bit for bit, floats accumulated in f32, or f64 for `F64`), and so do 2-D
   convolutions and their gradients of every order, recorded as PyTorch's
   `ConvolutionBackward0` (WMMA kernels for the common `F16` / `BF16` dense and grouped 3 x 3
-  shapes, dedicated `F32` direct, depthwise 3 x 3 and grouped 3 x 3 kernels, and a generic kernel
-  for the remaining shapes).
+  shapes, dedicated `F32` direct, Winograd (3 x 3), depthwise 3 x 3 and grouped 3 x 3 kernels,
+  and a generic kernel for the remaining shapes).
 
 Not available yet: most operations on GPUs (ROCm comes first), most neural network layers,
 autograd hooks, and in-place operations on views that require grad.

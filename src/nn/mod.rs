@@ -249,7 +249,9 @@
 //! - [`conv2d`](functional::conv2d) on the CPU (and meta device) records the operations it is
 //!   computed with (padding, unfolding, a matrix product) instead of PyTorch's
 //!   `ConvolutionBackward0`, and its `F32` matrix product accumulates in `F64`; on ROCm it records
-//!   `ConvolutionBackward0` and `ConvolutionBackwardBackward0` and accumulates `F32` in `F32`. It
+//!   `ConvolutionBackward0` and `ConvolutionBackwardBackward0` and accumulates `F32` in `F32`,
+//!   with Winograd transforms for the common `F32` 3 x 3 shapes (recomputing results that aren't
+//!   finite by the direct sum), so its `F32` results differ from PyTorch's in the low bits. It
 //!   rejects inputs without channels, tensors on different devices, and a bias of another dtype
 //!   also with `Valid` or `Same` padding, which PyTorch accepts.
 //! - [`max_pool2d`](functional::max_pool2d) rejects windows that cover only padding (possible

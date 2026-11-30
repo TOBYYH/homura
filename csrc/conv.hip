@@ -39,9 +39,11 @@ static_assert(HMR_CONV_HALF_FIRST == 2 &&
                   HMR_CONV_STEP9_FIRST ==
                       HMR_CONV_HALF_FIRST + kHalfForwardPaths + kHalfBackwardDataPaths +
                           kHalfBackwardWeightPaths &&
-                  HMR_CONV_PATHS ==
+                  HMR_CONV_STEP10_FIRST ==
                       HMR_CONV_STEP9_FIRST + kF32S9Paths + kF32DirectPaths + kDwPaths +
-                          kK8gPaths + kK8vPaths,
+                          kK8gPaths + kK8vPaths &&
+                  HMR_CONV_PATHS ==
+                      HMR_CONV_STEP10_FIRST + kWinoFusedPaths + kWinoWrwPaths + kWinoS9Paths,
               "the path numbers of homura_rocm.h and the tables of csrc/conv_h.hpp");
 
 // The fast path of a number (nullptr for the generic paths): Step 8 half-precision dense paths
@@ -62,7 +64,13 @@ const HalfConvPath *fast_path(int32_t path) {
     if (i < kDwPaths) return &dw_paths()[i];
     i -= kDwPaths;
     if (i < kK8gPaths) return &k8g_paths()[i];
-    return &k8v_paths()[i - kK8gPaths];
+    i -= kK8gPaths;
+    if (i < kK8vPaths) return &k8v_paths()[i];
+    i -= kK8vPaths;
+    if (i < kWinoFusedPaths) return &wino_fused_paths()[i];
+    i -= kWinoFusedPaths;
+    if (i < kWinoWrwPaths) return &wino_wrw_paths()[i];
+    return &wino_s9_paths()[i - kWinoWrwPaths];
 }
 
 const char *path_name(int32_t path) {
@@ -885,8 +893,9 @@ int64_t f32_scaled_split(int64_t base_s, int64_t n, int64_t cap) {
     return std::min(s, cap);
 }
 
-// rocm-exp conv/f32_rules.py (direct paths + Step 9 direct fallback for Step 10 Winograd shapes,
-// review/M4.md step 9 decision 9-2).
+// rocm-exp conv/f32_rules.py, the direct paths; on the shapes where the rules choose a Winograd
+// path (wino_rule), the direct path a refused Winograd path falls back to (review/M4.md step 9
+// decision 9-2).
 WeightChoice f32_direct_rule(const hmr_conv_desc &d) {
     const int64_t n = d.n, c = d.c, k = d.k, h = d.h, kh = d.kh, s = d.stride[0];
     const int64_t P = d.oh * d.ow;
@@ -1025,11 +1034,12 @@ WeightChoice f32_direct_rule(const hmr_conv_desc &d) {
     // 3 x 3 (pad 1, stride 1 / 2)
     if (s == 1) {
         if (dir == HMR_CONV_FORWARD) {
-            // 3 x 3 stride-1 forward uses Step 10 Winograd; remains on c7x in Step 9.
+            // 3 x 3 stride-1 forward: Winograd (wino_rule); rocm-exp has no direct F32 path for
+            // it, so a refused Winograd path falls back to c7x.
             return {nullptr, 1};
         }
         if (dir == HMR_CONV_BACKWARD_DATA) {
-            // Step 9 direct fallback for Step 10 Winograd bwd.
+            // The direct fallback of the Winograd paths (wino_rule).
             return {"c8n:c:32x64t4x4k16", 1};
         }
         // 3 x 3 stride-1 wrw
@@ -1046,7 +1056,7 @@ WeightChoice f32_direct_rule(const hmr_conv_desc &d) {
     // 3 x 3 stride 2
     if (dir == HMR_CONV_FORWARD) {
         if (small) {
-            if (h >= 56) return {"c8i:f:64x64t4x4k16.W", 1};  // Step 9 direct fallback for k5w
+            if (h >= 56) return {"c8i:f:64x64t4x4k16.W", 1};  // the direct fallback of k5w
             return {"c8i:f:64x64t4x4k16", 8};
         }
         return {"c8i:f:128x64t8x8k16.W", 1};
@@ -1062,6 +1072,90 @@ WeightChoice f32_direct_rule(const hmr_conv_desc &d) {
     }
     const int64_t base_s = (P >= 784 || c <= 128) ? 32 : 8;
     return {"c8w:w:128x128t8x8k16", f32_scaled_split(base_s, n, kLaunchMaxGridYZ)};
+}
+
+// rocm-exp conv/f32_rules.py, the 3 x 3 (padding 1) branches that choose a transform-class path
+// (M4 step 10): the Winograd path and its split, or nullptr where the rules choose a direct path
+// (f32_direct_rule). A Winograd path that refuses a description falls back to f32_direct_rule's
+// choice for it, the paths of step 9 (review/M4.md step 9 decision 9-2, step 10 plan section 4).
+WeightChoice wino_rule(const hmr_conv_desc &d) {
+    if (d.kh != 3 || d.padding[0] != 1) return {nullptr, 1};
+    const int dir = d.direction;
+    const int64_t n = d.n, c = d.c, k = d.k, h = d.h, s = d.stride[0];
+    const int64_t P = d.oh * d.ow;
+    const bool small = n <= 4;  // rocm-exp f32_rules.py small_max
+    if (s == 1) {
+        if (dir != HMR_CONV_BACKWARD_WEIGHT) {
+            const bool fwd = dir == HMR_CONV_FORWARD;
+            if (small) {
+                if (P >= 3136) return {fwd ? "k2w:f:k32t32" : "k2w:b:k64t32w", 1};
+                if (P >= 196) return {fwd ? "k2g:f:k32t16c8g2" : "k2g:b:k32t16c8g2", 1};
+                return {fwd ? "k2g:f:k16t16c4g4" : "k2g:b:k16t16c4g4", 1};
+            }
+            if (P >= 784) return {fwd ? "k2w:f:k64t32w" : "k2w:b:k64t32w", 1};
+            if (P <= 49) return {fwd ? "c8s9_wino:g:128x256" : "c8s9_wino:v:128x256", 1};
+            return {fwd ? "c8s9_wino:g:128x128" : "c8s9_wino:v:128x128", 1};
+        }
+        // k3fw /r at P >= 784 needs >= 32 blocks (N >= 16) to beat c8n / c8w; at N <= 8 the
+        // small-batch paths.
+        if (small || (P >= 784 && n <= 8)) {
+            if (P >= 3136) return {"c8n:z:64x64t4x4k16", std::min<int64_t>(4, kLaunchMaxGridYZ / 16)};
+            if (P >= 784) return {nullptr, 1};
+            if (P >= 196) return {"k3fw:z:k32c32t8", 1};
+            return {nullptr, 1};
+        }
+        if (P >= 784) {
+            return {c <= 64 ? "k3fw:z:k32c32t8" : "k3fw:z:k64c32t8",
+                    f32_scaled_split(c <= 64 ? 16 : 8, n, kLaunchMaxGridYZ)};
+        }
+        return {"c8s9_wino:z:128x128", 1};
+    }
+    if (s != 2) return {nullptr, 1};
+    if (dir == HMR_CONV_FORWARD) {
+        if (small) return h >= 56 ? WeightChoice{"k5w:f:k32t16c8r4x2", 1} : WeightChoice{nullptr, 1};
+        return h >= 56 ? WeightChoice{nullptr, 1} : WeightChoice{"c8s9_wino:s:128x128", 1};
+    }
+    if (dir == HMR_CONV_BACKWARD_DATA) {
+        if (small) {
+            if (c == k && h >= 28) return {"k5w:b:k32t16c8r4x2", 1};
+            if (c <= 64 && h >= 56) return {"c8n:x:32x64t4x4k16", 1};
+            return {nullptr, 1};
+        }
+        return h >= 56 ? WeightChoice{"k5w:b:k32t16c8r4x2", 1}
+                       : WeightChoice{"c8s9_wino:x:128x128", 1};
+    }
+    return {nullptr, 1};
+}
+
+int wino_fallbacks(const hmr_conv_desc &d, const char *(&out)[3]) {
+    const int64_t s = d.stride[0];
+    if (d.kh != 3 || d.padding[0] != 1) return 0;
+    if (s == 1) {
+        if (d.direction == HMR_CONV_FORWARD) {
+            // Fused 0-workspace fallbacks when c8s9_wino (32-bit plane limit) or k2w (8-byte
+            // output alignment) is refused, avoiding the 15-37x slower c7x path.
+            out[0] = "k2w:f:k64t32w";
+            out[1] = "k2g:f:k32t16c8g2";
+            return 2;
+        }
+        if (d.direction == HMR_CONV_BACKWARD_DATA) {
+            out[0] = "k2w:b:k64t32w";
+            out[1] = "k2g:b:k32t16c8g2";
+            return 2;
+        }
+        return 0;
+    }
+    if (s == 2) {
+        if (d.direction == HMR_CONV_FORWARD) {
+            out[0] = "k5w:f:k32t16c8r4x2";
+            return 1;
+        }
+        if (d.direction == HMR_CONV_BACKWARD_DATA) {
+            out[0] = "k5w:b:k32t16c8r4x2";
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int f32_direct_fallbacks(const hmr_conv_desc &d, const char *(&out)[4]) {
@@ -1111,6 +1205,18 @@ int32_t f32_direct_choice(const hmr_conv_desc &d) {
                          (kh == 3 && pad == 1 && (s == 1 || s == 2)) ||
                          (kh == 7 && pad == 3 && s == 2);
     if (!covered) return -1;
+    const WeightChoice wino = wino_rule(d);
+    if (wino.name != nullptr) {
+        const int32_t p = fast_path_number(wino.name, d.direction);
+        if (p >= 0 && refusal(p, d).empty()) return p;
+        const char *walts[3] = {};
+        const int wn = wino_fallbacks(d, walts);
+        for (int i = 0; i < wn; ++i) {
+            if (std::strcmp(walts[i], wino.name) == 0) continue;
+            const int32_t q = fast_path_number(walts[i], d.direction);
+            if (q >= 0 && refusal(q, d).empty()) return q;
+        }
+    }
     const WeightChoice choice = f32_direct_rule(d);
     if (choice.name == nullptr) return -1;
     const int32_t p = fast_path_number(choice.name, d.direction);
@@ -1642,6 +1748,16 @@ int64_t f32_conv_split(const hmr_conv_desc &d, const char *name) {
         return 1;
     }
     const WeightChoice chosen = f32_direct_rule(d);
+    if (chosen.name != nullptr && std::strcmp(chosen.name, name) == 0) return chosen.split;
+    return 1;
+}
+
+int64_t wino_conv_split(const hmr_conv_desc &d, const char *name) {
+    if (d.dtype != HMR_F32 || d.n <= 0 || d.groups != 1 || d.kh != 3 || d.kw != 3 ||
+        d.stride[0] != d.stride[1]) {
+        return 1;
+    }
+    const WeightChoice chosen = wino_rule(d);
     if (chosen.name != nullptr && std::strcmp(chosen.name, name) == 0) return chosen.split;
     return 1;
 }

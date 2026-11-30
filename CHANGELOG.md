@@ -89,8 +89,10 @@ All notable changes to this project are documented in this file. The format is b
   internal copies in another layout, some with sums split into f32 parts added in a fixed
   order), still rounded once, where their size and alignment conditions hold (unaligned
   half-precision inputs are copied first); `F32` dense 1 x 1, 3 x 3 and 7 x 7 direct paths,
-  depthwise 3 x 3 (`F16` / `BF16` / `F32`), and grouped 3 x 3 (`F16` / `BF16` WMMA and `F32`
-  VALU) run on dedicated kernels too; the remaining shapes use a generic kernel. The CPU keeps
+  `F32` 3 x 3 Winograd paths (`F(2, 3)` and its stride-2 polyphase form, fused or over batched
+  matrix products, with results that aren't finite recomputed by the direct sum), depthwise
+  3 x 3 (`F16` / `BF16` / `F32`), and grouped 3 x 3 (`F16` / `BF16` WMMA and `F32` VALU) run on
+  dedicated kernels too; the remaining shapes use a generic kernel. The CPU keeps
   its composite convolution and graph.
 - Batch normalization on ROCm GPUs (`batch_norm`, and so `BatchNorm2d`) with dedicated kernels:
   the training statistics with the update of the running ones, the evaluation statistics, the

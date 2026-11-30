@@ -186,14 +186,29 @@ fn sources(dir: &Path) -> Vec<PathBuf> {
 
 /// Compiles every source with hipcc, in parallel.
 fn compile(tools: &Tools, archs: &[String], sources: &[PathBuf], obj_dir: &Path) -> Vec<PathBuf> {
+    // Winograd non-finite repair (__builtin_isfinite) and IEEE-754 rounding require no
+    // -ffast-math / -ffinite-math-only and -ffp-contract=off.
+    const FLAGS: &[&str] = &[
+        "-c",
+        "-O3",
+        "-std=c++17",
+        "-fPIC",
+        "-fvisibility=hidden",
+        "-ffp-contract=off",
+        "-Wall",
+        "-Werror",
+    ];
+    assert!(
+        !FLAGS.contains(&"-ffinite-math-only") && !FLAGS.contains(&"-ffast-math"),
+        "hipcc flags must not enable finite-math-only"
+    );
     let define = format!("-DHMR_OFFLOAD_ARCHS=\"{}\"", archs.join(";"));
     let jobs: Vec<_> = sources
         .iter()
         .map(|src| {
             let obj = obj_dir.join(src.file_stem().unwrap()).with_extension("o");
             let mut cmd = Command::new(&tools.hipcc);
-            cmd.args(["-c", "-O3", "-std=c++17", "-fPIC", "-fvisibility=hidden"])
-                .args(["-ffp-contract=off", "-Wall", "-Werror"])
+            cmd.args(FLAGS)
                 .args(archs.iter().map(|a| format!("--offload-arch={a}")))
                 .arg(&define)
                 .arg("-Icsrc")

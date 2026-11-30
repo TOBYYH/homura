@@ -59,6 +59,20 @@ const HalfConvPath *dw_paths();
 const HalfConvPath *k8g_paths();
 const HalfConvPath *k8v_paths();
 
+// Step 10 path tables: F32 3 x 3 Winograd, fused (k2w, k2g, k5w; csrc/conv_wino.hip), the
+// weight gradient and small-batch multi-dispatch paths (k3fw, c8n x: / z:; conv_wino_wrw.hip)
+// and the S9v2 batched Winograd (c8s9_wino; conv_wino_s9.hip).
+constexpr int kWinoFusedPaths = 9;
+constexpr int kWinoWrwPaths = 4;
+constexpr int kWinoS9Paths = 7;
+const HalfConvPath *wino_fused_paths();
+const HalfConvPath *wino_wrw_paths();
+const HalfConvPath *wino_s9_paths();
+
+// The split of Winograd path `name` for `d` (csrc/conv.hip): the K9 rules' "/sS" when they
+// choose that path for `d`, else 1.
+int64_t wino_conv_split(const hmr_conv_desc &d, const char *name);
+
 // The split of the reduction of weight-gradient path `name` for `d` (csrc/conv.hip): the K9
 // rules' "/sS" when they choose that path for `d`, else 1.
 int64_t half_weight_split(const hmr_conv_desc &d, const char *name);

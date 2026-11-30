@@ -58,7 +58,12 @@ impl Default for Conv2dOptions {
 /// `ConvolutionBackwardBackward0`, made of the same kernels, so derivatives of every order
 /// follow. Floats accumulate in their computation type (`F32` for `F16`, `BF16` and `F32`, `F64`
 /// for `F64`), add the bias there and are rounded once; the same tensors give the same bits in
-/// every run and process.
+/// every run and process. `F32` 3 x 3 convolutions with a padding of 1 on every side (stride 1
+/// or 2, no dilation, one group) run as Winograd transforms (`F(2, 3)`, and its polyphase form
+/// for stride 2), whose constants are 0, ±1 and 1/2: small exact data give the direct sum's
+/// value, other data can differ from it in the low bits by up to a multiple of the transformed
+/// operands' magnitudes, and every result that isn't finite is recomputed by the direct sum, so
+/// NaN and infinities come out as the direct sum's.
 ///
 /// On the CPU (and the meta device) it is computed from differentiable operations, like an
 /// `im2col`: the padded input ([`pad`](super::pad)) is unfolded into windows

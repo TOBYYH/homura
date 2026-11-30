@@ -299,7 +299,11 @@ fn f32_s9_all_paths_match_cpu() {
 /// tails, stride 1/2, odd spatial sizes, bias/no-bias, and split-K.
 #[test]
 fn f32_direct_all_paths_match_cpu() {
-    let direct = paths_matching(&["c8n:", "c8i:", "c8w:"]);
+    // c8n's x: and z: are Winograd paths (step 10, tests/rocm_conv_wino.rs).
+    let direct: Vec<_> = paths_matching(&["c8n:", "c8i:", "c8w:"])
+        .into_iter()
+        .filter(|(_, n)| !n.starts_with("c8n:x:") && !n.starts_with("c8n:z:"))
+        .collect();
     assert_eq!(direct.len(), 24, "expected 24 F32 direct paths");
     let c8n_1x1 = [
         conv([2, 32, 8, 8], 64, 1, 1, 0, true),

@@ -658,10 +658,13 @@ typedef struct hmr_conv_desc {
  * (c7d, F16 / BF16 / F32) and grouped 3 x 3 (k8g F16 / BF16, k8v F32). hmr_conv_path_name names
  * every fast path "<program>:<configuration>". The rules choose one where its conditions hold,
  * the generic path otherwise; a split reduction writes F32 parts to the workspace and sums them
- * in split order. */
+ * in split order. Paths HMR_CONV_STEP10_FIRST to HMR_CONV_PATHS - 1 add the F32 3 x 3
+ * Winograd convolutions (fused k2w / k2g / k5w, k3fw, c8n x: / z:, c8s9_wino), which recompute
+ * every non-finite output by the direct sum. */
 #define HMR_CONV_HALF_FIRST 2
 #define HMR_CONV_STEP9_FIRST 78
-#define HMR_CONV_PATHS 183
+#define HMR_CONV_STEP10_FIRST 183
+#define HMR_CONV_PATHS 203
 
 /*
  * The path hmr_conv takes for a description, by fixed rules of its direction, dtype and sizes

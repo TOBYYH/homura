@@ -7,94 +7,16 @@
 //! (with `HOMURA_TOLERANCE_LOG` set, this test writes its measurements there).
 
 mod common;
+#[path = "common/m2.rs"]
+mod m2;
 
 use std::io::Write;
 
 use common::{Case, Golden, assert_close_tol};
 use homura::nn::functional::{CrossEntropyOptions, cross_entropy};
-use homura::nn::{Linear, Module, Parameter, Relu, StateDict};
-use homura::optim::{AdamOptions, AdamW, Optimizer, ParamGroup, Sgd, TypedOptimizer};
+use homura::nn::{Module, StateDict};
 use homura::{DType, Tensor};
-
-const STEPS: usize = 10;
-const KEYS: [&str; 4] = ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"];
-
-/// The model of the golden file, PyTorch's `Mlp` of `gen_m2_training.py`.
-#[derive(Module)]
-struct Mlp {
-    fc1: Linear,
-    act: Relu,
-    fc2: Linear,
-}
-
-impl Mlp {
-    fn new() -> Mlp {
-        Mlp {
-            fc1: Linear::new(8, 32),
-            act: Relu,
-            fc2: Linear::new(32, 4),
-        }
-    }
-
-    fn forward(&self, x: &Tensor) -> Tensor {
-        self.fc2.forward(&self.act.forward(&self.fc1.forward(x)))
-    }
-}
-
-/// The optimizer of a case, driven through `dyn Optimizer`, with its state read through the
-/// concrete type.
-trait CaseOptimizer: Optimizer {
-    /// The state tensors of `p`, by PyTorch's names.
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)>;
-}
-
-impl CaseOptimizer for Sgd {
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)> {
-        Sgd::state(self, p)
-            .map(|s| vec![("momentum_buffer", s.momentum_buffer().clone())])
-            .unwrap_or_default()
-    }
-}
-
-impl CaseOptimizer for AdamW {
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)> {
-        AdamW::state(self, p)
-            .map(|s| {
-                assert!(s.max_exp_avg_sq().is_none());
-                vec![
-                    ("step", s.step().clone()),
-                    ("exp_avg", s.exp_avg().clone()),
-                    ("exp_avg_sq", s.exp_avg_sq().clone()),
-                ]
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// The optimizer of a case, with its options from the file.
-fn optimizer(kind: &str, case: &Case, model: &Mlp) -> Box<dyn CaseOptimizer> {
-    let opt = |name: &str| case.input(&format!("opt.{name}")).item::<f64>();
-    match kind {
-        "sgd" => Box::new(
-            Sgd::new(model.parameters(), opt("lr"))
-                .momentum(opt("momentum"))
-                .weight_decay(opt("weight_decay")),
-        ),
-        "adamw" => {
-            let weights = vec![model.fc1.weight.clone(), model.fc2.weight.clone()];
-            let bias = |l: &Linear| l.bias.clone().unwrap();
-            let biases = vec![bias(&model.fc1), bias(&model.fc2)];
-            let mut o = AdamW::new(weights, opt("lr")).weight_decay(opt("weight_decay"));
-            let options = AdamOptions {
-                weight_decay: opt("bias_weight_decay"),
-                ..*o.defaults()
-            };
-            o.add_param_group(ParamGroup::new(biases, options));
-            Box::new(o)
-        }
-        _ => unreachable!("{kind}"),
-    }
-}
+use m2::{MLP_KEYS as KEYS, Mlp, STEPS, mlp_initial_state, mlp_optimizer as optimizer};
 
 /// `(rtol, atol)` of the comparisons. F64 is the bound of the plan; homura's values are within
 /// 2.3e-16 of PyTorch's. In F32 they are within 1.2e-7 (one rounding step of the loss, whose
@@ -160,10 +82,7 @@ fn mlp_training_matches_pytorch() {
 
             let model = Mlp::new();
             model.to(dtype);
-            let init: StateDict = KEYS
-                .iter()
-                .map(|k| (k.to_string(), data.input(&format!("init.{k}")).to(dtype)))
-                .collect();
+            let init: StateDict = mlp_initial_state(&data, dtype);
             model.load_state_dict(&init).unwrap();
             let params = model.named_parameters();
             let keys: Vec<&str> = params.iter().map(|(k, _)| k.as_str()).collect();

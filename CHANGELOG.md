@@ -12,7 +12,9 @@ All notable changes to this project are documented in this file. The format is b
   homura's ROCm layer from `csrc/` with `hipcc` into a static library and links the HIP
   runtime. GPU architectures are chosen with `HOMURA_OFFLOAD_ARCH` (gfx1201 by default, the only
   one tested; gfx1200 is compile-only), and `HOMURA_ROCM_CHECK_ONLY=1` skips the native build.
-  See "Building with ROCm" in the README.
+  It needs ROCm 10.2 or later, the version homura is developed and tested with. See "Building
+  with ROCm" in the README, and the crate documentation for how results on a GPU differ from
+  PyTorch's; the documentation on docs.rs is built with the feature.
 - `Device::rocm_count`, `Device::properties` (`DeviceProperties`: name, architecture, compute
   units, wave size, memory) and `Device::mem_get_info` (`MemInfo`); `Device::synchronize` waits
   for a ROCm device's work. On the CPU and meta devices the queries return `None`.
@@ -139,9 +141,9 @@ All notable changes to this project are documented in this file. The format is b
 - Copies and conversions between the CPU and ROCm devices are no longer refused; only data out
   of a meta tensor is. `Module::to` a device that doesn't exist panics at the first allocation
   (before changing anything).
-- Every operation now goes through a dispatch layer that picks the backend by device. An
-  operation on a ROCm tensor panics with "... is not implemented on ROCm yet", or says that
-  homura was built without the `rocm` feature. CPU behaviour is unchanged.
+- Every operation now goes through a dispatch layer that picks the backend by device: on a ROCm
+  tensor it runs homura's GPU kernels, and in a build without the `rocm` feature it panics
+  saying so. CPU behaviour is unchanged.
 
 ## [0.4.0] - 2026-10-27
 

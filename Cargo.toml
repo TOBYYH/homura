@@ -38,3 +38,8 @@ memmap2 = "0.9.11"
 [features]
 # The ROCm backend: builds csrc/ with hipcc and links the HIP runtime (see build.rs).
 rocm = []
+
+# docs.rs has no ROCm: build.rs skips the native build under DOCS_RS, and the documentation
+# shows the GPU API.
+[package.metadata.docs.rs]
+features = ["rocm"]

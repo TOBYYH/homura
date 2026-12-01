@@ -148,7 +148,7 @@ impl Layer {
             .view([batch, seq, KV_HEADS, HEAD_DIM])
             .transpose(1, 2);
 
-        let (cos, sin) = rope(seq, x.device());
+        let (cos, sin) = rope(seq, x.dtype(), x.device());
         let q = &q * &cos + rotate_half(&q) * &sin;
         let k = &k * &cos + rotate_half(&k) * &sin;
         let k = repeat_kv(&k, HEADS / KV_HEADS);
@@ -179,12 +179,15 @@ fn rms_norm(x: &Tensor, weight: &Tensor) -> Tensor {
     weight * (x * (variance + EPS).rsqrt())
 }
 
-/// `cos` and `sin` tables of shape `[seq, head_dim]`.
-fn rope(seq: usize, device: Device) -> (Tensor, Tensor) {
+/// `cos` and `sin` tables of shape `[seq, head_dim]`, computed in `dtype` (F32 for PyTorch's
+/// F32 layer, as in transformers; an F64 layer gets F64 tables, so that nothing in it is
+/// computed in F32).
+fn rope(seq: usize, dtype: DType, device: Device) -> (Tensor, Tensor) {
     let exponents =
-        homura::arange_step_with(0, HEAD_DIM as i64, 2, device).to(DType::F32) / HEAD_DIM as f64;
-    let inv_freq = 1.0 / homura::full_with([HEAD_DIM / 2], ROPE_THETA, device).pow(&exponents);
-    let positions = homura::arange_with(seq as i64, (DType::F32, device));
+        homura::arange_step_with(0, HEAD_DIM as i64, 2, device).to(dtype) / HEAD_DIM as f64;
+    let inv_freq =
+        1.0 / homura::full_with([HEAD_DIM / 2], ROPE_THETA, (dtype, device)).pow(&exponents);
+    let positions = homura::arange_with(seq as i64, (dtype, device));
     let freqs = positions.unsqueeze(1) * inv_freq.unsqueeze(0);
     let emb = homura::concat(&[&freqs, &freqs], -1);
     (emb.cos(), emb.sin())

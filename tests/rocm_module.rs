@@ -215,6 +215,17 @@ fn state_dict(device: Device) -> StateDict {
 /// per shared storage) and safetensors files; meta tensors are still refused.
 #[test]
 fn saving_rocm_tensors_writes_the_cpus_files() {
+    // The saved tensors are on the GPU, so saving reads ROCm storage.
+    let Value::Dict(top) = value(GPU) else {
+        panic!("a dict")
+    };
+    let Some(Value::Tensor(base)) = top.get("base") else {
+        panic!("a tensor")
+    };
+    assert_eq!(base.device(), GPU);
+    for (k, t) in state_dict(GPU).iter() {
+        assert_eq!(t.device(), GPU, "{k}");
+    }
     assert_eq!(
         io::save_value_to_bytes(&value(GPU)).unwrap(),
         io::save_value_to_bytes(&value(Device::Cpu)).unwrap()

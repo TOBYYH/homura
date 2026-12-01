@@ -9,7 +9,7 @@ repository = "https://github.com/TOBYYH/homura"
 keywords = ["deep-learning", "huggingface", "transformers", "resnet"]
 categories = ["science"]
 readme = "README.md"
-exclude = ["/tests"]
+exclude = ["/tests", "/examples/rocm_baseline.rs"]
 
 [lints]
 workspace = true
@@ -21,3 +21,13 @@ serde_json = "1.0.151"
 [features]
 # homura's ROCm backend (`homura/rocm`).
 rocm = ["homura/rocm"]
+
+# docs.rs has no ROCm: build.rs skips the native build under DOCS_RS, and the documentation
+# shows the GPU API.
+[package.metadata.docs.rs]
+features = ["rocm"]
+
+# The performance baseline of M4 for M5 (not in the published package).
+[[example]]
+name = "rocm_baseline"
+required-features = ["rocm"]

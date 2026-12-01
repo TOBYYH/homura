@@ -21,8 +21,54 @@
 //! parameters, state dicts, loading and conversion of module trees; [`optim`] has optimizers that
 //! update the parameters.
 //!
-//! This project is in early development: only the CPU reference backend and the meta device are
-//! implemented, and the API is not stable yet.
+//! # GPUs
+//!
+//! With the `rocm` feature, tensors live on AMD GPUs as [`Device::Rocm`] (`"rocm:0"`). Create
+//! them there ([`zeros_with`]`(shape, Device::Rocm(0))`), move them with [`Tensor::to`] (or
+//! [`Tensor::try_to`], which reports running out of memory instead of panicking), and move
+//! models with [`nn::Module::to`] or, all or nothing, [`nn::Module::try_to`]. Every operation
+//! runs on the device of its operands, with homura's own kernels. Work is queued on one stream
+//! per device and runs asynchronously: reading values back ([`Tensor::to_vec`],
+//! [`Tensor::item`], moving to the CPU) and [`Device::synchronize`] wait for it, and so do the
+//! operations that check positions on the device (indexing, `embedding`, `nll_loss`), which
+//! read a few bytes back to report errors like the CPU. The README describes the build: ROCm
+//! 10.2 or later and a gfx1201 GPU.
+//!
+//! ## Differences from PyTorch on GPUs
+//!
+//! A GPU computes what homura's CPU backend computes, not what PyTorch's CUDA backend does:
+//!
+//! - Sums, means, products, variances, softmax and the statistics of batch normalization
+//!   accumulate in `F64` for every float dtype, as on the CPU, in another order, so their
+//!   results can differ from the CPU's in the last bits.
+//! - `index_add`, `scatter_add`, `index_put` with `accumulate` and the gradients of indexing
+//!   and `embedding` add repeated positions in the CPU's order, so their results don't depend
+//!   on timing (PyTorch's CUDA kernels use atomics).
+//! - Matrix products and convolutions accumulate `F16` and `BF16` in `F32` and round once,
+//!   `F32` in `F32` and `F64` in `F64`; the CPU accumulates every float dtype in `F64`. Where
+//!   intermediate sums leave the `F32` range, a GPU can give an infinity or NaN for a result
+//!   that the CPU computes as finite.
+//! - Transcendental functions (`exp`, `log`, `sin`, `tanh`, `erf` and the operations built
+//!   from them, such as `gelu`, `silu` and the normal distribution) use the device's math
+//!   library and may differ from the CPU's in the last place.
+//! - Data movement, casts, comparisons, arithmetic, indexing, pooling and the optimizers'
+//!   steps give the CPU's bits, and so do random numbers, which come from the same generator
+//!   ([`manual_seed`]), so that a GPU draws the CPU's uniform numbers, dropout masks and
+//!   integers.
+//! - Kernels are chosen by fixed rules from the shapes, dtypes and layouts, never by timing.
+//!   With the same build, inputs and seed on the same GPU architecture, matrix products,
+//!   convolutions and batch normalization give the same bits in every run and process.
+//! - The optimizers check their coefficients on GPU parameters as on the CPU: a step that
+//!   would convert one to a type it overflows panics with the CPU's message before changing
+//!   anything.
+//! - A kernel operand has at most 25 dimensions after merging contiguous ones (PyTorch's limit
+//!   too).
+//! - Copies between two GPUs go through the host; more than one GPU hasn't been tested.
+//! - `conv2d` records `ConvolutionBackward0` on ROCm and other operations on the CPU, and
+//!   saved ROCm tensors name the location `"cpu"` (see [`nn`] and [`io`]).
+//! - No vendor compute library (hipBLASLt, rocBLAS, MIOpen) is used: every kernel is homura's.
+//!
+//! The API is not stable yet.
 
 // `#[derive(nn::Module)]` in this crate, and code shared with the integration tests
 // (`src/autograd/test_support`), name the crate `homura`.

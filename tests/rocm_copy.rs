@@ -266,6 +266,7 @@ fn strided_gpu_tensors_read_back_directly() {
     let cpu = homura::arange_with(12, DType::F32).reshape([3, 4]);
     let gpu = cpu.to(GPU);
     let (ct, gt) = (cpu.transpose(0, 1), gpu.transpose(0, 1));
+    assert_eq!(gt.device(), GPU);
     assert!(!gt.is_contiguous());
     assert_eq!(gt.to_vec::<f32>(), ct.to_vec::<f32>());
     assert_eq!(gpu.select(1, 2).select(0, 1).item::<f32>(), 6.0);

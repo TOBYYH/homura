@@ -302,3 +302,195 @@ fn logit_comparisons_refuse_non_finite_values() {
         assert!(found.is_err(), "{name} in F64: {found:?}");
     }
 }
+
+/// For each row of `[n, classes]` logits, the largest `|found - expected|` divided by the
+/// largest `|expected|` of the row (M4.11 item 2), or an error if a value isn't finite.
+fn row_errors(found: &Tensor, expected: &Tensor) -> Result<Vec<f64>, String> {
+    let [rows, classes] = expected.shape()[..] else {
+        panic!("logits of shape {:?}", expected.shape());
+    };
+    assert_eq!(found.shape(), expected.shape());
+    let host = |t: &Tensor| t.to((DType::F64, homura::Device::Cpu)).to_vec::<f64>();
+    let (found, expected) = (host(found), host(expected));
+    for (what, values) in [("found", &found), ("expected", &expected)] {
+        if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+            return Err(format!("non-finite {what} logit {} at {i}", values[i]));
+        }
+    }
+    Ok((0..rows)
+        .map(|r| {
+            let range = r * classes..(r + 1) * classes;
+            let scale = expected[range.clone()]
+                .iter()
+                .fold(f64::MIN_POSITIVE, |m, v| m.max(v.abs()));
+            let error = found[range.clone()]
+                .iter()
+                .zip(&expected[range])
+                .fold(0.0, |m: f64, (f, e)| m.max((f - e).abs()));
+            error / scale
+        })
+        .collect())
+}
+
+#[cfg(feature = "rocm")]
+fn list(values: &[f64]) -> String {
+    let values: Vec<String> = values.iter().map(|v| format!("{v:.2e}")).collect();
+    values.join(", ")
+}
+
+/// The top 5 of each row as a set (sorted indices).
+fn top5_sets(logits: &Tensor) -> Vec<Vec<usize>> {
+    top5(&logits.to(homura::Device::Cpu))
+        .into_iter()
+        .map(|mut row| {
+            row.sort_unstable();
+            row
+        })
+        .collect()
+}
+
+/// The top 1 of each row.
+fn top1(logits: &Tensor) -> Vec<usize> {
+    top5(&logits.to(homura::Device::Cpu))
+        .iter()
+        .map(|r| r[0])
+        .collect()
+}
+
+/// The judgement of M4.11 item 2 on the logits `found` of a GPU against the CPU's `expected`:
+/// every row within `bound` of its largest expected logit, the same top 1 and the same top 5
+/// set. Returns the errors of the rows.
+fn check_logits(found: &Tensor, expected: &Tensor, bound: f64) -> Result<Vec<f64>, String> {
+    let errors = row_errors(found, expected)?;
+    if let Some((row, e)) = errors.iter().enumerate().find(|(_, e)| **e > bound) {
+        return Err(format!("input {row}: error {e:e} above {bound:e}"));
+    }
+    if top1(found) != top1(expected) {
+        return Err(format!(
+            "top-1 {:?}, expected {:?}",
+            top1(found),
+            top1(expected)
+        ));
+    }
+    if top5_sets(found) != top5_sets(expected) {
+        return Err(format!(
+            "top-5 {:?}, expected {:?}",
+            top5_sets(found),
+            top5_sets(expected)
+        ));
+    }
+    Ok(errors)
+}
+
+/// `check_logits` refuses logits within the bound whose top 5 set or top 1 differs, and
+/// measures the errors against the expected logits, not the found ones (no GPU needed).
+#[test]
+fn the_logit_check_refuses_other_rankings() {
+    let expected = [10.0, 9.0, 8.0, 7.0, 6.0, 5.9995, 0.0, -1.0];
+    let logits = |row: &[f64]| Tensor::from_slice(row, [1, 8]);
+    let check = |found: &[f64]| check_logits(&logits(found), &logits(&expected), 1e-4);
+    let errors = check(&expected).unwrap();
+    assert_eq!(errors, [0.0]);
+    // The 5th and 6th swap with an error of 6e-4 ≤ 1e-4·10.
+    let mut swapped = expected;
+    swapped[4] = 5.9994;
+    let message = check(&swapped).unwrap_err();
+    assert!(message.starts_with("top-5"), "{message}");
+    // The 1st and 2nd swap within the bound.
+    let close = [10.0, 9.9995, 8.0, 7.0, 6.0, 5.0, 0.0, -1.0];
+    let mut top = close;
+    top[1] = 10.0004;
+    let message = check_logits(&logits(&top), &logits(&close), 1e-4).unwrap_err();
+    assert!(message.starts_with("top-1"), "{message}");
+    // An error just above 1e-4 of the largest expected logit is refused, though it is below
+    // 1e-4 of the largest found one.
+    let mut larger = expected;
+    larger[0] += 1.00005e-3;
+    let message = check(&larger).unwrap_err();
+    assert!(message.starts_with("input 0: error"), "{message}");
+    let mut within = expected;
+    within[0] += 0.99e-3;
+    assert!(check(&within).unwrap()[0] > 0.98e-4);
+}
+
+/// M4 step 12 (M4.11 item 2): microsoft/resnet-18 and -50 loaded straight onto the GPU with
+/// `PretrainedOptions::device` give the CPU's top-1 and top-5 for each input, with logits within
+/// 1e-4 of the input's largest CPU logit (the initial value of the plan; its upper limit is
+/// 1e-3). The errors against transformers' logits, and the F16 model's against the GPU's F32
+/// logits, are printed without a bound.
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "needs the repositories of tools/golden/fetch_hf_repos.py, a ROCm GPU and a release \
+            build: HF_HUB_CACHE=$PWD/target/hf-cache cargo test --release -p homura-models \
+            --features rocm --test hf_resnet -- --ignored"]
+fn microsoft_resnets_on_rocm_match_the_cpu() {
+    const GPU: homura::Device = homura::Device::Rocm(0);
+    const BOUND: f64 = 1e-4;
+    if cfg!(debug_assertions) {
+        eprintln!("skipped: the acceptance of microsoft/resnet-18 and -50 runs in release builds");
+        return;
+    }
+    assert!(
+        std::env::var_os("HF_HUB_CACHE").is_some(),
+        "set HF_HUB_CACHE to the cache of tools/golden/fetch_hf_repos.py (target/hf-cache)"
+    );
+    let file = golden("hf_resnet_logits.safetensors");
+    let expected: StateDict = homura::load(&file).unwrap();
+    let metadata = homura::io::safetensors_metadata(&file).unwrap();
+    let x = pixel_values().to(DType::F32);
+    check_input(&x, &metadata, "f32");
+
+    for repo_id in MODELS {
+        let name = repo_id.split_once('/').unwrap().1;
+        let repo = Repo::cached(repo_id, Revision::main()).unwrap();
+        assert_eq!(
+            repo.commit(),
+            Some(metadata[&format!("{name}.commit")].as_str())
+        );
+        let want = expected.get(&format!("{name}.f32.logits")).unwrap();
+        let cpu = load(&repo, Reading::Safetensors, None).model;
+        let cpu_logits = homura::with_no_grad(|| cpu.forward(&x));
+
+        let load_on_gpu = |options: PretrainedOptions| {
+            let start = Instant::now();
+            let loaded = ResNetForImageClassification::from_pretrained_with_info(&repo, options)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (key, t) in homura::nn::Module::state_dict(&loaded.model) {
+                assert_eq!(t.device(), GPU, "{name}: {key}");
+            }
+            (loaded.model, start.elapsed())
+        };
+        let (gpu, loaded) = load_on_gpu(PretrainedOptions::default().device(GPU));
+        let x_gpu = x.to(GPU);
+        GPU.synchronize();
+        let start = Instant::now();
+        let logits = homura::with_no_grad(|| gpu.forward(&x_gpu));
+        GPU.synchronize();
+        let forward = start.elapsed();
+        assert_eq!(logits.device(), GPU);
+        assert_eq!(logits.dtype(), DType::F32);
+        let errors =
+            check_logits(&logits, &cpu_logits, BOUND).unwrap_or_else(|e| panic!("{name} F32: {e}"));
+        let reference = error(&logits.to(homura::Device::Cpu), want)
+            .unwrap_or_else(|e| panic!("{name} against transformers: {e}"));
+        println!(
+            "{name} F32 on {GPU}: errors {} of the largest CPU logit, {reference:.2e} against \
+             transformers, load {:.2} s, first forward {:.3} s",
+            list(&errors),
+            loaded.as_secs_f64(),
+            forward.as_secs_f64()
+        );
+        // F16, reported only.
+        let (half, _) = load_on_gpu(PretrainedOptions::default().dtype(DType::F16).device(GPU));
+        let half_logits = homura::with_no_grad(|| half.forward(&x.to((DType::F16, GPU))));
+        assert_eq!(half_logits.dtype(), DType::F16);
+        let half_errors = row_errors(&half_logits.to(DType::F32), &logits)
+            .unwrap_or_else(|e| panic!("{name} F16: {e}"));
+        println!(
+            "{name} F16 on {GPU} against F32: errors {}, same top-1 {}, same top-5 {}",
+            list(&half_errors),
+            top1(&half_logits) == top1(&logits),
+            top5_sets(&half_logits) == top5_sets(&logits)
+        );
+    }
+}

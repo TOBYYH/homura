@@ -1,7 +1,7 @@
 //! M4 step 11 (M4.10 item 5, D30): `PretrainedOptions::device` loads the small repositories of
 //! tests/golden/repos onto a ROCm GPU. The parameters and buffers equal the CPU's bit for bit
-//! (also converted to F16 on the way), and the GPU's logits agree with the CPU's. Needs a ROCm
-//! GPU; built only with the `rocm` feature.
+//! (also converted to F16 on the way), from safetensors and from PyTorch's format, and the GPU's
+//! logits agree with the CPU's. Needs a ROCm GPU; built only with the `rocm` feature.
 #![cfg(feature = "rocm")]
 
 use std::error::Error as _;
@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use homura::nn::Module;
 use homura::{DType, Device, Tensor};
-use homura_models::hub::Repo;
+use homura_models::hub::{Repo, WeightFormat};
 use homura_models::pretrained::{FromPretrained, LoadedModel, PretrainedError, PretrainedOptions};
 use homura_models::resnet::ResNetForImageClassification;
 
@@ -149,6 +149,36 @@ fn models_load_onto_the_gpu() {
 
 /// Without a device, nothing moves; explicit `Device::Cpu` matches the default; `Device::Meta`
 /// drops the data like `Module::to`.
+/// PyTorch's format (`pytorch_model.bin`, read by `io::pt`) loads onto the GPU too: the
+/// repositories have both files and the default prefers safetensors (the device migration
+/// table's `pt::read` row, M4 step 12).
+#[test]
+fn pytorch_files_load_onto_the_gpu() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for repo in REPOS {
+        for dtype in [None, Some(DType::F16)] {
+            let mut options = PretrainedOptions::default()
+                .format(WeightFormat::PyTorch)
+                .device(GPU);
+            if let Some(dtype) = dtype {
+                options = options.dtype(dtype);
+            }
+            let loaded = load_with_info(repo, options);
+            assert_eq!(
+                loaded.report.weights.format,
+                WeightFormat::PyTorch,
+                "{repo}"
+            );
+            let reference = load(repo, PretrainedOptions::default());
+            match dtype {
+                Some(dtype) => reference.to((dtype, GPU)),
+                None => reference.to(GPU),
+            }
+            assert_same_model(&loaded.model, &reference, GPU, &format!("{repo} {dtype:?}"));
+        }
+    }
+}
+
 #[test]
 fn the_device_is_optional() {
     let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -9,122 +9,19 @@
 //! measurements there).
 
 mod common;
+#[path = "common/m2.rs"]
+mod m2;
 
 use std::io::Write;
 
 use common::{Case, Golden, assert_close_tol};
-use homura::nn::functional::{
-    CrossEntropyOptions, MaxPool2dOptions, cross_entropy, max_pool2d_with_indices,
-};
-use homura::nn::{
-    AdaptiveAvgPool2d, BatchNorm2d, Conv2d, Flatten, Linear, MaxPool2d, Module, Parameter, Relu,
-    Sequential, StateDict,
-};
-use homura::optim::{AdamOptions, AdamW, Optimizer, ParamGroup, Sgd, TypedOptimizer};
+use homura::nn::functional::{CrossEntropyOptions, cross_entropy};
+use homura::nn::{Module, Sequential};
 use homura::{DType, Tensor};
-
-const STEPS: usize = 10;
-const KEYS: [&str; 8] = [
-    "0.weight", "0.bias", "1.weight", "1.bias", "4.weight", "4.bias", "7.weight", "7.bias",
-];
-const BUFFERS: [&str; 3] = ["1.running_mean", "1.running_var", "1.num_batches_tracked"];
-/// The parameters of AdamW's first group, with weight decay; the others are in the second.
-const WEIGHTS: [&str; 3] = ["0.weight", "4.weight", "7.weight"];
-/// The bias of the first convolution doesn't require grad: the batch norm after it subtracts the
-/// mean of each channel, so its gradient is zero and its computed value rounding noise (see
-/// `gen_m2_cnn_training.py`). The optimizers hold it and skip it.
-const FROZEN: &str = "0.bias";
-
-/// The model of the golden file, PyTorch's `cnn` of `gen_m2_cnn_training.py`.
-fn cnn() -> Sequential {
-    Sequential::new()
-        .append(Conv2d::new(3, 8, 3).padding(1))
-        .append(BatchNorm2d::new(8))
-        .append(Relu)
-        .append(MaxPool2d::new(2))
-        .append(Conv2d::new(8, 16, 3).padding(1))
-        .append(AdaptiveAvgPool2d::new(1))
-        .append(Flatten::default())
-        .append(Linear::new(16, 4))
-}
-
-/// The output of `model` for `x`, layer by layer like `Sequential::forward`, with the batch
-/// norm output and the indices of the max pooling of the ReLU output.
-fn forward(model: &Sequential, x: &Tensor) -> (Tensor, Tensor, Tensor) {
-    let (mut h, mut pre, mut indices) = (x.clone(), None, None);
-    for (i, layer) in model.iter().enumerate() {
-        h = layer.forward(&h);
-        match i {
-            1 => pre = Some(h.clone()),
-            2 => indices = Some(max_pool2d_with_indices(&h, MaxPool2dOptions::new([2, 2])).1),
-            _ => {}
-        }
-    }
-    (h, pre.unwrap(), indices.unwrap())
-}
-
-/// The optimizer of a case, driven through `dyn Optimizer`, with its state read through the
-/// concrete type.
-trait CaseOptimizer: Optimizer {
-    /// The state tensors of `p`, by PyTorch's names.
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)>;
-}
-
-impl CaseOptimizer for Sgd {
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)> {
-        Sgd::state(self, p)
-            .map(|s| vec![("momentum_buffer", s.momentum_buffer().clone())])
-            .unwrap_or_default()
-    }
-}
-
-impl CaseOptimizer for AdamW {
-    fn state(&self, p: &Parameter) -> Vec<(&'static str, Tensor)> {
-        AdamW::state(self, p)
-            .map(|s| {
-                assert!(s.max_exp_avg_sq().is_none());
-                vec![
-                    ("step", s.step().clone()),
-                    ("exp_avg", s.exp_avg().clone()),
-                    ("exp_avg_sq", s.exp_avg_sq().clone()),
-                ]
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// The optimizer of a case, with its options from the file.
-fn optimizer(kind: &str, case: &Case, params: &[(String, Parameter)]) -> Box<dyn CaseOptimizer> {
-    let opt = |name: &str| case.input(&format!("opt.{name}")).item::<f64>();
-    let all = || params.iter().map(|(_, p)| p.clone());
-    match kind {
-        "sgd" => Box::new(
-            Sgd::new(all(), opt("lr"))
-                .momentum(opt("momentum"))
-                .weight_decay(opt("weight_decay")),
-        ),
-        "adamw" => {
-            let (weights, others): (Vec<_>, Vec<_>) = params
-                .iter()
-                .partition(|(k, _)| WEIGHTS.contains(&k.as_str()));
-            let parameters = |group: Vec<&(String, Parameter)>| {
-                group
-                    .into_iter()
-                    .map(|(_, p)| p.clone())
-                    .collect::<Vec<_>>()
-            };
-            let mut o =
-                AdamW::new(parameters(weights), opt("lr")).weight_decay(opt("weight_decay"));
-            let options = AdamOptions {
-                weight_decay: opt("other_weight_decay"),
-                ..*o.defaults()
-            };
-            o.add_param_group(ParamGroup::new(parameters(others), options));
-            Box::new(o)
-        }
-        _ => unreachable!("{kind}"),
-    }
-}
+use m2::{
+    CNN_BUFFERS as BUFFERS, CNN_FROZEN as FROZEN, CNN_KEYS as KEYS, STEPS, cnn,
+    cnn_forward as forward, cnn_initial_state as initial_state, cnn_optimizer as optimizer,
+};
 
 /// `(rtol, atol)` of the comparisons: an element may differ by `rtol·|expected| + atol·m`, where
 /// `m` is the largest magnitude of the expected tensor (gradients and optimizer states have
@@ -180,22 +77,6 @@ fn log_measurement(case: &str, tensor: &str, actual: &Tensor, expected: &Tensor,
         abs / m
     )
     .unwrap();
-}
-
-/// The entries of the case `data` named `init.<key>`, rounded to `dtype` (the count stays I64).
-fn initial_state(data: &Case, dtype: DType) -> StateDict {
-    KEYS.iter()
-        .chain(&BUFFERS)
-        .map(|k| {
-            let t = data.input(&format!("init.{k}"));
-            let t = if t.is_floating_point() {
-                t.to(dtype)
-            } else {
-                t
-            };
-            (k.to_string(), t)
-        })
-        .collect()
 }
 
 #[test]

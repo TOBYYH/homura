@@ -6,11 +6,11 @@ it can get the best performance out of the hardware. All compute kernels are hom
 backends do not call vendor compute libraries such as hipBLASLt, rocBLAS or MIOpen. Performance work
 is ongoing and gives priority to the tensor shapes that are common in machine learning.
 
-The first GPU backend targets AMD ROCm. Backends for other hardware will be added once the ROCm
-backend is stable.
+The first GPU backend targets AMD ROCm (ROCm 10.2 or later, gfx1201 GPUs). Backends for other
+hardware will be added once the ROCm backend is stable.
 
-> This project is in early development: only the CPU reference backend and the meta device are
-> implemented so far. The API is not stable yet and it is not ready for real-world use.
+> This project is in early development. The API is not stable yet and it is not ready for
+> real-world use.
 
 ## Status
 
@@ -48,7 +48,7 @@ Implemented so far:
   batch norm statistics) at every step. Their state dicts are PyTorch's, so training resumes
   from a checkpoint written by either library.
 
-- The start of the ROCm backend, behind the `rocm` feature: building homura's ROCm layer,
+- The ROCm backend, behind the `rocm` feature: building homura's ROCm layer,
   querying devices (`Device::rocm_count`, `properties`, `mem_get_info`, `synchronize`) and
   device memory from a caching allocator (`memory_stats`, `reset_peak_memory_stats`,
   `empty_cache`, which the CPU reports too). Tensors move to and from a ROCm GPU with `to`
@@ -68,8 +68,9 @@ Implemented so far:
   (`PretrainedOptions::device`), and ROCm tensors, optimizers' state dicts included, save to
   `.pt` and safetensors files that any machine reads.
 
-Not available yet: most operations on GPUs (ROCm comes first), most neural network layers,
-autograd hooks, and in-place operations on views that require grad.
+Not available yet: GPUs other than AMD's gfx12, fused GPU kernels (every operation runs a
+kernel of its own), most neural network layers, autograd hooks, and in-place operations on views
+that require grad.
 
 ## Example
 
@@ -91,6 +92,31 @@ let [dy] = autograd::grad_array(&[&y], [&x], options).map(Option::unwrap);
 let [d2y] = autograd::grad_array(&[&dy.sum()], [&x], GradOptions::default()).map(Option::unwrap);
 assert_eq!(d2y.to_vec::<f32>(), [6.0, 12.0, 18.0]);
 ```
+
+## On a GPU
+
+With the `rocm` feature (see [Building with ROCm](#building-with-rocm)), the same code runs on an
+AMD GPU: create tensors there or move them with `to`, and move models with `Module::to`.
+
+```rust,no_run
+use homura::nn::{Linear, Module};
+use homura::{DType, Device};
+
+let gpu = Device::Rocm(0);
+let model = Linear::new(64, 10);
+model.to(gpu);
+let x = homura::randn_with([32, 64], gpu);
+let loss = model.forward(&x).relu().sum();
+loss.backward();
+assert_eq!(model.weight.grad().unwrap().device(), gpu);
+// Reading values waits for the GPU's queued work.
+println!("{}", loss.item::<f32>());
+// Half precision: matrix products run on WMMA instructions and accumulate in f32.
+let y = x.to(DType::F16).matmul(&homura::randn_with([64, 64], (DType::F16, gpu)));
+assert_eq!(y.device(), gpu);
+```
+
+The crate documentation lists how results on a GPU differ from PyTorch's.
 
 ## Models from Hugging Face
 
@@ -125,7 +151,8 @@ homura = { version = "0.4", features = ["rocm"] }
 # or, with the models: homura-models = { version = "0.4", features = ["rocm"] }
 ```
 
-Building it needs ROCm with `hipcc` (it is developed with ROCm 10.2). The build looks for ROCm at
+Building it needs ROCm 10.2 or later with `hipcc`; homura is developed and tested with ROCm 10.2,
+and later releases may raise the minimum (only in a minor version). The build looks for ROCm at
 `ROCM_PATH`, then `hipconfig --rocmpath`, `/opt/rocm` and `/usr`. The supported GPU is gfx1201
 (Radeon AI PRO R9700 and RX 9070 series); `HOMURA_OFFLOAD_ARCH` selects the architectures to
 compile for, `gfx1201` by default. `gfx1200` is accepted too, but has only been compiled for, not

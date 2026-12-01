@@ -104,7 +104,7 @@ fn gradient(f: &dyn Fn(&Tensor) -> Tensor, x: &Tensor, device: Device, seed: u64
     let v = values(y.dtype(), y.num_elements(), seed)
         .reshape(y.shape())
         .to(device);
-    autograd::grad(
+    let g = autograd::grad(
         &[&y],
         &[&x],
         GradOptions {
@@ -113,8 +113,10 @@ fn gradient(f: &dyn Fn(&Tensor) -> Tensor, x: &Tensor, device: Device, seed: u64
         },
     )
     .remove(0)
-    .expect("a gradient")
-    .to(Device::Cpu)
+    .expect("a gradient");
+    // The gradient of a GPU input is computed on the GPU, not moved there afterwards.
+    assert_eq!(g.device(), device, "the gradient's device");
+    g.to(Device::Cpu)
 }
 
 #[track_caller]
@@ -205,7 +207,7 @@ fn gradient_for(x: &Tensor, o: MaxPool2dOptions, v: &Tensor, device: Device) -> 
     let x = x.to(device).detach();
     x.requires_grad_(true);
     let y = F::max_pool2d(&x, o);
-    autograd::grad(
+    let g = autograd::grad(
         &[&y],
         &[&x],
         GradOptions {
@@ -214,8 +216,10 @@ fn gradient_for(x: &Tensor, o: MaxPool2dOptions, v: &Tensor, device: Device) -> 
         },
     )
     .remove(0)
-    .expect("a gradient")
-    .to(Device::Cpu)
+    .expect("a gradient");
+    // The gradient of a GPU input is computed on the GPU, not moved there afterwards.
+    assert_eq!(g.device(), device, "the gradient's device");
+    g.to(Device::Cpu)
 }
 
 /// Sums whose value depends on the order of the additions: an input picked by several windows

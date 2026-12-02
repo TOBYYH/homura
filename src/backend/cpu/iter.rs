@@ -1,5 +1,7 @@
 //! Strided iteration over several tensors of the same shape.
 
+use std::ops::Range;
+
 use crate::Strides;
 use crate::tensor::Layout;
 
@@ -66,6 +68,77 @@ impl<const N: usize> Plan<N> {
             recurse(&self.dims, base, &mut f);
         }
     }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        if self.empty {
+            0
+        } else {
+            self.dims.iter().map(|d| d.0).product()
+        }
+    }
+
+    /// Like [`for_each`](Plan::for_each), for the elements whose row-major positions are in
+    /// `range` (inside `0..self.len()`), in row-major order.
+    pub fn for_range(&self, base: [usize; N], range: Range<usize>, mut f: impl FnMut([usize; N])) {
+        debug_assert!(range.end <= self.len());
+        if range.is_empty() {
+            return;
+        }
+        let Some((&(inner, step), outer)) = self.dims.split_last() else {
+            // No dimensions: the one element.
+            f(base);
+            return;
+        };
+        // The coordinates of the first element, and the offsets of the start of its row.
+        let mut idx = vec![0; outer.len()];
+        let mut rest = range.start / inner;
+        let mut j = range.start % inner;
+        let mut row = base;
+        for (d, &(size, strides)) in outer.iter().enumerate().rev() {
+            idx[d] = rest % size;
+            rest /= size;
+            for k in 0..N {
+                row[k] += idx[d] * strides[k];
+            }
+        }
+        let mut left = range.len();
+        loop {
+            let end = inner.min(j + left);
+            let mut off = row;
+            for k in 0..N {
+                off[k] += j * step[k];
+            }
+            for _ in j..end {
+                f(off);
+                for k in 0..N {
+                    off[k] += step[k];
+                }
+            }
+            left -= end - j;
+            if left == 0 {
+                return;
+            }
+            j = 0;
+            // The next row.
+            let mut d = outer.len();
+            loop {
+                d -= 1;
+                let (size, strides) = outer[d];
+                idx[d] += 1;
+                for k in 0..N {
+                    row[k] += strides[k];
+                }
+                if idx[d] < size {
+                    break;
+                }
+                idx[d] = 0;
+                for k in 0..N {
+                    row[k] -= size * strides[k];
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -112,6 +185,30 @@ mod tests {
         assert_eq!(collect::<1>(&[2, 0], [&[1, 1]]).len(), 0);
         assert_eq!(collect::<1>(&[], [&[]]), vec![[0]]);
         assert_eq!(collect(&[3], [&[0]]), vec![[0], [0], [0]]);
+    }
+
+    #[test]
+    fn ranges_walk_the_elements_of_their_positions() {
+        let cases: [(&[usize], [&[usize]; 2]); 5] = [
+            (&[2, 3, 4], [&[12, 4, 1], &[1, 2, 6]]),
+            (&[5, 1, 7], [&[1, 9, 5], &[7, 7, 1]]),
+            (&[3, 4], [&[0, 1], &[4, 1]]),
+            (&[6], [&[2], &[3]]),
+            (&[], [&[], &[]]),
+        ];
+        for (shape, strides) in cases {
+            let plan = Plan::new(shape, strides);
+            let all = collect(shape, strides);
+            assert_eq!(plan.len(), all.len());
+            for start in 0..=all.len() {
+                for end in start..=all.len() {
+                    let mut got = vec![];
+                    plan.for_range([0; 2], start..end, |o| got.push(o));
+                    assert_eq!(got, all[start..end], "{shape:?} {start}..{end}");
+                }
+            }
+        }
+        assert_eq!(Plan::new(&[2, 0], [&[1, 1]]).len(), 0);
     }
 
     #[test]

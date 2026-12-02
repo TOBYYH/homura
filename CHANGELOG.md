@@ -128,8 +128,20 @@ All notable changes to this project are documented in this file. The format is b
 - homura-models: `PretrainedOptions::device` moves the loaded model to a device, converting the
   dtype on the way with one `Module::try_to` (the host copies are released when all tensors are
   on the device); `PretrainedError::OutOfMemory` reports a device that can't hold the model.
+- `homura::set_num_threads` and `homura::num_threads`: the number of threads CPU operations use,
+  by default the available parallelism or the `HOMURA_NUM_THREADS` environment variable.
 
 ### Changed
+
+- The CPU backend runs on several threads. Large operations (elementwise operations,
+  reductions along dimensions, softmax, matrix products, pooling, `gather`, `flip`, `triu` /
+  `tril` and the gradient of `unfold`) split their outputs between threads; every element is
+  computed as before, so results are the same bits for every number of threads. Sums over a whole
+  tensor, `index_add`, `scatter_add` and `index_put` run on the calling thread. Matrix products
+  are also several times faster on one thread (same results). Operations on different tensors no
+  longer wait for each other: a process-wide lock that serialized all CPU work is replaced by a
+  lock per storage, shared by readers, so concurrent threads, and copies to and from a GPU, only
+  wait for operations on the same memory.
 
 - Conversions to `f16` and `bf16` round through `f32`, as PyTorch does, on every host: a double
   or an integer is rounded to `f32` first. `half`'s `from_f64` was used before, which made

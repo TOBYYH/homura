@@ -251,19 +251,23 @@ fn a_failure_after_creation_destroys_the_context() {
 fn the_execution_lock_is_reentrant_per_device() {
     let value = exec(0, || exec(0, || 7));
     assert_eq!(value, 7);
-    // The CPU lock comes first in the lock order.
-    assert_eq!(crate::backend::cpu::exec(|| exec(0, || 8)), 8);
+    // CPU storages' locks come first in the lock order.
+    let cpu = crate::zeros([2]).data();
+    let access = [crate::backend::cpu::Access::Read(&cpu)];
+    assert_eq!(crate::backend::cpu::exec(&access, || exec(0, || 8)), 8);
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn taking_the_cpu_lock_inside_a_rocm_lock_is_a_lock_order_violation() {
-    let r = std::panic::catch_unwind(|| exec(0, || crate::backend::cpu::exec(|| ())));
+    let cpu = crate::zeros([2]).data();
+    let access = [crate::backend::cpu::Access::Write(&cpu)];
+    let r = std::panic::catch_unwind(|| exec(0, || crate::backend::cpu::exec(&access, || ())));
     let message = *r.unwrap_err().downcast::<String>().unwrap();
     assert!(message.contains("lock order violation"), "{message}");
     // Nothing stays held: both locks work afterwards.
     exec(0, || ());
-    crate::backend::cpu::exec(|| ());
+    crate::backend::cpu::exec(&access, || ());
 }
 
 /// The memory tests share rocm:0's allocator; they run one at a time so that each sees its own
@@ -539,12 +543,14 @@ fn injected_allocation_failures_reach_rocm() {
 }
 
 /// Allocating zeroes the memory inside the device's execution lock, which may already be held
-/// by this thread (reentrant), and after the CPU lock (the lock order).
+/// by this thread (reentrant), and after a CPU storage's lock (the lock order).
 #[test]
 fn allocation_follows_the_lock_order() {
     let _lock = memory_lock();
     let a = exec(0, || rocm_storage(512));
-    let b = crate::backend::cpu::exec(|| rocm_storage(512));
+    let cpu = crate::zeros([2]).data();
+    let access = [crate::backend::cpu::Access::Write(&cpu)];
+    let b = crate::backend::cpu::exec(&access, || rocm_storage(512));
     assert_eq!((read_back(&a), read_back(&b)), (vec![0; 512], vec![0; 512]));
 }
 

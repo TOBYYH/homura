@@ -21,6 +21,17 @@
 //! parameters, state dicts, loading and conversion of module trees; [`optim`] has optimizers that
 //! update the parameters.
 //!
+//! # CPU threads
+//!
+//! Large CPU operations split their outputs between [`num_threads`] threads (by default the
+//! available parallelism, or the `HOMURA_NUM_THREADS` environment variable; see
+//! [`set_num_threads`]). Every element is computed with the same operations in the same order
+//! whichever thread computes it, so results don't depend on the number of threads. Operations
+//! that can't be split that way, such as sums over a whole tensor and `index_add`, run on the
+//! calling thread. Operations on different tensors from several threads run at the same time;
+//! as in PyTorch, in-place operations on shared memory from several threads must be
+//! synchronized by the caller.
+//!
 //! # GPUs
 //!
 //! With the `rocm` feature, tensors live on AMD GPUs as [`Device::Rocm`] (`"rocm:0"`). Create
@@ -100,8 +111,8 @@ pub use autograd::{
     with_grad_enabled, with_no_grad,
 };
 pub use defaults::{
-    DeviceScope, default_device, default_dtype, device_scope, set_default_device,
-    set_default_dtype, with_device,
+    DeviceScope, default_device, default_dtype, device_scope, num_threads, set_default_device,
+    set_default_dtype, set_num_threads, with_device,
 };
 pub use device::{Device, DeviceProperties, MemInfo, MemoryStats};
 pub use dtype::{DType, Element, Scalar, can_cast, promote_types};

@@ -3,8 +3,8 @@
 use std::alloc::{self, Layout};
 use std::fs::File;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::Device;
 use crate::device::MemoryStats;
@@ -31,6 +31,9 @@ pub(crate) struct Storage {
     device: Device,
     /// Bumped by every in-place write; shared by all views of this storage.
     version: AtomicU64,
+    /// Held by CPU kernels while they access the memory: shared by those that only read it,
+    /// exclusive for those that write it (see `cpu::exec`).
+    exec_lock: RwLock<()>,
 }
 
 #[derive(Debug)]
@@ -58,7 +61,8 @@ struct CpuBuffer {
 }
 
 // SAFETY: `CpuBuffer` owns its allocation. All reads and writes go through raw pointers inside
-// the CPU backend's global execution lock, so sharing it between threads can't race.
+// the CPU backend's execution lock of the storage (exclusive for writes, `cpu::exec`), so
+// sharing it between threads can't race.
 unsafe impl Send for CpuBuffer {}
 // SAFETY: see above.
 unsafe impl Sync for CpuBuffer {}
@@ -186,7 +190,7 @@ pub(crate) enum AllocError {
 /// and never reach the file.
 ///
 /// It is kept as an `MmapRaw`, which only hands out raw pointers: like `CpuBuffer`, the bytes are
-/// read and written through pointers inside the CPU backend's execution lock or with exclusive
+/// read and written through pointers inside the storages' CPU execution locks or with exclusive
 /// access (`Storage::cpu_bytes_mut`), never through a shared Rust reference to the whole mapping.
 #[derive(Debug)]
 pub(crate) struct FileMap(memmap2::MmapRaw);
@@ -266,6 +270,7 @@ impl Storage {
             buffer,
             device,
             version: AtomicU64::new(0),
+            exec_lock: RwLock::new(()),
         })
     }
 
@@ -310,6 +315,7 @@ impl Storage {
             },
             device: Device::Cpu,
             version: AtomicU64::new(0),
+            exec_lock: RwLock::new(()),
         }
     }
 
@@ -385,6 +391,11 @@ impl Storage {
         // one has `nbytes` bytes of the file there, inside the mapping and covered by no other
         // storage (see `mapped`). `&mut self` rules out any other access while the slice lives.
         unsafe { std::slice::from_raw_parts_mut(ptr, self.nbytes()) }
+    }
+
+    /// The lock that CPU kernels hold while they access this storage (see `cpu::exec`).
+    pub fn exec_lock(&self) -> &RwLock<()> {
+        &self.exec_lock
     }
 
     pub fn version(&self) -> u64 {

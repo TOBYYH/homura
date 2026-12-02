@@ -1,4 +1,5 @@
-//! Default dtype and device for newly created tensors.
+//! Default dtype and device for newly created tensors, and the number of threads of the CPU
+//! backend.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -96,4 +97,32 @@ impl Drop for DeviceScope {
     fn drop(&mut self) {
         DEVICE_SCOPE.with(|s| s.set(self.previous));
     }
+}
+
+/// The number of threads that CPU operations use.
+///
+/// It starts as the `HOMURA_NUM_THREADS` environment variable when that is a positive integer
+/// (read when it is first needed), otherwise as [`std::thread::available_parallelism`]. Large CPU
+/// operations split their outputs between this many threads; small ones run on the calling
+/// thread. Results don't depend on it: every element is computed the same way, whichever
+/// thread computes it.
+///
+/// ```
+/// assert!(homura::num_threads() >= 1);
+/// ```
+#[track_caller]
+pub fn num_threads() -> usize {
+    crate::backend::cpu::num_threads()
+}
+
+/// Sets the number of threads that CPU operations use from now on, for the whole process (see
+/// [`num_threads`]); `1` runs every operation on its calling thread.
+///
+/// # Panics
+///
+/// Panics if `n` is zero.
+#[track_caller]
+pub fn set_num_threads(n: usize) {
+    assert!(n > 0, "set_num_threads expects a positive integer, got {n}");
+    crate::backend::cpu::set_num_threads(n);
 }

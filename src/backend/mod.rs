@@ -77,12 +77,17 @@ macro_rules! dispatch_rocm_only {
     }};
 }
 
-/// Runs `f` while holding the execution lock of `device` (see `cpu::exec`), so that writes and
+/// Runs `f`, which writes `dst` from `src`, while holding the execution locks it needs: on the
+/// CPU those of both storages (see `cpu::exec`), on a ROCm device the device's. Writes and
 /// version bumps in `f` are atomic. Meta tensors have no data and need no lock.
 #[track_caller]
-pub(crate) fn exec<R>(device: Device, f: impl FnOnce() -> R) -> R {
-    match device {
-        Device::Cpu => cpu::exec(f),
+pub(crate) fn exec<R>(dst: &TensorData, src: Option<&TensorData>, f: impl FnOnce() -> R) -> R {
+    match dst.device() {
+        Device::Cpu => {
+            let mut access = vec![cpu::Access::Write(dst)];
+            access.extend(src.map(cpu::Access::Read));
+            cpu::exec(&access, f)
+        }
         #[cfg(feature = "rocm")]
         Device::Rocm(i) => rocm::exec(i, f),
         #[cfg(not(feature = "rocm"))]

@@ -1,5 +1,7 @@
 //! Kernels that don't fit the elementwise or reduction patterns.
 
+use super::Access::{Read, Write};
+use super::parallel::for_ranges;
 use super::{
     Float, FloatElement, Plan, base, copy, dispatch_all, dispatch_float, exec, read_host,
     write_host,
@@ -33,8 +35,9 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
     dispatch_float!(src.dtype, T => {
         let (ps, po) = (base::<T>(src), base::<T>(out));
         let outer = Plan::new(&ks.shape, [&ko.strides, &ks.strides]);
-        exec(|| {
-            outer.for_each([ko.offset, ks.offset], |[o, i]| {
+        // Each line along `dim` is computed by one thread. `out` doesn't overlap `src`.
+        exec(&[Write(out), Read(src)], || for_ranges(outer.len(), 3usize.saturating_mul(n), |r| {
+            outer.for_range([ko.offset, ks.offset], r, |[o, i]| {
                 // SAFETY: `k < n` stays inside both layouts.
                 let x = |k: usize| unsafe { *ps.add(i + k * si) }.to_f64();
                 let max = (0..n).map(x).fold(f64::NEG_INFINITY, |m, v| if v > m { v } else { m });
@@ -46,7 +49,7 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
                     unsafe { *po.add(o + k * so) = <T as Sealed>::from_f64(v) };
                 }
             })
-        });
+        }));
     })
 }
 
@@ -230,7 +233,7 @@ fn add_at(out: &TensorData, src: &TensorData, pairs: impl Fn(&mut dyn FnMut(usiz
     let first = out.layout.offset;
     dispatch_all!(out.dtype, T => {
         let (po, ps) = (base::<T>(out), base::<T>(src));
-        exec(|| {
+        exec(&[Write(out), Read(src)], || {
             // SAFETY: `out` is contiguous, so its `n` elements start at `first`, and nothing else
             // refers to them: `out` is new and shares no memory with `src`.
             let elements = unsafe { std::slice::from_raw_parts_mut(po.add(first), n) };
@@ -328,16 +331,18 @@ pub(crate) fn gather(out: &TensorData, src: &TensorData, dim: usize, index: &Ten
     walk[dim] = 0;
     dispatch_all!(src.dtype, T => {
         let (po, ps) = (base::<T>(out), base::<T>(src));
-        exec(|| {
-            let mut values = index.iter();
-            Plan::new(&lo.shape, [&lo.strides, &walk]).for_each([lo.offset, ls.offset], |[o, s]| {
+        let plan = Plan::new(&lo.shape, [&lo.strides, &walk]);
+        exec(&[Write(out), Read(src)], || for_ranges(plan.len(), 1, |r| {
+            // The index values of the positions in `r`, in order.
+            let mut values = index[r.clone()].iter();
+            plan.for_range([lo.offset, ls.offset], r, |[o, s]| {
                 let j = values.next().expect("one value per position");
-                // SAFETY: `o` is inside `out`. The index has no more positions than `src` in
-                // every dimension but `dim`, and `j` is in range along `dim`, so the offset is
-                // inside `src`.
+                // SAFETY: `o` is inside `out`, which is contiguous. The index has no more
+                // positions than `src` in every dimension but `dim`, and `j` is in range along
+                // `dim`, so the offset is inside `src`.
                 unsafe { *po.add(o) = *ps.add(s + j * ls.strides[dim]) };
             });
-        });
+        }));
     });
 }
 
@@ -353,29 +358,41 @@ pub(crate) fn triangle(out: &TensorData, src: &TensorData, diagonal: i64, upper:
         return;
     }
     let (rows, cols) = (ls.shape[nd - 2], ls.shape[nd - 1]);
-    let batch = Shape::new(&ls.shape[..nd - 2]);
-    let (bs, bo) = (
-        Strides::new(&ls.strides[..nd - 2]),
-        Strides::new(&lo.strides[..nd - 2]),
+    let outer_shape = Shape::new(&ls.shape[..nd - 1]);
+    let (os, oo) = (
+        Strides::new(&ls.strides[..nd - 1]),
+        Strides::new(&lo.strides[..nd - 1]),
     );
-    let (rs, cs) = (ls.strides[nd - 2], ls.strides[nd - 1]);
-    let (ro, co) = (lo.strides[nd - 2], lo.strides[nd - 1]);
+    let (cs, co) = (ls.strides[nd - 1], lo.strides[nd - 1]);
     dispatch_all!(src.dtype, T => {
         let (ps, po) = (base::<T>(src), base::<T>(out));
-        exec(|| {
-            Plan::new(&batch, [&bo, &bs]).for_each([lo.offset, ls.offset], |[o, i]| {
-                for r in 0..rows {
+        let plan = Plan::new(&outer_shape, [&oo, &os]);
+        // Each row of each matrix is copied by one thread; `out` is new or the same view as `src`.
+        let cost = if lo.may_overlap_internally() { 0 } else { cols };
+        exec(&[Write(out), Read(src)], || {
+            let compute = |range: std::ops::Range<usize>| {
+                let mut r = range.start % rows;
+                plan.for_range([lo.offset, ls.offset], range, |[o, i]| {
                     for c in 0..cols {
                         let d = c as i64 - r as i64;
                         let keep = if upper { d >= diagonal } else { d <= diagonal };
                         // SAFETY: `r < rows` and `c < cols` stay inside both layouts.
                         unsafe {
-                            *po.add(o + r * ro + c * co) =
-                                if keep { *ps.add(i + r * rs + c * cs) } else { T::default() };
+                            *po.add(o + c * co) =
+                                if keep { *ps.add(i + c * cs) } else { T::default() };
                         }
                     }
-                }
-            })
+                    r += 1;
+                    if r == rows {
+                        r = 0;
+                    }
+                });
+            };
+            if cost == 0 {
+                compute(0..plan.len());
+            } else {
+                for_ranges(plan.len(), cost, compute);
+            }
         });
     })
 }
@@ -388,9 +405,15 @@ pub(crate) fn flip(out: &TensorData, src: &TensorData, mask: &[bool]) {
     let nd = l.shape.len();
     dispatch_all!(src.dtype, T => {
         let (ps, po) = (base::<T>(src), base::<T>(out));
-        exec(|| {
+        exec(&[Write(out), Read(src)], || for_ranges(numel, 1, |range| {
+            // The coordinates of the first position of the range.
             let mut idx = vec![0usize; nd];
-            for linear in 0..numel {
+            let mut rest = range.start;
+            for d in (0..nd).rev() {
+                idx[d] = rest % l.shape[d];
+                rest /= l.shape[d];
+            }
+            for linear in range {
                 let mut off = l.offset;
                 for d in 0..nd {
                     let i = if mask[d] { l.shape[d] - 1 - idx[d] } else { idx[d] };
@@ -406,7 +429,7 @@ pub(crate) fn flip(out: &TensorData, src: &TensorData, mask: &[bool]) {
                     idx[d] = 0;
                 }
             }
-        });
+        }));
     });
 }
 
@@ -448,9 +471,13 @@ pub(crate) fn unfold_backward(
     let (ko, kg) = (lo.select(dim, 0), lg.select(last, 0).select(dim, 0));
     dispatch_float!(out.dtype, T => {
         let (po, pg) = (base::<T>(out), base::<T>(grad));
-        exec(|| {
-            Plan::new(&ko.shape, [&ko.strides, &kg.strides]).for_each(
+        let plan = Plan::new(&ko.shape, [&ko.strides, &kg.strides]);
+        // Each line along `dim` is written by one thread; `out` is new.
+        let cost = n.saturating_mul(size / step.max(1) + 1);
+        exec(&[Write(out), Read(grad)], || for_ranges(plan.len(), cost, |r| {
+            plan.for_range(
                 [ko.offset, kg.offset],
+                r,
                 |[o, g]| {
                     // SAFETY: `w < windows` and `j < size` stay inside `grad`.
                     let read = |w: usize, j: usize| unsafe { *pg.add(g + w * gd + j * gl) };
@@ -474,6 +501,6 @@ pub(crate) fn unfold_backward(
                     }
                 },
             )
-        });
+        }));
     });
 }

@@ -2,6 +2,7 @@
 
 use std::ops::{Add, Mul};
 
+use super::Access::{Read, Write};
 use super::num::{Float, FloatElement};
 use super::{base, dispatch_float, dispatch_int, exec, walk_strides};
 use crate::Element;
@@ -153,7 +154,7 @@ impl<T: Element> Steps<T> for IntSteps<T> {
     }
 }
 
-fn mm<T: Element, S: Steps<T>>(out: &TensorData, g: &Gemm, steps: &S) {
+fn mm<T: Element, S: Steps<T> + Sync>(out: &TensorData, g: &Gemm, steps: &S) {
     let (a, b) = (g.a, g.b);
     let (la, lb, lo) = (&a.layout, &b.layout, &out.layout);
     let (batch, m, k) = (la.shape[0], la.shape[1], la.shape[2]);
@@ -177,15 +178,46 @@ fn mm<T: Element, S: Steps<T>>(out: &TensorData, g: &Gemm, steps: &S) {
     // With `k == 0` (or no batches) the operands have no elements and any strides; the
     // products are zero.
     let (sa, sb, so) = (walk_strides(la), walk_strides(lb), &lo.strides);
-    let mut row = vec![S::ZERO; n];
-    let mut sums = vec![S::ZERO; if g.sum_batches { n } else { 0 }];
-    exec(|| {
-        for ob in 0..out_batches {
-            let batches = if g.sum_batches { 0..batch } else { ob..ob + 1 };
-            let o0 = lo.offset + ob * so[0];
-            for i in 0..m {
+    let per_output = if g.sum_batches { batch } else { 1 };
+    // The output is split between threads into pieces of rows, `(output batch, i)` in row-major
+    // order, each cut into blocks of columns when there are few rows. Each output element is
+    // computed by one thread, in the order of a single thread.
+    let rows = out_batches * m;
+    let threads = super::parallel::num_threads();
+    let target = threads.saturating_mul(4);
+    let blocks = if rows >= target {
+        1
+    } else {
+        target.div_ceil(rows).min(n.div_ceil(64))
+    };
+    let width = n.div_ceil(blocks.max(1));
+    let blocks = n.div_ceil(width);
+    let cost = width.saturating_mul(k).saturating_mul(per_output);
+    let cost = if lo.may_overlap_internally() { 0 } else { cost };
+    let mut access = vec![Write(out), Read(a), Read(b)];
+    access.extend(
+        g.scale
+            .as_ref()
+            .filter(|_| steps.reads_input())
+            .map(|s| Read(s.input)),
+    );
+    exec(&access, || {
+        let compute = |range: std::ops::Range<usize>| {
+            let mut row = vec![S::ZERO; width];
+            let mut sums = vec![S::ZERO; if g.sum_batches { width } else { 0 }];
+            for piece in range {
+                let (r, block) = (piece / blocks, piece % blocks);
+                let (ob, i) = (r / m, r % m);
+                let j0 = block * width;
+                let cols = width.min(n - j0);
+                let (row, sums) = (
+                    &mut row[..cols],
+                    &mut sums[..if g.sum_batches { cols } else { 0 }],
+                );
+                let batches = if g.sum_batches { 0..batch } else { ob..ob + 1 };
+                let o0 = lo.offset + ob * so[0];
                 sums.fill(S::ZERO);
-                for bi in batches.clone() {
+                for bi in batches {
                     let a0 = la.offset + bi * sa[0];
                     let b0 = lb.offset + bi * sb[0];
                     row.fill(S::ZERO);
@@ -193,32 +225,58 @@ fn mm<T: Element, S: Steps<T>>(out: &TensorData, g: &Gemm, steps: &S) {
                         // SAFETY: `bi < batch`, `i < m`, `kk < k` and `j < n` stay inside the
                         // layouts.
                         let x = unsafe { *pa.add(a0 + i * sa[1] + kk * sa[2]) };
-                        let brow = b0 + kk * sb[1];
-                        for (j, acc) in row.iter_mut().enumerate() {
-                            // SAFETY: as above.
-                            *acc = steps.mul_add(*acc, x, unsafe { *pb.add(brow + j * sb[2]) });
-                        }
+                        // SAFETY: as above.
+                        let brow = unsafe { pb.add(b0 + kk * sb[1] + j0 * sb[2]) };
+                        // SAFETY: the `cols` elements from `brow` every `sb[2]` are in `b`.
+                        unsafe { accumulate(steps, row, x, brow, sb[2]) };
                     }
                     if g.sum_batches {
-                        for (sum, &acc) in sums.iter_mut().zip(&row) {
+                        for (sum, &acc) in sums.iter_mut().zip(row.iter()) {
                             *sum = steps.add_batch(*sum, steps.round(acc));
                         }
                     }
                 }
-                let products = if g.sum_batches { &sums } else { &row };
-                for (j, &acc) in products.iter().enumerate() {
+                let products: &[S::Acc] = if g.sum_batches { sums } else { row };
+                for (j, &acc) in (j0..).zip(products) {
                     let c = input.as_ref().map(|(pc, sc, off)| {
-                        // SAFETY: the input has the output's shape.
+                        // SAFETY: the input has the output's shape. It is the output itself or
+                        // doesn't overlap it, so this thread is the only one to access the
+                        // element.
                         unsafe { *pc.add(off + ob * sc[0] + i * sc[1] + j * sc[2]) }
                     });
-                    // SAFETY: as above.
+                    // SAFETY: as above; the output element belongs to this thread's piece.
                     unsafe {
                         *po.add(o0 + i * so[1] + j * so[2]) = steps.write(steps.round(acc), c)
                     };
                 }
             }
+        };
+        let pieces = rows * blocks;
+        if cost == 0 {
+            compute(0..pieces);
+        } else {
+            super::parallel::for_ranges(pieces, cost, compute);
         }
     });
+}
+
+/// `row[j] = mul_add(row[j], x, b[j * stride])` for every `j`.
+///
+/// # Safety
+///
+/// `b` must point to `row.len()` elements, `stride` apart.
+#[inline(always)]
+unsafe fn accumulate<T: Element, S: Steps<T>>(
+    steps: &S,
+    row: &mut [S::Acc],
+    x: T,
+    b: *const T,
+    stride: usize,
+) {
+    for (j, acc) in row.iter_mut().enumerate() {
+        // SAFETY: the caller's obligation.
+        *acc = steps.mul_add(*acc, x, unsafe { *b.add(j * stride) });
+    }
 }
 
 /// `out = beta * input + alpha * outer(v1, v2)` with the steps of [`Outer`]: `out` is `[n, m]`,
@@ -362,7 +420,7 @@ impl OuterSteps<bool> for BoolOuter {
     }
 }
 
-fn outer<T: Element, S: OuterSteps<T>>(out: &TensorData, o: &Outer, steps: &S) {
+fn outer<T: Element, S: OuterSteps<T> + Sync>(out: &TensorData, o: &Outer, steps: &S) {
     let (l1, l2, lo) = (&o.v1.layout, &o.v2.layout, &out.layout);
     let (n, m) = (l1.shape[0], l2.shape[0]);
     assert_eq!(lo.shape, [n, m]);
@@ -379,20 +437,33 @@ fn outer<T: Element, S: OuterSteps<T>>(out: &TensorData, o: &Outer, steps: &S) {
     });
     let (p1, p2, po) = (base::<T>(o.v1), base::<T>(o.v2), base::<T>(out));
     let (s1, s2, so) = (l1.strides[0], l2.strides[0], &lo.strides);
-    exec(|| {
-        for i in 0..n {
-            // SAFETY: `i < n` and `j < m` stay inside the layouts, which have elements.
-            let a = steps.row(unsafe { *p1.add(l1.offset + i * s1) });
-            for j in 0..m {
-                // SAFETY: as above.
-                let y = unsafe { *p2.add(l2.offset + j * s2) };
-                let c = input.map(|(pc, sc, off)| {
-                    // SAFETY: the input has the output's shape.
-                    unsafe { *pc.add(off + i * sc[0] + j * sc[1]) }
-                });
-                // SAFETY: as above.
-                unsafe { *po.add(lo.offset + i * so[0] + j * so[1]) = steps.write(a, y, c) };
+    let cost = if lo.may_overlap_internally() { 0 } else { m };
+    let mut access = vec![Write(out), Read(o.v1), Read(o.v2)];
+    if steps.reads_input() {
+        access.push(Read(o.input));
+    }
+    exec(&access, || {
+        let compute = |range: std::ops::Range<usize>| {
+            for i in range {
+                // SAFETY: `i < n` and `j < m` stay inside the layouts, which have elements.
+                let a = steps.row(unsafe { *p1.add(l1.offset + i * s1) });
+                for j in 0..m {
+                    // SAFETY: as above.
+                    let y = unsafe { *p2.add(l2.offset + j * s2) };
+                    let c = input.map(|(pc, sc, off)| {
+                        // SAFETY: the input has the output's shape; as for `mm`, only this
+                        // thread accesses the element.
+                        unsafe { *pc.add(off + i * sc[0] + j * sc[1]) }
+                    });
+                    // SAFETY: as above.
+                    unsafe { *po.add(lo.offset + i * so[0] + j * so[1]) = steps.write(a, y, c) };
+                }
             }
+        };
+        if cost == 0 {
+            compute(0..n);
+        } else {
+            super::parallel::for_ranges(n, cost, compute);
         }
     });
 }

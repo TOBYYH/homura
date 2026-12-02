@@ -577,7 +577,7 @@ impl Tensor {
         );
         // The version changes in the same critical section as the data, and only if the data
         // was written.
-        backend::exec(dst.device(), || {
+        backend::exec(&dst, Some(&s), || {
             let r = backend::copy_unreported(&dst, &s);
             if r.is_ok() {
                 dst.storage.bump_version();
@@ -612,7 +612,7 @@ impl Tensor {
             dst.storage.bump_version();
             return Ok(());
         }
-        backend::exec(dst.device(), || {
+        backend::exec(&dst, None, || {
             let r = backend::fill_unreported(&dst, value);
             if r.is_ok() {
                 dst.storage.bump_version();

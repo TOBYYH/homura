@@ -3,7 +3,8 @@
 //! Locks are taken in this order, never against it:
 //!
 //! 1. the random number generator's state (`ops::random`);
-//! 2. the CPU execution lock (`cpu::exec`);
+//! 2. the execution locks of CPU storages (`cpu::exec`), several at a time in the order of
+//!    their addresses;
 //! 3. one ROCm device's execution lock (`rocm::exec`), never two at a time: copies between ROCm
 //!    devices go through host memory, holding one device's lock and then the other's;
 //! 4. allocator locks: nothing but the memory counters is locked while holding one;
@@ -21,7 +22,8 @@ use std::cell::RefCell;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Rank {
     Generator,
-    CpuExec,
+    /// The execution lock of the CPU storage at this address.
+    CpuStorage(usize),
     #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
     RocmExec(u32),
     #[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
@@ -34,7 +36,7 @@ impl Rank {
     fn level(self) -> u8 {
         match self {
             Rank::Generator => 0,
-            Rank::CpuExec => 1,
+            Rank::CpuStorage(_) => 1,
             Rank::RocmExec(_) => 2,
             Rank::Allocator => 3,
             Rank::MemoryCounters => 4,
@@ -58,7 +60,12 @@ pub(crate) fn acquire(rank: Rank) -> Held {
     let _ = rank;
     #[cfg(debug_assertions)]
     HELD.with_borrow_mut(|held| {
-        if let Some(h) = held.iter().find(|h| h.level() >= rank.level()) {
+        let after = |h: &Rank| match (*h, rank) {
+            // CPU storages are taken in the order of their addresses.
+            (Rank::CpuStorage(a), Rank::CpuStorage(b)) => a >= b,
+            _ => h.level() >= rank.level(),
+        };
+        if let Some(h) = held.iter().find(|h| after(h)) {
             panic!(
                 "internal error: lock order violation: taking {rank:?} while holding {h:?} \
                  (held: {held:?})"
@@ -104,18 +111,21 @@ mod tests {
     #[test]
     fn locks_follow_the_order() {
         use Rank::*;
-        assert!(!violation(Generator, CpuExec));
-        assert!(!violation(CpuExec, RocmExec(0)));
+        assert!(!violation(Generator, CpuStorage(8)));
+        assert!(!violation(CpuStorage(8), CpuStorage(16)));
+        assert!(violation(CpuStorage(16), CpuStorage(8)));
+        assert!(violation(CpuStorage(8), CpuStorage(8)));
+        assert!(!violation(CpuStorage(8), RocmExec(0)));
         assert!(!violation(Generator, RocmExec(1)));
         assert!(!violation(RocmExec(0), Allocator));
-        assert!(violation(CpuExec, Generator));
-        assert!(violation(RocmExec(0), CpuExec));
+        assert!(violation(CpuStorage(8), Generator));
+        assert!(violation(RocmExec(0), CpuStorage(8)));
         assert!(violation(RocmExec(0), Generator));
         assert!(violation(RocmExec(0), RocmExec(1)));
         assert!(violation(Allocator, Allocator));
-        assert!(violation(Allocator, CpuExec));
+        assert!(violation(Allocator, CpuStorage(8)));
         assert!(!violation(Allocator, MemoryCounters));
-        assert!(!violation(CpuExec, MemoryCounters));
+        assert!(!violation(CpuStorage(8), MemoryCounters));
         assert!(violation(MemoryCounters, Allocator));
         assert!(violation(MemoryCounters, MemoryCounters));
         // A failed acquisition leaves nothing behind.

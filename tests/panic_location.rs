@@ -215,6 +215,7 @@ fn creation_and_random() {
     at!(homura::try_zeros_with([2], Device::Rocm(99)));
     at!(homura::try_ones_with([1usize << 62], DType::F64));
     at!(homura::try_full_with([2], 300, DType::U8));
+    at!(homura::set_num_threads(0));
     finish();
 }
 

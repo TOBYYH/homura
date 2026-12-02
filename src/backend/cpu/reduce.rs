@@ -1,5 +1,7 @@
 //! Reduction kernels.
 
+use super::Access::{Read, Write};
+use super::parallel::for_ranges;
 use super::{Plan, base, dispatch_all, dispatch_float, exec, walk_strides};
 use crate::dtype::sealed::Sealed;
 use crate::ops::ReduceOp;
@@ -40,13 +42,13 @@ impl Split {
 }
 
 /// Folds the reduced dimensions of `src` into each element of the contiguous tensor `out`.
-fn fold<S: Element, O: Element, A: Copy>(
+fn fold<S: Element, O: Element, A: Copy + Sync>(
     out: &TensorData,
     src: &TensorData,
     mask: &[bool],
     init: A,
-    step: impl Fn(A, S) -> A,
-    finish: impl Fn(A, usize) -> O,
+    step: impl Fn(A, S) -> A + Sync,
+    finish: impl Fn(A, usize) -> O + Sync,
 ) {
     let s = Split::new(&src.layout, mask);
     let count: usize = s.red_shape.iter().product();
@@ -59,15 +61,18 @@ fn fold<S: Element, O: Element, A: Copy>(
     let (po, ps) = (base::<O>(out), base::<S>(src));
     let outer = Plan::new(&s.kept_shape, [&out_strides, &s.kept_strides]);
     let inner = Plan::new(&s.red_shape, [&s.red_strides]);
-    exec(|| {
-        outer.for_each([out.layout.offset, src.layout.offset], |[o, i]| {
-            let mut acc = init;
-            inner.for_each([i], |[j]| {
-                // SAFETY: the source layout lies inside its storage.
-                acc = step(acc, unsafe { *ps.add(j) });
-            });
-            // SAFETY: `out` is contiguous with one element per kept position.
-            unsafe { *po.add(o) = finish(acc, count) };
+    // Each kept position is reduced by one thread, in the order of a single thread.
+    exec(&[Write(out), Read(src)], || {
+        for_ranges(outer.len(), count, |r| {
+            outer.for_range([out.layout.offset, src.layout.offset], r, |[o, i]| {
+                let mut acc = init;
+                inner.for_each([i], |[j]| {
+                    // SAFETY: the source layout lies inside its storage.
+                    acc = step(acc, unsafe { *ps.add(j) });
+                });
+                // SAFETY: `out` is contiguous with one element per kept position.
+                unsafe { *po.add(o) = finish(acc, count) };
+            })
         })
     });
 }
@@ -148,8 +153,8 @@ pub(crate) fn var(
         let outer = Plan::new(&s.kept_shape, [&out_strides, &s.kept_strides]);
         let inner = Plan::new(&s.red_shape, [&s.red_strides]);
         let divisor = (count as f64 - correction).max(0.0);
-        exec(|| {
-            outer.for_each([out.layout.offset, src.layout.offset], |[o, i]| {
+        exec(&[Write(out), Read(src)], || for_ranges(outer.len(), 2usize.saturating_mul(count), |r| {
+            outer.for_range([out.layout.offset, src.layout.offset], r, |[o, i]| {
                 let mut sum = 0.0;
                 // SAFETY: the source layout lies inside its storage.
                 inner.for_each([i], |[j]| sum += unsafe { *ps.add(j) }.to_f64());
@@ -165,7 +170,7 @@ pub(crate) fn var(
                 // SAFETY: `out` is contiguous with one element per kept position.
                 unsafe { *po.add(o) = <T as Sealed>::from_f64(if take_sqrt { v.sqrt() } else { v }) };
             })
-        });
+        }));
     })
 }
 
@@ -200,8 +205,10 @@ pub(crate) fn arg_reduce(
         let pi = base::<i64>(indices);
         let pv = values.map(base::<T>);
         let outer = Plan::new(&s.kept_shape, [&out_strides, &s.kept_strides]);
-        exec(|| {
-            outer.for_each([0, l.offset], |[o, i]| {
+        let mut access = vec![Write(indices), Read(src)];
+        access.extend(values.map(Write));
+        exec(&access, || for_ranges(outer.len(), n, |r| {
+            outer.for_range([0, l.offset], r, |[o, i]| {
                 let mut best: Option<T> = None;
                 let mut best_index = 0;
                 for k in 0..n {
@@ -220,7 +227,7 @@ pub(crate) fn arg_reduce(
                     }
                 }
             })
-        });
+        }));
     })
 }
 
@@ -298,17 +305,19 @@ pub(crate) fn exclusive_cumprod(out: &TensorData, src: &TensorData, dim: usize, 
         let (n, step, out_step) = (shape[dim], strides[dim], out_strides[dim]);
         let lines = Plan::new(&others(shape), [&others(&out_strides), &others(&strides)]);
         let (po, ps) = (base::<T>(out), base::<T>(src));
-        exec(|| {
-            lines.for_each([out.layout.offset, src.layout.offset], |[o, i]| {
-                let mut acc = T::ONE;
-                for k in 0..n {
-                    let k = if reverse { n - 1 - k } else { k };
-                    // SAFETY: `k < n` stays inside the line, which lies inside both layouts.
-                    unsafe {
-                        *po.add(o + k * out_step) = T::narrow(acc);
-                        acc = acc * (*ps.add(i + k * step)).widen();
+        exec(&[Write(out), Read(src)], || {
+            for_ranges(lines.len(), n, |r| {
+                lines.for_range([out.layout.offset, src.layout.offset], r, |[o, i]| {
+                    let mut acc = T::ONE;
+                    for k in 0..n {
+                        let k = if reverse { n - 1 - k } else { k };
+                        // SAFETY: `k < n` stays inside the line, which lies inside both layouts.
+                        unsafe {
+                            *po.add(o + k * out_step) = T::narrow(acc);
+                            acc = acc * (*ps.add(i + k * step)).widen();
+                        }
                     }
-                }
+                })
             })
         });
     }

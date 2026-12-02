@@ -282,7 +282,8 @@ pub(crate) fn try_fill(dst: &TensorData, value: Scalar) -> Result<(), Failure> {
 }
 
 /// Copies the contiguous CPU tensor `src` into the contiguous ROCm tensor `dst` of the same
-/// dtype and number of elements, holding the CPU's execution lock and then the device's.
+/// dtype and number of elements, holding the execution lock of the CPU storage and then the
+/// device's.
 #[track_caller]
 pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Failure> {
     assert!(src.layout.is_contiguous() && src.device() == Device::Cpu);
@@ -295,9 +296,9 @@ pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Fa
     }
     let (ptr, nbytes) = contiguous_bytes("upload", dst);
     let ctx: &Context = buffer("upload", dst).context();
-    crate::backend::cpu::exec(|| {
-        // SAFETY: `src` is contiguous with `nbytes` bytes from its offset, read inside the CPU
-        // lock.
+    crate::backend::cpu::exec(&[crate::backend::cpu::Access::Read(src)], || {
+        // SAFETY: `src` is contiguous with `nbytes` bytes from its offset, read inside its CPU
+        // execution lock.
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 src.storage
@@ -311,7 +312,8 @@ pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Fa
 }
 
 /// Copies the contiguous ROCm tensor `src` into the contiguous CPU tensor `dst` of the same
-/// dtype and number of elements, holding the CPU's execution lock and then the device's.
+/// dtype and number of elements, holding the execution lock of the CPU storage and then the
+/// device's.
 #[track_caller]
 pub(crate) fn download(dst: &TensorData, src: &TensorData) -> Result<(), super::Failure> {
     assert!(dst.layout.is_contiguous() && dst.device() == Device::Cpu);
@@ -324,9 +326,9 @@ pub(crate) fn download(dst: &TensorData, src: &TensorData) -> Result<(), super::
     }
     let (ptr, nbytes) = contiguous_bytes("download", src);
     let ctx: &Context = buffer("download", src).context();
-    crate::backend::cpu::exec(|| {
-        // SAFETY: `dst` is contiguous with `nbytes` bytes from its offset, written inside the CPU
-        // lock; nothing else holds a reference to them.
+    crate::backend::cpu::exec(&[crate::backend::cpu::Access::Write(dst)], || {
+        // SAFETY: `dst` is contiguous with `nbytes` bytes from its offset, written inside its CPU
+        // execution lock (exclusive); nothing else holds a reference to them.
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(
                 dst.storage

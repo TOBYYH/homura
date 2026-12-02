@@ -1,20 +1,26 @@
 //! The CPU reference backend.
 //!
-//! Kernels are simple and favour correctness over speed. Every kernel runs inside one global
-//! execution lock and accesses tensor memory through raw pointers, so a tensor may be both input
-//! and output of an operation (`x.add_(&x)`) without deadlocks or data races. Callers are
-//! responsible for passing layouts that lie inside their storage and, for in-place writes, for
-//! removing partial overlap between inputs and the output.
+//! Kernels are simple and favour correctness over speed. Each kernel holds the execution locks
+//! of the storages it accesses ([`exec`]): shared for those it only reads, exclusive for those it
+//! writes. It accesses their memory through raw pointers, so a tensor may be both input and
+//! output of an operation (`x.add_(&x)`) without deadlocks or data races, and kernels on other
+//! storages run at the same time. Callers are responsible for passing layouts that lie inside
+//! their storage and, for in-place writes, for removing partial overlap between inputs and the
+//! output.
 //!
-//! The lock makes each kernel atomic, not each operation: an in-place operation computes its
+//! Large kernels split their outputs between threads ([`parallel`]) without changing how any
+//! element is computed, so results don't depend on the number of threads.
+//!
+//! The locks make each kernel atomic, not each operation: an in-place operation computes its
 //! result and writes it back in separate kernels, so concurrent in-place operations on shared
 //! storage can lose updates. Like PyTorch, homura leaves synchronizing those to the caller.
 
-use std::cell::Cell;
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use crate::dtype::sealed::Sealed;
 use crate::ops::{BinaryOp, UnaryOp};
+use crate::storage::Storage;
 use crate::tensor::TensorData;
 use crate::{DType, Element, Scalar};
 
@@ -22,6 +28,7 @@ mod iter;
 mod linalg;
 mod misc;
 mod num;
+mod parallel;
 mod pool;
 mod reduce;
 
@@ -32,33 +39,92 @@ pub(crate) use misc::{
     out_of_range, scatter_add, softmax, triangle, unfold_backward,
 };
 pub(crate) use num::{Float, FloatElement, IntElement};
+pub(crate) use parallel::{num_threads, set_num_threads};
 pub(crate) use pool::{
     adaptive_avg_pool2d, adaptive_avg_pool2d_backward, max_pool2d, max_pool2d_backward,
 };
 pub(crate) use reduce::{arg_reduce, exclusive_cumprod, reduce, var};
 
-static EXEC: Mutex<()> = Mutex::new(());
+use Access::{Read, Write};
 
-thread_local! {
-    /// Whether this thread holds [`EXEC`].
-    static HOLDS_EXEC: Cell<bool> = const { Cell::new(false) };
+/// How a kernel accesses the memory of a tensor's storage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Access<'a> {
+    Read(&'a TensorData),
+    Write(&'a TensorData),
 }
 
-/// Runs `f` while holding the CPU execution lock. Reentrant: kernels called from `f` run inside
-/// the same critical section, which lets a write and its version bump happen atomically.
-pub(crate) fn exec<R>(f: impl FnOnce() -> R) -> R {
-    if HOLDS_EXEC.get() {
+thread_local! {
+    /// The addresses of the storages whose execution locks this thread holds, and whether it
+    /// holds them exclusively.
+    static HELD: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A held execution lock.
+enum Guard<'a> {
+    // The guards are only held, never read.
+    #[allow(dead_code)]
+    Read(RwLockReadGuard<'a, ()>),
+    #[allow(dead_code)]
+    Write(RwLockWriteGuard<'a, ()>),
+}
+
+/// Runs `f` while holding the execution locks of the storages in `access`: shared for those it
+/// only reads, exclusive for those it writes (or reads and writes). The locks are taken in the
+/// order of the storages' addresses, so kernels can't deadlock.
+///
+/// Reentrant: kernels called from `f` run inside the same critical section, which lets a write
+/// and its version bump happen atomically. Such a kernel may only access storages that the outer
+/// call holds, and write only those it holds exclusively; anything else is an internal error.
+pub(crate) fn exec<R>(access: &[Access], f: impl FnOnce() -> R) -> R {
+    let mut wanted: Vec<(&Storage, bool)> = access
+        .iter()
+        .map(|a| match *a {
+            Access::Read(t) => (&*t.storage, false),
+            Access::Write(t) => (&*t.storage, true),
+        })
+        .collect();
+    let address = |s: &Storage| s as *const Storage as usize;
+    wanted.sort_by_key(|&(s, write)| (address(s), !write));
+    // The first of each storage is the exclusive one if there is one.
+    wanted.dedup_by_key(|&mut (s, _)| address(s));
+    let nested = HELD.with_borrow(|held| {
+        if held.is_empty() {
+            return false;
+        }
+        for &(s, write) in &wanted {
+            let ok = held
+                .iter()
+                .any(|&(a, exclusive)| a == address(s) && (exclusive || !write));
+            assert!(
+                ok,
+                "internal error: a CPU kernel inside another one accesses a storage the outer \
+                 one doesn't hold for it"
+            );
+        }
+        true
+    });
+    if nested {
         return f();
     }
-    let _rank = super::locks::acquire(super::locks::Rank::CpuExec);
-    let _guard = EXEC.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guards = Vec::with_capacity(wanted.len());
+    for &(s, write) in &wanted {
+        let rank = super::locks::acquire(super::locks::Rank::CpuStorage(address(s)));
+        let lock = s.exec_lock();
+        let guard = if write {
+            Guard::Write(lock.write().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Guard::Read(lock.read().unwrap_or_else(|e| e.into_inner()))
+        };
+        guards.push((guard, rank));
+    }
     struct Release;
     impl Drop for Release {
         fn drop(&mut self) {
-            HOLDS_EXEC.set(false);
+            HELD.with_borrow_mut(Vec::clear);
         }
     }
-    HOLDS_EXEC.set(true);
+    HELD.with_borrow_mut(|held| held.extend(wanted.iter().map(|&(s, w)| (address(s), w))));
     let _release = Release;
     f()
 }
@@ -167,11 +233,69 @@ macro_rules! dispatch_int {
 
 pub(crate) use {dispatch_all, dispatch_float, dispatch_int};
 
+/// A pointer into a tensor's storage that the threads of a kernel share. Each element is written
+/// by one thread, and elements written by a kernel are not read by its other threads.
+struct Shared<T>(*mut T);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Shared<T> {}
+
+// SAFETY: kernels split their outputs between threads so that no element is accessed by two
+// threads when one of them writes it (see `Shared`).
+unsafe impl<T> Send for Shared<T> {}
+// SAFETY: as above.
+unsafe impl<T> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    /// The pointer `count` elements further.
+    ///
+    /// # Safety
+    ///
+    /// As for [`pointer::add`].
+    #[inline]
+    unsafe fn add(self, count: usize) -> *mut T {
+        // SAFETY: the caller's obligation.
+        unsafe { self.0.add(count) }
+    }
+}
+
 /// Typed pointer to the start of a tensor's storage.
 #[inline]
-fn base<T: Element>(d: &TensorData) -> *mut T {
+fn base<T: Element>(d: &TensorData) -> Shared<T> {
     assert_eq!(d.dtype, T::DTYPE, "kernel instantiated for the wrong dtype");
-    d.storage.cpu_ptr() as *mut T
+    Shared(d.storage.cpu_ptr() as *mut T)
+}
+
+/// Calls `f` with the offsets of every element of `shape` in the operands with these strides
+/// (the first operand being the output) from these bases, on several threads if the work is large
+/// (`cost` per element). The output must not overlap itself, and an input that shares memory
+/// with it must be the same view; then every element is read and written by one thread.
+#[inline]
+fn walk<const N: usize>(
+    out: &crate::tensor::Layout,
+    strides: [&[usize]; N],
+    bases: [usize; N],
+    cost: usize,
+    f: impl Fn([usize; N]) + Sync,
+) {
+    let plan = Plan::new(&out.shape, strides);
+    // An output that may overlap itself isn't split: two threads could write one element.
+    let cost = if out.may_overlap_internally() {
+        0
+    } else {
+        cost
+    };
+    let len = plan.len();
+    if cost == 0 {
+        plan.for_range(bases, 0..len, f);
+    } else {
+        parallel::for_ranges(len, cost, |r| plan.for_range(bases, r, &f));
+    }
 }
 
 fn check_shape(out: &TensorData, input: &TensorData) {
@@ -182,11 +306,11 @@ fn check_shape(out: &TensorData, input: &TensorData) {
 }
 
 /// `out[i] = f()` for every element of `out`.
-pub(crate) fn map0<O: Element>(out: &TensorData, mut f: impl FnMut() -> O) {
+pub(crate) fn map0<O: Element>(out: &TensorData, f: impl Fn() -> O + Sync) {
     let po = base::<O>(out);
     let l = &out.layout;
-    exec(|| {
-        Plan::new(&l.shape, [&l.strides]).for_each([l.offset], |[o]| {
+    exec(&[Write(out)], || {
+        walk(l, [&l.strides], [l.offset], 1, |[o]| {
             // SAFETY: the layout lies inside the storage, so every offset is in bounds.
             unsafe { *po.add(o) = f() };
         })
@@ -194,16 +318,23 @@ pub(crate) fn map0<O: Element>(out: &TensorData, mut f: impl FnMut() -> O) {
 }
 
 /// `out[i] = f(a[i])`. `a` must have the shape of `out`.
-pub(crate) fn map1<A: Element, O: Element>(out: &TensorData, a: &TensorData, f: impl Fn(A) -> O) {
+pub(crate) fn map1<A: Element, O: Element>(
+    out: &TensorData,
+    a: &TensorData,
+    f: impl Fn(A) -> O + Sync,
+) {
     check_shape(out, a);
     let (po, pa) = (base::<O>(out), base::<A>(a));
     let (lo, la) = (&out.layout, &a.layout);
-    exec(|| {
-        Plan::new(&lo.shape, [&lo.strides, &la.strides]).for_each(
+    exec(&[Write(out), Read(a)], || {
+        walk(
+            lo,
+            [&lo.strides, &la.strides],
             [lo.offset, la.offset],
+            1,
             |[o, i]| {
                 // SAFETY: both layouts lie inside their storage. `out` either doesn't overlap `a` or
-                // is the same view, so each element is read before it is written.
+                // is the same view, so each element is read before it is written, by one thread.
                 unsafe { *po.add(o) = f(*pa.add(i)) };
             },
         )
@@ -215,15 +346,18 @@ pub(crate) fn map2<A: Element, B: Element, O: Element>(
     out: &TensorData,
     a: &TensorData,
     b: &TensorData,
-    f: impl Fn(A, B) -> O,
+    f: impl Fn(A, B) -> O + Sync,
 ) {
     check_shape(out, a);
     check_shape(out, b);
     let (po, pa, pb) = (base::<O>(out), base::<A>(a), base::<B>(b));
     let (lo, la, lb) = (&out.layout, &a.layout, &b.layout);
-    exec(|| {
-        Plan::new(&lo.shape, [&lo.strides, &la.strides, &lb.strides]).for_each(
+    exec(&[Write(out), Read(a), Read(b)], || {
+        walk(
+            lo,
+            [&lo.strides, &la.strides, &lb.strides],
             [lo.offset, la.offset, lb.offset],
+            1,
             |[o, i, j]| {
                 // SAFETY: as in `map1`.
                 unsafe { *po.add(o) = f(*pa.add(i), *pb.add(j)) };
@@ -238,20 +372,19 @@ pub(crate) fn map3<A: Element, B: Element, C: Element, O: Element>(
     a: &TensorData,
     b: &TensorData,
     c: &TensorData,
-    f: impl Fn(A, B, C) -> O,
+    f: impl Fn(A, B, C) -> O + Sync,
 ) {
     check_shape(out, a);
     check_shape(out, b);
     check_shape(out, c);
     let (po, pa, pb, pc) = (base::<O>(out), base::<A>(a), base::<B>(b), base::<C>(c));
     let (lo, la, lb, lc) = (&out.layout, &a.layout, &b.layout, &c.layout);
-    exec(|| {
-        Plan::new(
-            &lo.shape,
+    exec(&[Write(out), Read(a), Read(b), Read(c)], || {
+        walk(
+            lo,
             [&lo.strides, &la.strides, &lb.strides, &lc.strides],
-        )
-        .for_each(
             [lo.offset, la.offset, lb.offset, lc.offset],
+            1,
             |[o, i, j, k]| {
                 // SAFETY: as in `map1`.
                 unsafe { *po.add(o) = f(*pa.add(i), *pb.add(j), *pc.add(k)) };
@@ -268,7 +401,7 @@ pub(crate) fn write_host<T: Element>(dst: &TensorData, values: &[T]) {
         return;
     }
     let p = base::<T>(dst);
-    exec(|| {
+    exec(&[Write(dst)], || {
         // SAFETY: `dst` is contiguous with `values.len()` elements starting at its offset.
         unsafe {
             std::ptr::copy_nonoverlapping(values.as_ptr(), p.add(dst.layout.offset), values.len())
@@ -286,7 +419,7 @@ pub(crate) fn read_bytes(src: &TensorData) -> Vec<u8> {
     }
     let p = src.storage.cpu_ptr();
     let mut out = vec![0u8; n];
-    exec(|| {
+    exec(&[Read(src)], || {
         // SAFETY: `src` is contiguous and covers `n` bytes from its offset.
         unsafe {
             std::ptr::copy_nonoverlapping(p.add(src.layout.offset * size), out.as_mut_ptr(), n)
@@ -301,7 +434,7 @@ pub(crate) fn read_host<T: Element>(src: &TensorData) -> Vec<T> {
     dispatch_all!(src.dtype, S => {
         let p = base::<S>(src);
         let l = &src.layout;
-        exec(|| {
+        exec(&[Read(src)], || {
             Plan::new(&l.shape, [&l.strides]).for_each([l.offset], |[i]| {
                 // SAFETY: the layout lies inside the storage.
                 out.push(unsafe { *p.add(i) }.to_element::<T>());
@@ -597,4 +730,106 @@ pub(crate) fn where_constant(out: &TensorData, cond: &TensorData, x: Branch, y: 
         }
     };
     where_(out, cond, &data(x), &data(y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn data() -> TensorData {
+        crate::zeros([4]).data()
+    }
+
+    fn access(t: &TensorData, write: bool) -> Access<'_> {
+        if write { Write(t) } else { Read(t) }
+    }
+
+    /// Whether kernels accessing `first` and `second` on two threads are inside their critical
+    /// sections at the same time: each signals when it is inside and waits a while for the other.
+    fn concurrent(first: (&TensorData, bool), second: (&TensorData, bool)) -> bool {
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let wait = Duration::from_millis(300);
+        std::thread::scope(|s| {
+            let other = s.spawn(move || {
+                exec(&[access(second.0, second.1)], || {
+                    tx2.send(()).unwrap();
+                    rx1.recv_timeout(wait).is_ok()
+                })
+            });
+            let mine = exec(&[access(first.0, first.1)], || {
+                let _ = tx1.send(());
+                rx2.recv_timeout(wait).is_ok()
+            });
+            let theirs = other.join().unwrap();
+            mine && theirs
+        })
+    }
+
+    #[test]
+    fn kernels_on_other_storages_and_readers_run_at_the_same_time() {
+        let (a, b) = (data(), data());
+        assert!(concurrent((&a, true), (&b, true)));
+        assert!(concurrent((&a, false), (&a, false)));
+        // Another view of the storage is the same storage.
+        let view = TensorData {
+            layout: a.layout.select(0, 1),
+            ..a.clone()
+        };
+        assert!(!concurrent((&a, true), (&view, false)));
+        assert!(!concurrent((&a, false), (&a, true)));
+        assert!(!concurrent((&a, true), (&a, true)));
+    }
+
+    #[test]
+    fn nested_kernels_use_the_outer_locks() {
+        let (a, b) = (data(), data());
+        assert_eq!(
+            exec(&[Write(&a), Read(&b)], || exec(&[Read(&a), Read(&b)], || 3)),
+            3
+        );
+        // A storage both read and written is held exclusively.
+        assert_eq!(exec(&[Read(&a), Write(&a)], || exec(&[Write(&a)], || 4)), 4);
+        let message = |f: &dyn Fn()| {
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+            *e.downcast::<&str>().unwrap()
+        };
+        let expected = "internal error: a CPU kernel inside another one accesses a storage the \
+                        outer one doesn't hold for it";
+        assert_eq!(
+            message(&|| exec(&[Read(&a)], || exec(&[Write(&a)], || ()))),
+            expected
+        );
+        assert_eq!(
+            message(&|| exec(&[Write(&a)], || exec(&[Read(&b)], || ()))),
+            expected
+        );
+        // Nothing stays held after a panic, and the locks still work.
+        assert!(HELD.with_borrow(Vec::is_empty));
+        assert!(concurrent((&a, true), (&b, true)));
+        assert_eq!(exec(&[Write(&a)], || 5), 5);
+    }
+
+    #[test]
+    fn kernels_taking_the_same_locks_in_any_order_do_not_deadlock() {
+        let (a, b) = (data(), data());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        for reverse in [false, true] {
+            let (a, b, start, tx) = (a.clone(), b.clone(), start.clone(), tx.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..20_000 {
+                    let (x, y) = if reverse { (&b, &a) } else { (&a, &b) };
+                    exec(&[Write(x), Read(y)], || std::hint::black_box(()));
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            rx.recv_timeout(Duration::from_secs(20)).expect("deadlock");
+        }
+    }
 }

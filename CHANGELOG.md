@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
 ### Added
 
 - The `rocm` feature (also on homura-models, forwarded to homura), off by default: builds
@@ -142,7 +144,6 @@ All notable changes to this project are documented in this file. The format is b
   longer wait for each other: a process-wide lock that serialized all CPU work is replaced by a
   lock per storage, shared by readers, so concurrent threads, and copies to and from a GPU, only
   wait for operations on the same memory.
-
 - Conversions to `f16` and `bf16` round through `f32`, as PyTorch does, on every host: a double
   or an integer is rounded to `f32` first. `half`'s `from_f64` was used before, which made
   `f64 -> f16` depend on the CPU (F16C) and rounded some ties differently from PyTorch for
@@ -641,7 +642,8 @@ All notable changes to this project are documented in this file. The format is b
   broadcasting, forward operators on the CPU reference backend, the meta device, random number
   generation and minimal safetensors reading and writing.
 
-[Unreleased]: https://github.com/TOBYYH/homura/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/TOBYYH/homura/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/TOBYYH/homura/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/TOBYYH/homura/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/TOBYYH/homura/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/TOBYYH/homura/compare/v0.1.1...v0.2.0

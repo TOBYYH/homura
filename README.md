@@ -147,8 +147,8 @@ The ROCm backend is behind the `rocm` feature, off by default:
 
 ```toml
 [dependencies]
-homura = { version = "0.4", features = ["rocm"] }
-# or, with the models: homura-models = { version = "0.4", features = ["rocm"] }
+homura = { version = "0.5", features = ["rocm"] }
+# or, with the models: homura-models = { version = "0.5", features = ["rocm"] }
 ```
 
 Building it needs ROCm 10.2 or later with `hipcc`; homura is developed and tested with ROCm 10.2,

@@ -111,6 +111,13 @@ __device__ __forceinline__ bool past_grid(unsigned nx, unsigned ny, unsigned nz,
 
 }  // namespace
 
+// Queues dst[b][i * dst_ld + j] = src[b * src_batch + i + j * src_ld] for b < batches, i < rows,
+// j < cols, with dst's batches dst_batch elements apart (csrc/copy.hip, the transposing copy;
+// elements of `size` bytes: 1, 2, 4 or 8).
+void launch_transpose_matrices(void *dst, const void *src, int size, int64_t batches, int64_t rows,
+                               int64_t cols, int64_t dst_batch, int64_t src_batch, int64_t dst_ld,
+                               int64_t src_ld, hipStream_t stream);
+
 // The S series (csrc/gemm_s.hip and csrc/gemm_s9.hip): F32 paths ported from rocm-exp's measured
 // programs.
 //
@@ -131,6 +138,15 @@ int64_t s9_workspace_slices(int32_t path, const hmr_gemm_desc &d);
 void s9_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream,
                void (*reduce_fallback)(const float *, const hmr_gemm_desc &, int64_t, int, int,
                                        int, hipStream_t));
+
+// The S9v2 code that writes scaled products back by vector operations, in a code object of its
+// own (csrc/gemm_s9_scaled.hip). s9_launch_scaled queues the instance of `path` for `d` if it has
+// one (false: it doesn't); s9_reduce_scaled sums the split-K slices of output batch `ob` into
+// `d.out`, n4 vectors of 4 elements (d.n % 4 == 0).
+bool s9_launch_scaled(int32_t path, dim3 grid, const hmr_gemm_desc &d, int64_t batch, int nbn,
+                      int nbm, int nz, hipStream_t stream);
+void s9_reduce_scaled(const float *parts, const hmr_gemm_desc &d, int64_t ob, size_t n4,
+                      int slices, unsigned blocks, hipStream_t stream);
 
 // The H series (csrc/gemm_h.hip): F16 and BF16 paths ported from rocm-exp's measured programs,
 // with the same four functions.

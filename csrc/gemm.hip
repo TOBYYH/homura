@@ -33,7 +33,7 @@ const char *const kPathNames[HMR_GEMM_PATHS] = {
     "h06ntw32",         "h06w1_narrow",     "h06tz_4a",           "h06fz_n256",
     "s09v2_pw_bxs_nn",  "s09v2_ph_bxs_nn",  "s09v2_pws4_bxs_nn",  "s09v2_pw_bxs_nt",
     "s09v2_ph_bxs_nt",  "s09v2_pws4_bxs_nt", "s09v2_p_b_tn",      "s09v2_ph_b_tn",
-    "s09v2_pws4_b_tn"};
+    "s09v2_pws4_b_tn",    "tt_a_nt",          "tt_b_tn"};
 
 constexpr int kTile = 64, kBk = 16, kSide = 16, kPer = kTile / kSide;
 constexpr int64_t kMaxGridYZ = 65535, kMaxGridX = 0x7FFFFFFF;
@@ -223,8 +223,8 @@ bool is_s(int32_t path) {
 
 bool is_h(int32_t path) { return path >= HMR_GEMM_H04A && path <= HMR_GEMM_H06FZ_N256; }
 
-// Why `path` doesn't take `d` (empty: it does).
-std::string refusal(int32_t path, const hmr_gemm_desc &d) {
+// Why `path`, the generic path or a kernel's, doesn't take `d` (empty: it does).
+std::string kernel_refusal(int32_t path, const hmr_gemm_desc &d) {
     if (path == HMR_GEMM_GENERIC) {
         if (ceil_div(d.n, kTile) > kMaxGridX) return "more columns than its grid holds";
         return "";
@@ -234,19 +234,147 @@ std::string refusal(int32_t path, const hmr_gemm_desc &d) {
     return "unknown path " + std::to_string(path);
 }
 
-// The path the rules choose: the measured preference if it takes `d`, else the generic path.
-int32_t choose(const hmr_gemm_desc &d) {
+// The path to try when `path`, which the rules prefer, refuses a description: the any-shape
+// kernel of the same layout, or -1.
+int32_t fallback(int32_t path) {
+    switch (path) {
+        case HMR_GEMM_H06NTW32: return HMR_GEMM_H06FK_NT4A;
+        case HMR_GEMM_H06W1_NARROW: return HMR_GEMM_H06C_4A;
+        case HMR_GEMM_H06TZ_4A: return HMR_GEMM_H06FK_TN4A;
+        case HMR_GEMM_H06FZ_N256: return HMR_GEMM_H06FK_NT256;
+        default: return -1;
+    }
+}
+
+// The measured preference for `d`, or the first of its fallbacks that takes it, else the generic
+// path.
+int32_t kernel_choice(const hmr_gemm_desc &d) {
     const int layout = layout_of(d);
-    const int32_t preferred = d.dtype == HMR_F32 ? s_preferred(d, layout) : h_preferred(d, layout);
-    if (preferred >= 0 && refusal(preferred, d).empty()) return preferred;
+    int32_t path = d.dtype == HMR_F32 ? s_preferred(d, layout) : h_preferred(d, layout);
+    for (; path >= 0; path = fallback(path)) {
+        if (kernel_refusal(path, d).empty()) return path;
+    }
     return HMR_GEMM_GENERIC;
 }
 
-// The workspace of `path` for `d`, or a failure if its size overflows.
-hmr_status workspace_of(int32_t path, const hmr_gemm_desc &d, int64_t &bytes) {
+// ---- TT: a transposed factor, then NT or TN -------------------------------------------------
+
+bool is_tt(int32_t path) { return path == HMR_GEMM_TT_A_NT || path == HMR_GEMM_TT_B_TN; }
+
+// A TT product as its path runs it: the factor to transpose (batches x rows x cols into the
+// workspace, `ld` elements a row), the product on the transposed factor, and that product's path.
+struct TtPlan {
+    const void *src;
+    int64_t batches, rows, cols, ld, src_batch, src_ld;
+    int64_t bytes;  // of the transposed factor, a multiple of 256
+    hmr_gemm_desc inner;
+    int32_t path;
+};
+
+// Fills `p` for the TT product `d` along `path`, with the transposed factor at `workspace` (any
+// aligned address to plan only). Returns why the path doesn't take `d`.
+std::string tt_plan(int32_t path, const hmr_gemm_desc &d, void *workspace, TtPlan &p) {
+    if (d.dtype != HMR_F16 && d.dtype != HMR_BF16 && d.dtype != HMR_F32) {
+        return "an F16, BF16 or F32 path";
+    }
+    if (layout_of(d) != HMR_GEMM_TT) return "another layout";
+    if (d.k == 0 || d.m == 0 || d.n == 0 || d.batch == 0) return "an empty product";
+    if (d.sum_batches && d.batch != 1) return "a sum of batches";
+    const bool a = path == HMR_GEMM_TT_A_NT;
+    const int64_t stride0 = a ? d.a_strides[0] : d.b_strides[0];
+    p.src = a ? d.a : d.b;
+    p.batches = stride0 == 0 ? 1 : d.batch;
+    p.rows = a ? d.m : d.k;
+    p.cols = a ? d.k : d.n;
+    p.src_batch = stride0;
+    p.src_ld = a ? d.a_strides[2] : d.b_strides[2];
+    const int64_t size = d.dtype == HMR_F32 ? 4 : 2;
+    int64_t matrix = 0, elements = 0, bytes = 0;
+    if (p.cols > kMaxGridX) return "sizes past its int range";
+    p.ld = ceil_div(p.cols, 8) * 8;
+    if (!checked_mul(p.rows, p.ld, matrix) || !checked_mul(matrix, p.batches, elements) ||
+        !checked_mul(elements, size, bytes) || !checked_add(bytes, 255, bytes)) {
+        return "the workspace is too large";
+    }
+    p.bytes = bytes / 256 * 256;
+    p.inner = d;
+    if (a) {
+        p.inner.a = workspace;
+        p.inner.a_strides[0] = stride0 == 0 ? 0 : matrix;
+        p.inner.a_strides[1] = p.ld;
+        p.inner.a_strides[2] = 1;
+    } else {
+        p.inner.b = workspace;
+        p.inner.b_strides[0] = stride0 == 0 ? 0 : matrix;
+        p.inner.b_strides[1] = p.ld;
+        p.inner.b_strides[2] = 1;
+    }
+    // Batches that now share b become rows, as hmr_gemm_fold makes them.
+    fold(p.inner);
+    p.path = kernel_choice(p.inner);
+    if (p.path == HMR_GEMM_GENERIC) return "no fast path for the transposed product";
+    return "";
+}
+
+// A placeholder for the workspace's address while only planning: aligned as the workspace is.
+void *planning_address() { return reinterpret_cast<void *>(uintptr_t{4096}); }
+
+// Why `path` doesn't take `d` (empty: it does).
+std::string refusal(int32_t path, const hmr_gemm_desc &d) {
+    if (!is_tt(path)) return kernel_refusal(path, d);
+    TtPlan p;
+    return tt_plan(path, d, planning_address(), p);
+}
+
+// Whether a TT product is large enough for the transposition's launch to pay (M4-Perf step 1:
+// F32 and F16 from 8^3 to 512^3 and 16 x 64 x 4096 against the generic path, which takes the rest:
+// F32 from K = 128 and 2^22 multiply-adds on, half precision from 2^21 on).
+bool tt_pays(const hmr_gemm_desc &d) {
+    const double work = double(d.batch) * double(d.m) * double(d.n) * double(d.k);
+    return d.dtype == HMR_F32 ? d.k >= 128 && work >= double(1 << 22) : work >= double(1 << 21);
+}
+
+// The path the rules choose: for TT the transposition of the smaller factor (falling back to the
+// other factor if that one is refused), else the measured kernel of the layout.
+int32_t choose(const hmr_gemm_desc &d) {
+    if (layout_of(d) == HMR_GEMM_TT && tt_pays(d)) {
+        // Elements to move: the factor's batches x its two sizes (in f64: only compared).
+        const double a = (d.a_strides[0] == 0 ? 1.0 : double(d.batch)) * double(d.m);
+        const double b = (d.b_strides[0] == 0 ? 1.0 : double(d.batch)) * double(d.n);
+        const int32_t first = a <= b ? HMR_GEMM_TT_A_NT : HMR_GEMM_TT_B_TN;
+        const int32_t second = a <= b ? HMR_GEMM_TT_B_TN : HMR_GEMM_TT_A_NT;
+        if (refusal(first, d).empty()) return first;
+        if (refusal(second, d).empty()) return second;
+    }
+    return kernel_choice(d);
+}
+
+// The workspace of a kernel's `path` for `d`, or a failure if its size overflows.
+hmr_status kernel_workspace(int32_t path, const hmr_gemm_desc &d, int64_t &bytes) {
     bytes = path == HMR_GEMM_GENERIC ? 0 : is_s(path) ? s_workspace(path, d) : h_workspace(path, d);
     if (bytes < 0) return fail(HMR_INVALID, "the workspace is too large");
     return HMR_OK;
+}
+
+// The workspace of `path`, which takes `d`.
+hmr_status workspace_of(int32_t path, const hmr_gemm_desc &d, int64_t &bytes) {
+    if (!is_tt(path)) return kernel_workspace(path, d, bytes);
+    TtPlan p;
+    std::string why = tt_plan(path, d, planning_address(), p);
+    if (!why.empty()) return fail(HMR_INVALID, "matrix product path: " + why);
+    int64_t inner = 0;
+    if (hmr_status s = kernel_workspace(p.path, p.inner, inner)) return s;
+    if (!checked_add(p.bytes, inner, bytes)) return fail(HMR_INVALID, "the workspace is too large");
+    return HMR_OK;
+}
+
+// Queues a kernel's path (not the generic one), which takes `d`.
+void launch_kernel(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream) {
+    if (is_s(path)) {
+        s_launch(path, d, workspace, stream);
+    } else {
+        h_launch(path, d, workspace, stream);
+    }
 }
 
 }  // namespace
@@ -311,13 +439,28 @@ hmr_status hmr_gemm(hmr_context_t ctx, const hmr_gemm_desc *desc, int32_t path, 
         if (batches == 0 || d.m == 0 || d.n == 0) {
             return hmr::launch_on(ctx, "hmr_gemm", [](hipStream_t) { return true; });
         }
+        if (hmr::is_tt(path)) {
+            hmr::TtPlan p;
+            std::string tt_why = hmr::tt_plan(path, d, workspace, p);
+            if (!tt_why.empty()) {
+                return hmr::fail(HMR_INVALID, "matrix product path: " + tt_why);
+            }
+            int64_t inner = 0, actual = 0;
+            if (hmr_status s = hmr::kernel_workspace(p.path, p.inner, inner)) return s;
+            if (!hmr::checked_add(p.bytes, inner, actual) || workspace_bytes < actual) {
+                return hmr::fail(HMR_INVALID, "the workspace is too small");
+            }
+            return hmr::launch_on(ctx, "hmr_gemm", [&](hipStream_t s) {
+                const int size = d.dtype == HMR_F32 ? 4 : 2;
+                hmr::launch_transpose_matrices(workspace, p.src, size, p.batches, p.rows, p.cols,
+                                               p.rows * p.ld, p.src_batch, p.ld, p.src_ld, s);
+                hmr::launch_kernel(p.path, p.inner, static_cast<char *>(workspace) + p.bytes, s);
+                return true;
+            });
+        }
         if (path != HMR_GEMM_GENERIC) {
             return hmr::launch_on(ctx, "hmr_gemm", [&](hipStream_t s) {
-                if (hmr::is_s(path)) {
-                    hmr::s_launch(path, d, workspace, s);
-                } else {
-                    hmr::h_launch(path, d, workspace, s);
-                }
+                hmr::launch_kernel(path, d, workspace, s);
                 return true;
             });
         }

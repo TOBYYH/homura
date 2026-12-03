@@ -823,6 +823,9 @@ fn logged_products() -> Vec<Tensor> {
     let s9_b256 = v(64 * 256, 45).reshape([64, 256]).to(GPU);
     let s9_sk_a = v(128 * 4096, 46).reshape([128, 4096]).to(GPU);
     let s9_sk_b = v(4096 * 256, 47).reshape([4096, 256]).to(GPU);
+    // TT: the smaller factor transposed into the workspace, then the NT path.
+    let tt_a = v(128 * 128, 48).reshape([128, 128]).to(GPU).transpose(0, 1);
+    let tt_b = v(256 * 128, 49).reshape([256, 128]).to(GPU).transpose(0, 1);
     vec![
         x.matmul(&y),
         x.matmul(&y),
@@ -836,6 +839,7 @@ fn logged_products() -> Vec<Tensor> {
         h(16 * 256, 40, DType::BF16).reshape([16, 256]).matmul(&w32),
         r1.matmul(&b1),
         r128.matmul(&b128),
+        tt_a.matmul(&tt_b),
     ]
 }
 
@@ -879,6 +883,7 @@ fn the_choice_is_logged_once_and_the_same_in_another_process() {
             "homura: gemm bf16 NT batch=1 m=16 n=32 k=256 sum_batches=0 scaled=0 -> h06ntw32",
             "homura: gemm f16 NN batch=1 m=1 n=4096 k=4096 sum_batches=0 scaled=0 -> h06w1_narrow",
             "homura: gemm bf16 NN batch=1 m=128 n=256 k=512 sum_batches=0 scaled=0 -> h06nng_4x",
+            "homura: gemm f32 TT batch=1 m=128 n=256 k=128 sum_batches=0 scaled=0 -> tt_a_nt",
         ]
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1238,6 +1243,203 @@ fn every_half_path_matches_the_cpu() {
     }
 }
 
+/// Scaled products whose input has rows of unit column stride (a 1-D bias, a full matrix) are
+/// written back by vector operations on the S9v2 paths and the H series: with exact products,
+/// every input value (non-finite ones, -0.0, subnormals) and coefficient gives the CPU's bits
+/// (a NaN only has to be a NaN). Also the split-K reductions, rows that aren't a multiple of 4
+/// or 8 wide, and an input strided along the columns (written back one element at a time).
+#[test]
+fn vector_writebacks_of_scaled_products_have_the_cpus_bits() {
+    // (M, K, N): partial tiles; N % 4 == 0 with several split-K slices; N % 4 != 0 with several,
+    // the last also with M * N % 4 == 0 (4-wide sums without a scale would cross rows).
+    const SHAPES_W: [[usize; 3]; 6] = [
+        [3, 5, 7],
+        [17, 64, 132],
+        [128, 64, 256],
+        [130, 300, 260],
+        [129, 200, 259],
+        [132, 200, 259],
+    ];
+    const COEFFICIENTS: [(f64, f64); 5] =
+        [(1.0, 1.0), (1.0, 0.5), (0.5, 1.0), (-3.0, 2.0), (0.0, 2.0)];
+    let s9 = S9_PATHS.map(|(path, _, layout)| (DType::F32, path, layout));
+    let half: Vec<(DType, i32, &str)> = H_PATHS
+        .iter()
+        .filter(|(path, ..)| [14, 15, 16, 20, 21, 23].contains(path))
+        .flat_map(|&(path, _, layout, _)| {
+            [DType::F16, DType::BF16].map(|dtype| (dtype, path, layout))
+        })
+        .collect();
+    for (dtype, path, layout) in s9.into_iter().chain(half) {
+        let small = |n: usize, seed: u64| {
+            homura::manual_seed(seed);
+            homura::randint(-8, 9, [n]).to(dtype)
+        };
+        for [m, k, n] in SHAPES_W {
+            let [(xc, xg), (yc, yg)] = factors([m, k, n], 1, layout, &small);
+            let (xc, xg) = (xc.select(0, 0), xg.select(0, 0));
+            let (yc, yg) = (yc.select(0, 0), yg.select(0, 0));
+            // A 1-D bias, a full matrix, and one stored transposed.
+            let inputs = [
+                values(dtype, n, 21),
+                values(dtype, m * n, 22).reshape([m, n]),
+                values(dtype, m * n, 23).reshape([n, m]).transpose(0, 1),
+            ];
+            for (i, input) in inputs.iter().enumerate() {
+                let input_gpu = if i == 2 {
+                    input.transpose(0, 1).to(GPU).transpose(0, 1)
+                } else {
+                    input.to(GPU)
+                };
+                for (beta, alpha) in COEFFICIENTS {
+                    let what = format!("path {path} {dtype} {m}x{k}x{n} input {i} {beta} {alpha}");
+                    let (b, a) = (Scalar::Float(beta), Scalar::Float(alpha));
+                    let got = {
+                        let _f = force(path);
+                        input_gpu.addmm(&xg, &yg, b, a)
+                    };
+                    assert_bitwise(&got, &input.addmm(&xc, &yc, b, a), &what);
+                }
+            }
+        }
+        // Multi-batch (`baddbmm`, `ob > 0`): exercises batch offsets in `write_scaled_s9`,
+        // `reduce_slices_v4_scaled` (split-K) and `Out::scaled8`.
+        for [m, k, n] in [[17, 64, 132], [128, 300, 260]] {
+            let batch = 2;
+            let [(xc, xg), (yc, yg)] = factors([m, k, n], batch, layout, &small);
+            let binputs = [
+                values(dtype, batch * m * n, 24).reshape([batch, m, n]),
+                values(dtype, n, 25)
+                    .reshape([1, 1, n])
+                    .expand([batch, m, n]),
+            ];
+            for (i, input) in binputs.iter().enumerate() {
+                let input_gpu = if i == 1 {
+                    values(dtype, n, 25)
+                        .to(GPU)
+                        .reshape([1, 1, n])
+                        .expand([batch, m, n])
+                } else {
+                    input.to(GPU)
+                };
+                for (beta, alpha) in [(1.0, 1.0), (-3.0, 2.0), (0.0, 2.0)] {
+                    let what = format!(
+                        "path {path} {dtype} b={batch} {m}x{k}x{n} binput {i} {beta} {alpha}"
+                    );
+                    let (b, a) = (Scalar::Float(beta), Scalar::Float(alpha));
+                    let got = {
+                        let _f = force(path);
+                        input_gpu.baddbmm(&xg, &yg, b, a)
+                    };
+                    assert_bitwise(&got, &input.baddbmm(&xc, &yc, b, a), &what);
+                }
+            }
+        }
+    }
+}
+
+/// The TT paths (`HMR_GEMM_TT_*`: one factor transposed into the workspace, then NT or TN),
+/// forced, with the batches of either factor broadcast or not: exact products have the CPU's
+/// bits, rounded ones are within the GEMM class, and the scaled entries within theirs.
+#[test]
+fn transposed_factor_paths_match_the_cpu() {
+    const SHAPES_TT: [[usize; 3]; 7] = [
+        [3, 5, 7],
+        [17, 31, 9],
+        [16, 256, 32],
+        [128, 32, 128],
+        [130, 40, 257],
+        [257, 65, 131],
+        [300, 4100, 20],
+    ];
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let v = moderate(dtype);
+        let small = |n: usize, seed: u64| {
+            homura::manual_seed(seed);
+            homura::randint(-8, 9, [n]).to(dtype)
+        };
+        for (path, name) in [(41, "tt_a_nt"), (42, "tt_b_tn")] {
+            for shape in SHAPES_TT {
+                let [m, k, n] = shape;
+                for batch in [1, 3] {
+                    // Neither factor broadcast, then a, then b.
+                    for broadcast in 0..if batch == 1 { 1 } else { 3 } {
+                        let what = format!("{name} {dtype} {shape:?} batch {batch} {broadcast}");
+                        let one = |[c, g]: [(Tensor, Tensor); 2], which: usize| {
+                            if broadcast == which {
+                                [(c.0.narrow(0, 0, 1), c.1.narrow(0, 0, 1)), g]
+                            } else {
+                                [c, g]
+                            }
+                        };
+                        let views = |values: &dyn Fn(usize, u64) -> Tensor| {
+                            let [a, b] = factors(shape, batch, "TT", values);
+                            let [a, b] = one([a, b], 1);
+                            let [b, a] = one([b, a], 2);
+                            [a, b]
+                        };
+                        let [(xc, xg), (yc, yg)] = views(&small);
+                        let got = {
+                            let _f = force(path);
+                            xg.matmul(&yg)
+                        };
+                        assert_same(&got, &xc.matmul(&yc), &format!("{what} exact"));
+                        let [(xc, xg), (yc, yg)] = views(&v);
+                        let abs3 = xc.abs().to(DType::F64).matmul(&yc.abs().to(DType::F64));
+                        let p3 = xc.matmul(&yc).to(DType::F64);
+                        let got = {
+                            let _f = force(path);
+                            xg.matmul(&yg)
+                        };
+                        check_gemm(&got, &xc.matmul(&yc), &abs3, k, &what);
+                        if broadcast != 0 {
+                            continue;
+                        }
+                        for (entry, f) in [ENTRIES[1], ENTRIES[3], ENTRIES[4]] {
+                            if entry == "addbmm" && batch > 1 {
+                                continue;
+                            }
+                            let shape_c = input_shape(entry, batch, m, n);
+                            let cc = v(shape_c.iter().product(), 14).reshape(shape_c.clone());
+                            let cg = cc.to(GPU);
+                            let (pa, p) = match entry {
+                                "addmm" => (abs3.select(0, 0), p3.select(0, 0)),
+                                "baddbmm" => (abs3.clone(), p3.clone()),
+                                _ => (abs3.sum_dim(0, false), p3.sum_dim(0, false)),
+                            };
+                            for (beta, alpha) in [(1.0, 1.0), (-0.5, 3.0)] {
+                                let (b, a) = (Scalar::Float(beta), Scalar::Float(alpha));
+                                let gpu = {
+                                    let _f = force(path);
+                                    f(&cg, &xg, &yg, b, a)
+                                };
+                                let cpu = f(&cc, &xc, &yc, b, a);
+                                let what = format!("{what} {entry} beta {beta} alpha {alpha}");
+                                check_scaled(&gpu, &cpu, &pa, &p, k, 1, (beta, alpha), &what);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // End-to-end check of TT fallback to the other factor: B has zero column stride so `tt_a_nt`
+    // is refused in F16 while `tt_b_tn` transposes B into the workspace and succeeds.
+    homura::manual_seed(77);
+    let ac = homura::randint(-4, 5, [256, 128])
+        .to(DType::F16)
+        .transpose(0, 1);
+    let bc_col = homura::randint(-4, 5, [1, 256]).to(DType::F16);
+    let bc = bc_col.expand([256, 256]).transpose(0, 1);
+    let ag = ac.transpose(0, 1).to(GPU).transpose(0, 1);
+    let bg = bc_col.to(GPU).expand([256, 256]).transpose(0, 1);
+    assert_same(
+        &ag.matmul(&bg),
+        &ac.matmul(&bc),
+        "tt fallback to other factor",
+    );
+}
+
 /// A forced path that doesn't take the description is an error, not a wrong result.
 #[test]
 fn forced_paths_refuse_what_they_dont_take() {
@@ -1272,12 +1474,51 @@ fn forced_paths_refuse_what_they_dont_take() {
         m,
         "matrix product path 1 can't take this description: an F32 path"
     );
+    // The TT paths (`41`, `42`) refuse non-TT layouts, unsupported dtypes, and `sum_batches`.
+    for path in [41, 42] {
+        let m = message(&|| {
+            let _f = force(path);
+            drop(x.matmul(&y))
+        });
+        assert_eq!(
+            m,
+            format!("matrix product path {path} can't take this description: another layout")
+        );
+        let td_x = homura::ones_with([4, 17], GPU)
+            .to(DType::F64)
+            .transpose(0, 1);
+        let td_y = homura::ones_with([5, 4], GPU)
+            .to(DType::F64)
+            .transpose(0, 1);
+        let m = message(&|| {
+            let _f = force(path);
+            drop(td_x.matmul(&td_y))
+        });
+        assert_eq!(
+            m,
+            format!(
+                "matrix product path {path} can't take this description: an F16, BF16 or F32 path"
+            )
+        );
+        let bx = homura::ones_with([2, 4, 17], GPU).transpose(1, 2);
+        let by = homura::ones_with([2, 5, 4], GPU).transpose(1, 2);
+        let bc = homura::ones_with([17, 5], GPU);
+        let m = message(&|| {
+            let _f = force(path);
+            drop(bc.addbmm(&bx, &by, 1.0, 1.0))
+        });
+        assert_eq!(
+            m,
+            format!("matrix product path {path} can't take this description: a sum of batches")
+        );
+    }
 }
 
 /// The writeback rounds `beta * c` before adding `alpha * p` (`-ffp-contract=off`, no fused
 /// multiply-add): with c = beta = 1 + 2^-23 and alpha * p = -(1 + 2^-22), the CPU rounds
 /// beta * c to 1 + 2^-22 and gets 0, a fused `fma(c, beta, -(1 + 2^-22))` gets 2^-46 (F64: the
-/// same with 2^-52 and 2^-51, 2^-104). On every path that takes the 1 x 1 product.
+/// same with 2^-52 and 2^-51, 2^-104). On every path that takes the 1 x 1 product, plus 1 x 4
+/// (including K = 64 split-K) so the S9v2 vectorized scaled writebacks are hit too.
 #[test]
 fn the_writeback_rounds_each_step() {
     let e = 1.0 + f32::EPSILON;
@@ -1299,6 +1540,27 @@ fn the_writeback_rounds_each_step() {
             &cpu,
             &format!("path {path}"),
         );
+    }
+    // N = 4 satisfies s9_can_buf (`N >= 4`) and `reduce_slices_v4_scaled` (`N % 4 == 0`).
+    for k in [1usize, 64] {
+        let mut av = vec![0.0f32; k];
+        av[0] = 1.0;
+        let mut bv = vec![0.0f32; k * 4];
+        bv[0..4].fill(1.0);
+        let c4 = Tensor::from_slice(&[e; 4], [1, 4]);
+        let a4 = Tensor::from_slice(&av, [1, k]);
+        let b4 = Tensor::from_slice(&bv, [k, 4]);
+        let cpu4 = c4.addmm(&a4, &b4, e as f64, alpha);
+        assert_eq!(cpu4.to_vec::<f32>(), [0.0; 4]);
+        let (c4g, a4g, b4g) = (c4.to(GPU), a4.to(GPU), b4.to(GPU));
+        for path in [32, 33, 34] {
+            let _f = force(path);
+            assert_same(
+                &c4g.addmm(&a4g, &b4g, e as f64, alpha),
+                &cpu4,
+                &format!("path {path} k={k} vec"),
+            );
+        }
     }
     let e64 = 1.0 + f64::EPSILON;
     let alpha64 = -(1.0 + 2.0 * f64::EPSILON);

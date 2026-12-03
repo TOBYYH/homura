@@ -70,10 +70,11 @@ struct Form {
     static constexpr bool fast = FAST;
 };
 
-// The output of a product for output batch `ob`; SC: a scaled product (beta * c + alpha * p),
+// The output of a product for output batch `ob`; VEC (scaled products): the writeback by vector
+// operations where the input's columns have unit stride, else one element at a time; SC: a scaled product (beta * c + alpha * p),
 // a launch of its own (the scaled writeback's code, even unexecuted, slows the other kernels
 // 2-6% on 1-block-per-CU shapes: M4 step 5b).
-template <int DT, bool SC>
+template <int DT, bool SC, bool VEC = true>
 struct Out {
     hmr_gemm_desc d;
     int64_t ob;
@@ -91,6 +92,29 @@ struct Out {
             if (!d.reads_input) return round_to<DT>(a);
             const float v = up<DT>(*c);
             return round_to<DT>(beta == 1.0f ? v + a : v * beta + a);
+        }
+    }
+
+    // value<true> of 8 elements whose inputs are consecutive at `c` (read when reads_input; a row
+    // of a 1-D bias, say), by vector operations in the same order.
+    __device__ __forceinline__ u8 scaled8(f8 p, const uint16_t *c) const {
+        const float alpha = static_cast<float>(d.alpha), beta = static_cast<float>(d.beta);
+        f8 r = alpha == 1.0f ? p : p * alpha;
+        if (d.reads_input) {
+            const u8 bits = *reinterpret_cast<const u8a *>(c);
+            f8 v;
+            if constexpr (DT == HMR_F16) {
+                v = __builtin_convertvector(__builtin_bit_cast(h8, bits), f8);
+            } else {
+                typedef unsigned u32x8 __attribute__((ext_vector_type(8)));
+                v = __builtin_bit_cast(f8, __builtin_convertvector(bits, u32x8) << 16);
+            }
+            r = beta == 1.0f ? v + r : v * beta + r;
+        }
+        if constexpr (DT == HMR_F16) {
+            return __builtin_bit_cast(u8, __builtin_convertvector(r, h8));
+        } else {
+            return __builtin_bit_cast(u8, __builtin_convertvector(r, b8));
         }
     }
 
@@ -113,9 +137,11 @@ struct Out {
                 } else {
                     r = __builtin_bit_cast(u8, __builtin_convertvector(v, b8));
                 }
-            } else {
+            } else if (!VEC || (d.reads_input && cs != 1)) {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) r[e] = value<true>(v[e], in + (c + e) * cs);
+            } else {
+                r = scaled8(v, in + c);
             }
             *reinterpret_cast<u8a *>(o + c) = r;
         } else {
@@ -431,7 +457,10 @@ __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, c
                                               hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
                                               int64_t batch0, int nbn, int nbm, int nz) {
     __shared__ u8 Af[2][8][32], Bf[2][8][32];
-    const Out<DT, SC> out{d, batch0 + blockIdx.z};
+    // The vector writeback of scaled products only in the NN and NT edge instances: in the
+    // others it costs VGPRs (NT: 12 spilled; NN, TN: 5 waves a SIMD instead of 6; M4-Perf
+    // step 1).
+    const Out<DT, SC, EDGE && L != HMR_GEMM_TN> out{d, batch0 + blockIdx.z};
     const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
     const uint16_t *__restrict__ B = B_ + out.ob * d.b_strides[0];
     // w is wave-uniform: telling the compiler keeps the choice of buffer scalar (H6a).
@@ -1391,9 +1420,9 @@ std::string h_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
 }
 
 // The measured preferences (rocm-exp/LOG-H.md, "H 系列的完整配置表", F32 accumulation), as
-// ordered rules; where a rule's path refuses the description, the selection falls to the generic
-// path, so each rule names a path that takes the shapes it covers (the any-shape kernels take
-// every size; the tile kernels are chosen only on their multiples). Measured: the squares
+// ordered rules; where a rule's path refuses the description, the selection tries its fallback
+// before the generic path, so each rule names a path that takes the shapes it covers (the any-shape
+// kernels take every size; the tile kernels are chosen only on their multiples). Measured: the squares
 // 1000-8193 (8000 for NN only), and M = 1, 16, 128 with N, K in {4096, 11008}; between these
 // the rules extrapolate by the inequalities below (M5 measures more). The paths with a workspace
 // or one launch per batch (split-K, pre-transposition) are taken for one batch only, as measured.
@@ -1422,9 +1451,12 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
     switch (layout) {
         case HMR_GEMM_NN:
             if (d.m <= 16) {
-                // One launch of split-K at 1 x 4096 x 4096 only (twice as fast hot, even cold);
-                // the 128 x 128 edge kernel at the other M <= 16 shapes.
-                return one && d.m == 1 && d.n == 4096 && d.k == 4096 ? HMR_GEMM_H06W1_NARROW : HMR_GEMM_H06C_4A;
+                // One row from K = 1024 on, up to N = 6144: one launch of split-K (1.05-4x as
+                // fast as the edge kernel at N = 16-6144, K = 1024-14336; M4-Perf step 1), which
+                // loses at shorter K and ties from N = 8192 on. Otherwise the 128 x 128 edge
+                // kernel.
+                return one && d.m == 1 && d.k >= 1024 && d.n <= 6144 ? HMR_GEMM_H06W1_NARROW
+                                                                     : HMR_GEMM_H06C_4A;
             }
             if (m128) return wide_n ? HMR_GEMM_H04A : HMR_GEMM_H06NNG_4X;
             if (small) return t128 ? HMR_GEMM_H04A : HMR_GEMM_H06C_4A;

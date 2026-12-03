@@ -657,8 +657,20 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
 int32_t s_preferred(const hmr_gemm_desc &d, int layout) {
     if (d.dtype != HMR_F32) return -1;
     const bool one = d.batch == 1;
+    // Below M = 128 from K = 1024 on, and at K = 256 on up to 1024 columns or 32 rows, S9v2's
+    // split-K beats the S7/S8 paths (M4-Perf step 1: M = 17-127, N = 16-11008, K = 16-4096; at
+    // shorter K, or past these bounds at K = 256, it loses up to 2x).
+    if (one && d.m > 16 && d.m < 128 && d.n <= kMaxDim && d.k <= kMaxDim &&
+        (d.k >= 1024 || (d.k >= 256 && (d.n <= 1024 || d.m <= 32)))) {
+        switch (layout) {
+            case HMR_GEMM_NN: return HMR_GEMM_S09V2_PWS4_BXS_NN;
+            case HMR_GEMM_NT: return HMR_GEMM_S09V2_PWS4_BXS_NT;
+            case HMR_GEMM_TN: return HMR_GEMM_S09V2_PWS4_B_TN;
+            default: return -1;
+        }
+    }
     // S9v2 dual-FMA kernels (M4 step 5d, rocm-exp V2): measured over M >= 128, N >= 128, K >= 64.
-    // Uncovered smaller shapes stay on the S7/S8 paths below.
+    // Other smaller shapes stay on the S7/S8 paths below.
     if (d.m >= 128 && d.n >= 128 && d.k >= 64 && d.m <= kMaxDim && d.n <= kMaxDim &&
         d.k <= kMaxDim) {
         const int64_t batches = d.batch > 1 ? d.batch : 1;

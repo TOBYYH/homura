@@ -556,7 +556,11 @@ typedef struct hmr_gemm_desc {
 #define HMR_GEMM_S09V2_P_B_TN 38
 #define HMR_GEMM_S09V2_PH_B_TN 39
 #define HMR_GEMM_S09V2_PWS4_B_TN 40
-#define HMR_GEMM_PATHS 41
+/* TT: one factor transposed into the workspace, then the fast path the rules choose for the NT
+ * (A transposed back) or TN (B transposed back) product it makes. */
+#define HMR_GEMM_TT_A_NT 41
+#define HMR_GEMM_TT_B_TN 42
+#define HMR_GEMM_PATHS 43
 
 /* The storage of the factors, as the paths see it: each with a unit stride along k (N for a, T
  * for b) or along its other dimension (T for a, N for b); HMR_GEMM_STRIDED when one has neither. */

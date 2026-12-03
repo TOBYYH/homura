@@ -30,6 +30,81 @@ fn every_conversion_matches_the_cpu_in_every_layout() {
     }
 }
 
+/// `outer` matrices of `rows` x `cols` inside a larger allocation of random bits: an offset, and
+/// gaps between the rows, on the CPU and on the GPU. Returns the allocations and the views.
+fn framed(
+    dtype: DType,
+    outer: usize,
+    rows: usize,
+    cols: usize,
+    seed: u64,
+) -> [(Tensor, Tensor); 2] {
+    let n = outer * (rows + 2) * (cols + 3);
+    let base = rocm::values(dtype, n + 1, seed);
+    [base.clone(), base.to(GPU)].map(|base| {
+        let base = base.deep_clone();
+        let view = base
+            .narrow(0, 1, n)
+            .reshape([outer, rows + 2, cols + 3])
+            .narrow(1, 1, rows)
+            .narrow(2, 2, cols);
+        (base, view)
+    })
+}
+
+/// Same-dtype copies that transpose the last two dimensions (their own kernel), in both
+/// directions, with sides around its tiles (2, 4 or 8 elements a thread block, 16 blocks a
+/// side), outer dimensions, offsets and rows with gaps: the CPU's bytes, and nothing written
+/// outside the destination.
+#[test]
+fn transposing_copies_match_the_cpu() {
+    let shapes = [
+        (1, 1, 40),
+        (1, 7, 9),
+        (1, 8, 8),
+        (1, 31, 33),
+        (1, 64, 64),
+        (1, 129, 127),
+        (3, 65, 130),
+        (2, 300, 5),
+        (1, 3, 2000),
+    ];
+    for (k, &dtype) in DTYPES.iter().enumerate() {
+        for (i, &(outer, rows, cols)) in shapes.iter().enumerate() {
+            let what = format!("{dtype} {outer}x{rows}x{cols}");
+            let seed = 1000 + (k * shapes.len() + i) as u64;
+            // A transposed source into a contiguous tensor.
+            let [(_, cpu), (_, gpu)] = framed(dtype, outer, rows, cols, seed);
+            let want = cpu.transpose(1, 2).deep_clone();
+            assert_same(&gpu.transpose(1, 2).deep_clone(), &want, &what);
+            // A contiguous source into a transposed target, and between two framed views.
+            let src =
+                rocm::values(dtype, outer * rows * cols, seed + 500).reshape([outer, cols, rows]);
+            for source in [
+                src.to(GPU),
+                src.to(GPU).transpose(1, 2).deep_clone().transpose(1, 2),
+            ] {
+                let [(cpu_base, cpu), (gpu_base, gpu)] = framed(dtype, outer, rows, cols, seed + 1);
+                cpu.transpose(1, 2).copy_(&src);
+                gpu.transpose(1, 2).copy_(&source);
+                assert_same(
+                    &gpu_base,
+                    &cpu_base,
+                    &format!("{what}, into a transposed target"),
+                );
+            }
+        }
+    }
+    // More tiles (32 x 32 of 8-byte elements) than the kernel's grid has blocks.
+    let (rows, cols) = (2100, 2000);
+    for dtype in [DType::I64, DType::F64] {
+        let x = rocm::values(dtype, rows * cols, 7).reshape([rows, cols]);
+        let want = x.transpose(0, 1).deep_clone();
+        let got = x.to(GPU).transpose(0, 1).deep_clone();
+        assert_same(&got, &want, &format!("{dtype} {rows}x{cols}"));
+    }
+}
+
 /// NaNs of both signs with random payloads (and signalling ones) from every float dtype to every
 /// dtype: the payload rules of the CPU (x86 `cvtsd2ss`, `half`'s conversions) hold on the GPU.
 #[test]

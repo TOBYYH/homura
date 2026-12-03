@@ -1776,8 +1776,18 @@ fn gemm_selection_follows_the_measured_rules() {
         // S8/S7 (M <= 16 narrow, 16 < M < 128 or K < 64 or N < 128 tile / split-K).
         (nn, [1, 1, 4096, 4096], HMR_GEMM_S08C_NARROW_T256),
         (nn, [1, 16, 11008, 4096], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 127, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 127, 11008, 4096], HMR_GEMM_S08C_SPLITK_T128),
+        // 16 < M < 128, one batch ([batch, M, K, N]): S9v2's split-K from K = 1024 on, and from
+        // K = 256 on up to N = 1024 or M = 32 (M4-Perf step 1).
+        (nn, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 127, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 17, 1024, 11008], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 33, 1023, 1024], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 33, 1023, 1025], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 33, 1024, 1025], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 32, 256, 11008], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 32, 255, 64], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 127, 256, 1024], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [2, 127, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [1, 128, 63, 4096], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [1, 128, 4096, 127], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [1, 128, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
@@ -1830,8 +1840,9 @@ fn gemm_selection_follows_the_measured_rules() {
         // NT.
         (nt, [1, 1, 4096, 4096], HMR_GEMM_S08B_NARROW_NT),
         (nt, [3, 16, 4096, 11008], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 127, 11008, 4096], HMR_GEMM_S08B_SPLITK_NT_T128),
-        (nt, [1, 127, 4096, 4096], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [1, 127, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
+        (nt, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
+        (nt, [1, 127, 255, 4096], HMR_GEMM_S08B_S7G1_NT),
         (nt, [1, 128, 63, 4096], HMR_GEMM_S08B_S7G1_NT),
         (nt, [1, 128, 4096, 127], HMR_GEMM_S08B_S7G1_NT),
         (nt, [1, 128, 4096, 4096], HMR_GEMM_S09V2_PH_BXS_NT),
@@ -1890,7 +1901,8 @@ fn gemm_selection_follows_the_measured_rules() {
         // TN.
         (tn, [1, 16, 4096, 4096], HMR_GEMM_S08B_NARROW_TN),
         (tn, [2, 16, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
-        (tn, [1, 127, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_B_TN),
+        (tn, [1, 127, 255, 4096], HMR_GEMM_S08B_S7G1_TN),
         (tn, [1, 128, 63, 4096], HMR_GEMM_S08B_S7G1_TN),
         (tn, [1, 128, 4096, 127], HMR_GEMM_S08B_S7G1_TN),
         (tn, [1, 128, 4095, 4096], HMR_GEMM_S09V2_PH_B_TN),
@@ -1912,8 +1924,14 @@ fn gemm_selection_follows_the_measured_rules() {
         (tn, [1, 1024, 1024, 1024], HMR_GEMM_S09V2_PH_B_TN),
         (tn, [1, 2048, 2048, 2048], HMR_GEMM_S09V2_P_B_TN),
         (tn, [1, 4097, 4097, 4097], HMR_GEMM_S09V2_P_B_TN),
-        // TT and sizes past the S series' int / grid range: the generic path.
-        (HMR_GEMM_TT, [1, 64, 64, 64], HMR_GEMM_GENERIC),
+        // TT ([batch, M, K, N]): from K = 128 and 2^22 multiply-adds on, the smaller factor is
+        // transposed (A at a tie).
+        (HMR_GEMM_TT, [1, 64, 256, 256], HMR_GEMM_TT_A_NT),
+        (HMR_GEMM_TT, [1, 256, 128, 128], HMR_GEMM_TT_B_TN),
+        (HMR_GEMM_TT, [1, 128, 256, 128], HMR_GEMM_TT_A_NT),
+        (HMR_GEMM_TT, [1, 127, 256, 128], HMR_GEMM_GENERIC),
+        (HMR_GEMM_TT, [1, 512, 127, 512], HMR_GEMM_GENERIC),
+        // Sizes past the S series' int / grid range: the generic path.
         (nn, [1, 1 << 31, 1, 1], HMR_GEMM_GENERIC),
         (nn, [1, 1, 1 << 31, 1], HMR_GEMM_GENERIC),
         (nn, [1, 65536 * 128, 64, 256], HMR_GEMM_GENERIC),
@@ -1965,6 +1983,77 @@ fn gemm_selection_follows_the_measured_rules() {
     }
 }
 
+/// Where a preferred kernel refuses a description, the rules take the any-shape kernel of its
+/// layout: here an odd span of A, which `h06ntw32` doesn't read.
+#[test]
+fn gemm_selection_falls_back_from_a_refused_preference() {
+    use ffi::*;
+    let mut d = sized_desc(HMR_GEMM_NT, [1, 16, 256, 32]);
+    d.dtype = crate::DType::F16 as i32;
+    assert_eq!(super::matmul::select(&d).0, HMR_GEMM_H06NTW32);
+    d.a_strides[1] = 257;
+    assert_eq!(super::matmul::select(&d).0, HMR_GEMM_H06FK_NT4A);
+}
+
+/// A TT path's workspace holds the transposed factor and then what the product on it needs:
+/// here 64 x 2048 F32 elements and S9v2's four split-K slices of 64 x 256.
+#[test]
+fn gemm_tt_workspace_includes_the_inner_paths() {
+    use ffi::*;
+    let d = sized_desc(HMR_GEMM_TT, [1, 64, 2048, 256]);
+    assert_eq!(super::matmul::select(&d).0, HMR_GEMM_TT_A_NT);
+    let mut bytes = 0i64;
+    // SAFETY: a valid description and out-pointer; nothing at the addresses is read.
+    super::expect(super::call(unsafe {
+        hmr_gemm_workspace(&d, HMR_GEMM_TT_A_NT, &mut bytes)
+    }));
+    assert_eq!(bytes, (64 * 2048 + 4 * 64 * 256) * 4);
+}
+
+/// When the smaller TT factor's path is refused, the rules try transposing the other factor
+/// before falling back to the generic path: here B has zero column stride (overlapping rows in
+/// F16) or an unaligned address (F32), so keeping B intact refuses `tt_a_nt` while transposing B
+/// into the workspace succeeds via `tt_b_tn`.
+#[test]
+fn gemm_tt_selection_tries_the_other_factor_when_preferred_is_refused() {
+    use ffi::*;
+    let mut half = sized_desc(HMR_GEMM_TT, [1, 128, 256, 256]);
+    half.dtype = crate::DType::F16 as i32;
+    assert_eq!(super::matmul::select(&half).0, HMR_GEMM_TT_A_NT);
+    half.b_strides[2] = 0;
+    assert_eq!(super::matmul::select(&half).0, HMR_GEMM_TT_B_TN);
+
+    let mut f32d = sized_desc(HMR_GEMM_TT, [1, 128, 256, 256]);
+    assert_eq!(super::matmul::select(&f32d).0, HMR_GEMM_TT_A_NT);
+    f32d.b = 4097usize as *const std::ffi::c_void;
+    assert_eq!(super::matmul::select(&f32d).0, HMR_GEMM_TT_B_TN);
+}
+
+/// Passing an unaligned workspace to a F32 TT path must fail cleanly rather than silently
+/// dropping the inner kernel launch.
+#[test]
+fn gemm_tt_rejects_an_unaligned_workspace() {
+    use ffi::*;
+    let d = sized_desc(HMR_GEMM_TT, [1, 64, 256, 256]);
+    let mut bytes = 0i64;
+    // SAFETY: valid description and out-pointer; nothing at the addresses is read.
+    super::expect(super::call(unsafe {
+        hmr_gemm_workspace(&d, HMR_GEMM_TT_A_NT, &mut bytes)
+    }));
+    let ctx = super::context::context(0);
+    let unaligned = 4097usize as *mut std::ffi::c_void;
+    // SAFETY: `ctx` and `d` are valid; `hmr_gemm` refuses the unaligned workspace before
+    // queueing any kernel, so no device address is dereferenced.
+    let err = super::call(unsafe { hmr_gemm(ctx.raw(), &d, HMR_GEMM_TT_A_NT, unaligned, bytes) })
+        .expect_err("unaligned workspace must be rejected");
+    assert_eq!(err.status, HMR_INVALID);
+    assert!(
+        err.message.contains("matrix product path"),
+        "unexpected message: {}",
+        err.message
+    );
+}
+
 /// The half precision rules: rocm-exp's measured preferences (LOG-H.md, the H series'
 /// configuration table, F32 accumulation) where the H paths take the description.
 #[test]
@@ -1974,6 +2063,11 @@ fn gemm_half_selection_follows_the_measured_rules() {
     let cases = [
         // NN.
         (nn, [1, 1, 4096, 4096], HMR_GEMM_H06W1_NARROW),
+        // One row ([batch, M, N, K]): split-K from K = 1024 on up to N = 6144.
+        (nn, [1, 1, 896, 4096], HMR_GEMM_H06W1_NARROW),
+        (nn, [1, 1, 6144, 1024], HMR_GEMM_H06W1_NARROW),
+        (nn, [1, 1, 6145, 1024], HMR_GEMM_H06C_4A),
+        (nn, [1, 1, 6144, 1023], HMR_GEMM_H06C_4A),
         (nn, [2, 1, 4096, 4096], HMR_GEMM_H06C_4A),
         (nn, [1, 1, 11008, 4096], HMR_GEMM_H06C_4A),
         (nn, [1, 16, 4096, 4096], HMR_GEMM_H06C_4A),
@@ -2041,8 +2135,11 @@ fn gemm_half_selection_follows_the_measured_rules() {
         (tn, [1, 131072, 64, 2048], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 131072, 384, 256], HMR_GEMM_H06FK_TN4A),
         (tn, [1, 131072, 512, 256], HMR_GEMM_H06TN_N256),
-        // TT, and factors spanning 2^31 bytes or more: the generic path.
-        (HMR_GEMM_TT, [1, 64, 64, 64], HMR_GEMM_GENERIC),
+        // TT ([batch, M, N, K]): from 2^21 multiply-adds on, the smaller factor is transposed.
+        (HMR_GEMM_TT, [1, 128, 128, 128], HMR_GEMM_TT_A_NT),
+        (HMR_GEMM_TT, [1, 256, 128, 64], HMR_GEMM_TT_B_TN),
+        (HMR_GEMM_TT, [1, 128, 127, 128], HMR_GEMM_GENERIC),
+        // Factors spanning 2^31 bytes or more: the generic path.
         (nn, [1, 1 << 20, 1, 1 << 10], HMR_GEMM_GENERIC),
         (nn, [1, (1 << 20) - 1, 1, 1 << 10], HMR_GEMM_H06C_4A),
     ];

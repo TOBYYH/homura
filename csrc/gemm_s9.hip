@@ -26,6 +26,9 @@ constexpr int64_t kMaxGridYZ = 65535;
 constexpr int kBk = 16;
 constexpr int kNbuf = 2;
 constexpr int kGroup = 8;
+// s9_kernel's layout argument: the layout (HMR_GEMM_NN, NT, TN), plus this bit for the vector
+// writeback of a scaled product.
+constexpr int kScaledWrite = 4;
 
 __device__ __forceinline__ float ld_guarded(const float *p, bool ok) { return ok ? *p : 0.0f; }
 
@@ -442,6 +445,61 @@ struct S9WriteDesc {
     uint8_t fast_out;
 };
 
+// cpu::gemm's writeback of the product `p` with the input element `c` (read when reads_input):
+// alpha * p, then beta * c + that (the factors 1 skipped), as `write` (csrc/gemm.hpp). Used by
+// the scaled unit's instances only (HMR_S9_SCALED_UNIT).
+[[maybe_unused]] __device__ __forceinline__ float scaled_s9(float p, const float *c, float alpha, float beta,
+                                           bool reads_input) {
+    const float a = alpha == 1.0f ? p : p * alpha;
+    if (!reads_input) return a;
+    return beta == 1.0f ? *c + a : *c * beta + a;
+}
+
+// The writeback of a scaled product into rows of unit column stride, 16 bytes a store, from an
+// input (when read) of unit column stride too: a row of a 1-D bias, say. A kernel instance of its
+// own (kVecScaled): next to the unscaled writeback it cost the unscaled TN and NT kernels 3-9% at
+// 256^3 and 512^3 (M4-Perf step 1).
+template <int kTm, int kTn, int kTx, int kTy>
+__device__ __forceinline__ void write_scaled_s9(const S9WriteDesc &w, int64_t ob,
+                                                const float (&acc)[kTm][kTn], int i0, int j0,
+                                                int tx, int ty, int M, int N) {
+    float *__restrict__ out = w.out + ob * w.out_bstride;
+    const int64_t ldc = w.out_rstride;
+    const bool reads = w.reads_input;
+    const float *cbase = reads ? w.c + ob * w.c_bstride : nullptr;
+#pragma unroll
+    for (int h = 0; h < kTn / 4; ++h) {
+        const int j = j0 + 4 * kTx * h + 4 * tx;
+        if (j >= N) continue;
+#pragma unroll
+        for (int m = 0; m < kTm; ++m) {
+            const int i = i0 + 4 * kTy * (m / 4) + 4 * ty + m % 4;
+            if (i >= M) continue;
+            float *__restrict__ row = out + int64_t(i) * ldc + j;
+            const float *crow = reads ? cbase + int64_t(i) * w.c_rstride + j : nullptr;
+            if (j + 3 < N) {
+                f32x4 c = {};
+                if (reads) c = ld4_u4(crow);
+                float r[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float ce = c[e];
+                    r[e] = scaled_s9(acc[m][4 * h + e], &ce, w.alpha, w.beta, reads);
+                }
+                st4_u4(row, r[0], r[1], r[2], r[3]);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 3; ++e) {
+                    if (j + e < N) {
+                        row[e] = scaled_s9(acc[m][4 * h + e], reads ? crow + e : nullptr, w.alpha,
+                                           w.beta, reads);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int kTm, int kTn, int kTx, int kTy>
 __device__ __forceinline__ void write_c_s9(const S9WriteDesc &w, int64_t ob,
                                            const float (&acc)[kTm][kTn], int i0, int j0, int tx,
@@ -567,7 +625,8 @@ __device__ __forceinline__ void write_parts_s9(float *__restrict__ dst,
 
 // ---- Templated S9v2 GEMM kernel -------------------------------------------------------------
 
-template <int L, int kTm, int kTn, int kTx, int kTy, int kStagger, bool kSplit, bool kFast>
+// LW: the layout, plus kScaledWrite for the vector writeback of a scaled product.
+template <int LW, int kTm, int kTn, int kTx, int kTy, int kStagger, bool kSplit, bool kFast>
 __global__ __launch_bounds__(kTx *kTy) void s9_kernel(const float *__restrict__ A_,
                                                       const float *__restrict__ B_,
                                                       S9WriteDesc w, float *__restrict__ parts,
@@ -576,6 +635,8 @@ __global__ __launch_bounds__(kTx *kTy) void s9_kernel(const float *__restrict__ 
                                                       int nz) {
     if (past_grid(nbn, nbm, nz)) return;
 
+    constexpr int L = LW & ~kScaledWrite;
+    constexpr bool kVecScaled = (LW & kScaledWrite) != 0;
     constexpr int kT = kTx * kTy;
     constexpr int kRows = kTy * kTm;
     constexpr int kCols = kTx * kTn;
@@ -678,8 +739,14 @@ __global__ __launch_bounds__(kTx *kTy) void s9_kernel(const float *__restrict__ 
             return;
         }
     }
-    write_c_s9<kTm, kTn, kTx, kTy>(w, ob, acc, i0, j0, tx, ty, M, N);
+    if constexpr (kVecScaled) {
+        write_scaled_s9<kTm, kTn, kTx, kTy>(w, ob, acc, i0, j0, tx, ty, M, N);
+    } else {
+        write_c_s9<kTm, kTn, kTx, kTy>(w, ob, acc, i0, j0, tx, ty, M, N);
+    }
 }
+
+#ifndef HMR_S9_SCALED_UNIT
 
 // Vectorized 4B-aligned 128-bit slice-order reduction when unscaled, contiguous row-major
 // (ldc == N), 4B-aligned output and workspace, and M * N is a multiple of 4. Starts from 0.0f so
@@ -724,16 +791,30 @@ bool s9_can_buf(int layout, const hmr_gemm_desc &d, int64_t lda, int64_t ldb) {
     return true;
 }
 
+#endif  // HMR_S9_SCALED_UNIT
+
 bool aligned4(const void *p) { return reinterpret_cast<uintptr_t>(p) % 4 == 0; }
 
 bool s9_fast_out(const hmr_gemm_desc &d) {
     return !d.scaled && d.out_strides[2] == 1 && d.out_strides[1] >= 0 && aligned4(d.out);
 }
 
-bool s9_can_reduce_v4(const hmr_gemm_desc &d, const void *workspace, int M, int N) {
-    return !d.scaled && d.out_strides[2] == 1 && d.out_strides[1] == d.n &&
-           (size_t(M) * N) % 4 == 0 && aligned4(d.out) && aligned4(workspace);
+#ifndef HMR_S9_SCALED_UNIT
+
+// A scaled product whose output, and input when read, have rows of unit column stride.
+bool s9_vec_scaled(const hmr_gemm_desc &d) {
+    return d.scaled && d.out_strides[2] == 1 && d.out_strides[1] >= 0 && aligned4(d.out) &&
+           (!d.reads_input || (d.c_strides[2] == 1 && aligned4(d.c)));
 }
+
+// Whether the slices can be summed 4 elements at a time: a contiguous output, and for a scaled
+// product no vector across two rows (the input is read by rows).
+bool s9_can_reduce_v4(const hmr_gemm_desc &d, const void *workspace, int M, int N) {
+    return (s9_fast_out(d) || s9_vec_scaled(d)) && d.out_strides[1] == d.n &&
+           (size_t(M) * N) % 4 == 0 && (!d.scaled || N % 4 == 0) && aligned4(workspace);
+}
+
+#endif  // HMR_S9_SCALED_UNIT
 
 S9WriteDesc make_write_desc(const hmr_gemm_desc &d) {
     return S9WriteDesc{
@@ -756,6 +837,8 @@ S9WriteDesc make_write_desc(const hmr_gemm_desc &d) {
 }
 
 }  // namespace
+
+#ifndef HMR_S9_SCALED_UNIT
 
 bool is_s9(int32_t path) {
     return path >= HMR_GEMM_S09V2_PW_BXS_NN && path <= HMR_GEMM_S09V2_PWS4_B_TN;
@@ -836,10 +919,12 @@ void s9_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_
         for (int64_t z = 0; z < batches; z += kMaxGridYZ) f(z, std::min(batches - z, kMaxGridYZ));
     };
 
+    const bool vec_scaled = fast && s9_vec_scaled(d);
     auto run_nonsplit = [&](auto k_fast, auto k_slow, unsigned threads) {
         by_batches([&](int64_t z, int64_t n) {
             const int nz = static_cast<int>(n);
             dim3 grid(ux, uy, static_cast<unsigned>(n));
+            if (vec_scaled && s9_launch_scaled(path, grid, d, z, nbn, nbm, nz, stream)) return;
             if (fast) {
                 launch(k_fast, grid, dim3(threads), 0, stream, A, B, w,
                        static_cast<float *>(nullptr), M, N, K, lda, ldb, K, z, nbn, nbm, nz);
@@ -870,7 +955,9 @@ void s9_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_
                 launch(k_slow, grid, dim3(threads), 0, stream, A, B, w, parts, M, N, K, lda, ldb,
                        per, b, nbn, nbm, slices);
             }
-            if (v4) {
+            if (v4 && d.scaled) {
+                s9_reduce_scaled(parts, d, b, n4, slices, g4, stream);
+            } else if (v4) {
                 float *out_b = static_cast<float *>(d.out) + b * d.out_strides[0];
                 launch(reduce_slices_v4, dim3(g4), dim3(256), 0, stream, parts, out_b, n4, slices);
             } else {
@@ -920,5 +1007,76 @@ void s9_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_
             return;
     }
 }
+
+#else  // HMR_S9_SCALED_UNIT
+
+namespace {
+
+// reduce_slices_v4 for a scaled product, with the writeback of `w` (N % 4 == 0).
+__global__ void reduce_slices_v4_scaled(const float *__restrict__ parts, S9WriteDesc w,
+                                        int64_t ob, size_t n4, int N, int slices) {
+    const size_t slice_elems = n4 * 4;
+    float *__restrict__ out = w.out + ob * w.out_bstride;
+    for (size_t e = size_t(blockIdx.x) * blockDim.x + threadIdx.x; e < n4;
+         e += size_t(gridDim.x) * blockDim.x) {
+        float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const size_t base = e * 4;
+        for (int z = 0; z < slices; ++z) {
+            const f32x4 v = ld4_u4(parts + size_t(z) * slice_elems + base);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) sum[q] += v[q];
+        }
+        f32x4 c = {};
+        if (w.reads_input) {
+            c = ld4_u4(w.c + ob * w.c_bstride + int64_t(base / N) * w.c_rstride + base % N);
+        }
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float cq = c[q];
+            sum[q] = scaled_s9(sum[q], &cq, w.alpha, w.beta, w.reads_input);
+        }
+        st4_u4(out + base, sum[0], sum[1], sum[2], sum[3]);
+    }
+}
+
+}  // namespace
+
+bool s9_launch_scaled(int32_t path, dim3 grid, const hmr_gemm_desc &d, int64_t batch, int nbn,
+                      int nbm, int nz, hipStream_t stream) {
+    // Only the non-split paths have an instance (a split-K path with one slice writes one
+    // element at a time).
+    int layout = HMR_GEMM_NN;
+    if (path == HMR_GEMM_S09V2_PW_BXS_NT || path == HMR_GEMM_S09V2_PH_BXS_NT) layout = HMR_GEMM_NT;
+    if (path == HMR_GEMM_S09V2_P_B_TN || path == HMR_GEMM_S09V2_PH_B_TN) layout = HMR_GEMM_TN;
+    const int M = static_cast<int>(d.m), N = static_cast<int>(d.n), K = static_cast<int>(d.k);
+    const int lda = static_cast<int>(layout == HMR_GEMM_TN ? d.a_strides[2] : d.a_strides[1]);
+    const int ldb = static_cast<int>(layout == HMR_GEMM_NT ? d.b_strides[2] : d.b_strides[1]);
+    const float *A = static_cast<const float *>(d.a), *B = static_cast<const float *>(d.b);
+    const S9WriteDesc w = make_write_desc(d);
+    auto go = [&](auto kernel, unsigned threads) {
+        launch(kernel, grid, dim3(threads), 0, stream, A, B, w, static_cast<float *>(nullptr), M,
+               N, K, lda, ldb, K, batch, nbn, nbm, nz);
+        return true;
+    };
+    constexpr int NN = HMR_GEMM_NN | kScaledWrite, NT = HMR_GEMM_NT | kScaledWrite;
+    constexpr int TN = HMR_GEMM_TN | kScaledWrite;
+    switch (path) {
+        case HMR_GEMM_S09V2_PW_BXS_NN: return go(s9_kernel<NN, 8, 16, 16, 16, 32, false, true>, 256);
+        case HMR_GEMM_S09V2_PH_BXS_NN: return go(s9_kernel<NN, 8, 16, 8, 16, 32, false, true>, 128);
+        case HMR_GEMM_S09V2_PW_BXS_NT: return go(s9_kernel<NT, 8, 16, 16, 16, 32, false, true>, 256);
+        case HMR_GEMM_S09V2_PH_BXS_NT: return go(s9_kernel<NT, 8, 16, 8, 16, 32, false, true>, 128);
+        case HMR_GEMM_S09V2_P_B_TN: return go(s9_kernel<TN, 16, 8, 16, 16, 0, false, true>, 256);
+        case HMR_GEMM_S09V2_PH_B_TN: return go(s9_kernel<TN, 8, 16, 8, 16, 0, false, true>, 128);
+        default: return false;
+    }
+}
+
+void s9_reduce_scaled(const float *parts, const hmr_gemm_desc &d, int64_t ob, size_t n4,
+                      int slices, unsigned blocks, hipStream_t stream) {
+    launch(reduce_slices_v4_scaled, dim3(blocks), dim3(256), 0, stream, parts, make_write_desc(d),
+           ob, n4, static_cast<int>(d.n), slices);
+}
+
+#endif  // HMR_S9_SCALED_UNIT
 
 }  // namespace hmr

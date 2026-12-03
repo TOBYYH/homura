@@ -6,6 +6,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- On ROCm, copies that exchange the last two dimensions (such as `t().contiguous()`, and the
+  weight gradient of a linear layer) use a tiled transposition kernel, with the same bits.
+- On ROCm, F32, F16 and BF16 matrix products with both factors transposed transpose the smaller
+  factor into a temporary buffer and use the kernels of the other layouts, except for small
+  products. When a layout's preferred kernel can't take a shape, an any-shape kernel of the same
+  layout is tried before the generic one.
+- On ROCm, F32 matrix products with 16 < M < 128 and a long K use the split-K kernels, and
+  F16 / BF16 products with one row and a long K a narrower kernel.
+- A ROCm matrix product that now takes another kernel (the cases above) adds in another order,
+  so its rounded result bits can differ from 0.5.0's.
+- On ROCm, matrix products with a bias or coefficients (`addmm`, a linear layer with a bias)
+  write more of their results with vector stores, with the same bits.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added

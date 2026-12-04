@@ -33,7 +33,10 @@ const char *const kPathNames[HMR_GEMM_PATHS] = {
     "h06ntw32",         "h06w1_narrow",     "h06tz_4a",           "h06fz_n256",
     "s09v2_pw_bxs_nn",  "s09v2_ph_bxs_nn",  "s09v2_pws4_bxs_nn",  "s09v2_pw_bxs_nt",
     "s09v2_ph_bxs_nt",  "s09v2_pws4_bxs_nt", "s09v2_p_b_tn",      "s09v2_ph_b_tn",
-    "s09v2_pws4_b_tn",    "tt_a_nt",          "tt_b_tn"};
+    "s09v2_pws4_b_tn",  "tt_a_nt",          "tt_b_tn",            "hs_nn",
+    "hs_nt",            "hs_tn",            "hs_nn_swap",         "hs_nt_swap",
+    "hs_tn_swap",       "fs_nn",            "fs_nt",              "fs_tn",
+    "fs_nn_swap",       "fs_nt_swap",       "fs_tn_swap",         "hnt64"};
 
 constexpr int kTile = 64, kBk = 16, kSide = 16, kPer = kTile / kSide;
 constexpr int64_t kMaxGridYZ = 65535, kMaxGridX = 0x7FFFFFFF;
@@ -218,10 +221,14 @@ void fold(hmr_gemm_desc &d) {
 }
 
 bool is_s(int32_t path) {
-    return (path > HMR_GEMM_GENERIC && path < HMR_GEMM_H04A) || is_s9(path);
+    return (path > HMR_GEMM_GENERIC && path < HMR_GEMM_H04A) || is_s9(path) ||
+           (path >= HMR_GEMM_FS_NN && path <= HMR_GEMM_FS_TN_SWAP);
 }
 
-bool is_h(int32_t path) { return path >= HMR_GEMM_H04A && path <= HMR_GEMM_H06FZ_N256; }
+bool is_h(int32_t path) {
+    return (path >= HMR_GEMM_H04A && path <= HMR_GEMM_H06FZ_N256) ||
+           (path >= HMR_GEMM_HS_NN && path <= HMR_GEMM_HS_TN_SWAP) || path == HMR_GEMM_HNT64;
+}
 
 // Why `path`, the generic path or a kernel's, doesn't take `d` (empty: it does).
 std::string kernel_refusal(int32_t path, const hmr_gemm_desc &d) {

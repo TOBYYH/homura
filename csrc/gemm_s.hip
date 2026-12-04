@@ -588,8 +588,14 @@ void leading(const hmr_gemm_desc &d, int layout, int64_t &lda, int64_t &ldb) {
     ldb = layout == HMR_GEMM_NT ? d.b_strides[2] : d.b_strides[1];
 }
 
+bool is_fs(int32_t path) { return path >= HMR_GEMM_FS_NN && path <= HMR_GEMM_FS_TN_SWAP; }
+
 int layout_of_path(int32_t path) {
     if (is_s9(path)) return s9_layout(path);
+    if (is_fs(path)) {
+        const int i = (path - HMR_GEMM_FS_NN) % 3;
+        return i == 0 ? HMR_GEMM_NN : i == 1 ? HMR_GEMM_NT : HMR_GEMM_TN;
+    }
     switch (path) {
         case HMR_GEMM_S08B_S8A1_NT:
         case HMR_GEMM_S08B_NARROW_NT:
@@ -609,7 +615,7 @@ bool is_narrow(int32_t path) {
            path == HMR_GEMM_S08B_NARROW_TN;
 }
 
-bool is_tiled_128(int32_t path) { return !is_narrow(path) && !is_s9(path); }
+bool is_tiled_128(int32_t path) { return !is_narrow(path) && !is_s9(path) && !is_fs(path); }
 
 int64_t workspace_slices(int32_t path, const hmr_gemm_desc &d) {
     if (is_s9(path)) return s9_workspace_slices(path, d);
@@ -644,6 +650,7 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
     auto aligned = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 4 == 0; };
     if (!aligned(d.a) || !aligned(d.b)) return "factors not aligned to 4 bytes";
     if (is_narrow(path) && d.m > 16) return "M > 16";
+    if (is_fs(path)) return fs_refusal(path, d);
     if (is_tiled_128(path) || is_s9(path)) {
         int64_t tile_m = 128, tile_n = 128;
         if (is_s9(path)) s9_tile(path, tile_m, tile_n);
@@ -656,10 +663,15 @@ std::string s_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
 
 int32_t s_preferred(const hmr_gemm_desc &d, int layout) {
     if (d.dtype != HMR_F32) return -1;
+    // The FS kernels where the measurements prefer them and they take `d`; else the rules below.
+    if (const int32_t fs = fs_preferred(d, layout); fs >= 0 && s_refusal(fs, d, layout).empty()) return fs;
     const bool one = d.batch == 1;
     // Below M = 128 from K = 1024 on, and at K = 256 on up to 1024 columns or 32 rows, S9v2's
     // split-K beats the S7/S8 paths (M4-Perf step 1: M = 17-127, N = 16-11008, K = 16-4096; at
-    // shorter K, or past these bounds at K = 256, it loses up to 2x).
+    // shorter K, or past these bounds at K = 256, it loses up to 2x). Up to M = 64 these rules
+    // and the narrow ones below apply only where FS refuses (a factor of 2^31 bytes or more) and
+    // to the NT cases FS leaves (M = 1; M <= 8 with K >= 8192; M > 32 with K <= 128 and
+    // N * batch >= 4096).
     if (one && d.m > 16 && d.m < 128 && d.n <= kMaxDim && d.k <= kMaxDim &&
         (d.k >= 1024 || (d.k >= 256 && (d.n <= 1024 || d.m <= 32)))) {
         switch (layout) {
@@ -784,6 +796,10 @@ int64_t s_workspace(int32_t path, const hmr_gemm_desc &d) {
 }
 
 void s_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream) {
+    if (is_fs(path)) {
+        fs_launch(path, d, stream);
+        return;
+    }
     if (is_s9(path)) {
         s9_launch(path, d, workspace, stream, launch_reduce_slices);
         return;

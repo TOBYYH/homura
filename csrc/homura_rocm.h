@@ -560,7 +560,24 @@ typedef struct hmr_gemm_desc {
  * (A transposed back) or TN (B transposed back) product it makes. */
 #define HMR_GEMM_TT_A_NT 41
 #define HMR_GEMM_TT_B_TN 42
-#define HMR_GEMM_PATHS 43
+/* HS: F16 and BF16 products with few rows (or, SWAP, computed as C^T = B^T A^T, few columns):
+ * the waves of a block split K and their partial tiles are summed in the block. */
+#define HMR_GEMM_HS_NN 43
+#define HMR_GEMM_HS_NT 44
+#define HMR_GEMM_HS_TN 45
+#define HMR_GEMM_HS_NN_SWAP 46
+#define HMR_GEMM_HS_NT_SWAP 47
+#define HMR_GEMM_HS_TN_SWAP 48
+/* FS: the same for F32 products, on the vector units. */
+#define HMR_GEMM_FS_NN 49
+#define HMR_GEMM_FS_NT 50
+#define HMR_GEMM_FS_TN 51
+#define HMR_GEMM_FS_NN_SWAP 52
+#define HMR_GEMM_FS_NT_SWAP 53
+#define HMR_GEMM_FS_TN_SWAP 54
+/* HNT64: F16 and BF16 NT products with few rows in 64 x 128 blocks, K steps of 64. */
+#define HMR_GEMM_HNT64 55
+#define HMR_GEMM_PATHS 56
 
 /* The storage of the factors, as the paths see it: each with a unit stride along k (N for a, T
  * for b) or along its other dimension (T for a, N for b); HMR_GEMM_STRIDED when one has neither. */
@@ -843,6 +860,11 @@ void hmr_abi_check(hmr_abi_info *out);
  * visits exactly the covering windows (review round 135, R159).
  * hmr_test_force_gemm_path(path): hmr_gemm_select on the calling thread chooses `path` (-1: its
  * own rules), or fails if that path doesn't take the description, to test every path.
+ * hmr_test_force_gemm_hs_config(mr, ct, waves, ks): the HS paths on the calling thread run the
+ * configuration (mr, ct, waves, ks) (mr 0: their rules'), and refuse descriptions while they lack
+ * it, to test every configuration.
+ * hmr_test_force_gemm_fs_config(rows, cols, waves): the same for the FS paths (rows of the tile,
+ * columns a lane, waves; rows 0: their rules').
  * hmr_test_force_conv_path(path): the same for hmr_conv_select.
  * hmr_test_conv_extra_blocks(blocks): every launch of the half-precision convolution paths on the
  * calling thread gets `blocks` more blocks along x (0 normally), to test that the kernels ignore
@@ -873,6 +895,8 @@ hmr_status hmr_test_index_value(hmr_context_t ctx, const hmr_tensor_desc *index,
                                 uint64_t *slot);
 void hmr_test_wide_pool(int32_t on);
 void hmr_test_force_gemm_path(int32_t path);
+void hmr_test_force_gemm_hs_config(int32_t mr, int32_t ct, int32_t waves, int32_t ks);
+void hmr_test_force_gemm_fs_config(int32_t rows, int32_t cols, int32_t waves);
 void hmr_test_force_conv_path(int32_t path);
 void hmr_test_conv_extra_blocks(uint32_t blocks);
 void hmr_test_conv_calls(int64_t *counts);

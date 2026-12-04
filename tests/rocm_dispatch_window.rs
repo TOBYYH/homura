@@ -468,6 +468,8 @@ fn gemm_in_dispatch_window() {
     check_gemm_rank2(DType::F32, 1, 2048, 32, 2048, "TN");
     check_gemm_rank2(DType::F32, 1, 4, 64, 8192, "NT");
     check_gemm_rank2(DType::F32, 64, 4, 128, 4096, "NN");
+    // FS kernel_k (fs_nt): R=8, CPL=4, W=4 -> grid (512, 1, 1) * 128 = 65536 (k=1).
+    check_gemm_rank2(DType::F32, 1, 16, 256, 4096, "NT");
     // S9v2: pw_bxs NN/NT (grid 16x16x1 * 256 = 65536), ph_bxs NN (32x1x16 * 128 = 65536),
     // p_b TN (16x16x1 * 256 = 65536), pws4_bxs NN (reduce_slices_v4 512 * 256 = 131072),
     // and non-multiple edge shapes (ph_bxs / ph_b).
@@ -482,8 +484,10 @@ fn gemm_in_dispatch_window() {
 
     // 3. H-series (F16 & BF16): kw1 (atomic split-K counter), k4a, kg (incl. H1), knt, k4x, kw32.
     for dtype in [DType::F16, DType::BF16] {
-        // kw1: [1, 4096]@[4096, 4096] NN -> grid (16, 16) * 256 = 65536 (k=1).
-        check_gemm_rank2(dtype, 1, 1, 4096, 4096, "NN");
+        // hs_nn: [4, 1, 4096]@[4, 4096, 4096] NN -> MR=1, CT=2, W=4, grid (128, 1, 4) * 128 = 65536 (k=1).
+        check_gemm_rank2(dtype, 4, 1, 4096, 4096, "NN");
+        // hnt64: [16, 64, 64]@[16, 64, 4096] NT -> grid (32, 1, 16) * 128 = 65536 (k=1).
+        check_gemm_rank2(dtype, 16, 64, 64, 4096, "NT");
         // k4a (edge) batched: grid (8, 8, 8) * 128 = 65536 (k=1).
         check_gemm_rank2(dtype, 8, 1000, 33, 1000, "NN");
         // kg NN/TN and knt NT (tile-multiple and non-multiple edge, including H1 shapes).

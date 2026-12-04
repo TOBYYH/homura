@@ -401,7 +401,7 @@ fn padded(
 #[test]
 fn half_paths_ignore_the_padding_of_their_factors() {
     for (path, name, layout, tiles) in H_PATHS {
-        let mut shapes = tiles.map_or(H_EDGES.to_vec(), h_tiles);
+        let mut shapes = h_shapes(name, tiles);
         if name == "h06w1_narrow" {
             shapes = vec![[3, 64, 7], [16, 1001, 300], [5, 4096, 257]];
         }
@@ -434,7 +434,7 @@ fn half_paths_ignore_the_padding_of_their_factors() {
 #[test]
 fn half_paths_propagate_infinities_and_nan() {
     for (path, name, layout, tiles) in H_PATHS {
-        let mut shapes = tiles.map_or(H_EDGES.to_vec(), h_tiles);
+        let mut shapes = h_shapes(name, tiles);
         if name == "h06w1_narrow" {
             shapes = vec![[1, 1, 1], [3, 64, 7], [16, 1001, 300], [5, 4096, 257]];
         }
@@ -874,15 +874,15 @@ fn the_choice_is_logged_once_and_the_same_in_another_process() {
         [
             "homura: gemm f32 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=0 -> s08a_s7a5_unal",
             "homura: gemm f32 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=1 -> s08a_s7a5_unal",
-            "homura: gemm f32 NN batch=1 m=4 n=70 k=33 sum_batches=0 scaled=0 -> s08a_s7a5_unal",
+            "homura: gemm f32 NN batch=1 m=4 n=70 k=33 sum_batches=0 scaled=0 -> fs_nn",
             "homura: gemm f32 NN batch=1 m=128 n=128 k=64 sum_batches=0 scaled=0 -> s09v2_ph_bxs_nn",
             "homura: gemm f32 NT batch=1 m=128 n=128 k=64 sum_batches=0 scaled=0 -> s09v2_ph_bxs_nt",
             "homura: gemm f32 TN batch=1 m=256 n=256 k=64 sum_batches=0 scaled=0 -> s09v2_ph_b_tn",
             "homura: gemm f32 NN batch=1 m=128 n=256 k=4096 sum_batches=0 scaled=0 -> s09v2_pws4_bxs_nn",
-            "homura: gemm f16 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=0 -> h06c_4a",
+            "homura: gemm f16 NN batch=1 m=65 n=70 k=33 sum_batches=0 scaled=0 -> hs_nn",
             "homura: gemm bf16 NT batch=1 m=16 n=32 k=256 sum_batches=0 scaled=0 -> h06ntw32",
-            "homura: gemm f16 NN batch=1 m=1 n=4096 k=4096 sum_batches=0 scaled=0 -> h06w1_narrow",
-            "homura: gemm bf16 NN batch=1 m=128 n=256 k=512 sum_batches=0 scaled=0 -> h06nng_4x",
+            "homura: gemm f16 NN batch=1 m=1 n=4096 k=4096 sum_batches=0 scaled=0 -> hs_nn",
+            "homura: gemm bf16 NN batch=1 m=128 n=256 k=512 sum_batches=0 scaled=0 -> hs_nn",
             "homura: gemm f32 TT batch=1 m=128 n=256 k=128 sum_batches=0 scaled=0 -> tt_a_nt",
         ]
     );
@@ -977,6 +977,10 @@ unsafe extern "C" {
     /// `hmr_gemm_select` on the calling thread chooses `path` (-1: its own rules), or fails if
     /// that path doesn't take the description.
     fn hmr_test_force_gemm_path(path: i32);
+    /// The HS paths on the calling thread run the configuration (mr, ct, waves, ks) (mr 0: their
+    /// rules'), and refuse descriptions while they lack it.
+    fn hmr_test_force_gemm_hs_config(mr: i32, ct: i32, waves: i32, ks: i32);
+    fn hmr_test_force_gemm_fs_config(rows: i32, cols: i32, waves: i32);
 }
 
 /// Forces `path` on this thread until dropped.
@@ -997,7 +1001,7 @@ impl Drop for Forced {
 
 /// The S series' paths (`HMR_GEMM_*` in csrc/homura_rocm.h), the layout they take and whether
 /// they are the M <= 16 kernels.
-const S_PATHS: [(i32, &str, &str, bool); 19] = [
+const S_PATHS: [(i32, &str, &str, bool); 25] = [
     (1, "s08a_s7a5_unal", "NN", false),
     (2, "s07g_bk16", "NN", false),
     (3, "s08c_narrow_t256", "NN", true),
@@ -1017,6 +1021,12 @@ const S_PATHS: [(i32, &str, &str, bool); 19] = [
     (38, "s09v2_p_b_tn", "TN", false),
     (39, "s09v2_ph_b_tn", "TN", false),
     (40, "s09v2_pws4_b_tn", "TN", false),
+    (49, "fs_nn", "NN", false),
+    (50, "fs_nt", "NT", false),
+    (51, "fs_tn", "TN", false),
+    (52, "fs_nn_swap", "NN", false),
+    (53, "fs_nt_swap", "NT", false),
+    (54, "fs_tn_swap", "TN", false),
 ];
 
 /// The S9v2 paths (`M4 step 5d`) and their layouts.
@@ -1127,7 +1137,7 @@ fn every_path_matches_the_cpu() {
 
 /// The H series' paths (`HMR_GEMM_H*` in csrc/homura_rocm.h): the layout they take and the
 /// multiples of (M, K, N) they need (`None`: any shape).
-const H_PATHS: [(i32, &str, &str, Option<[usize; 3]>); 21] = [
+const H_PATHS: [(i32, &str, &str, Option<[usize; 3]>); 28] = [
     (11, "h04a", "NN", Some([128, 32, 128])),
     (12, "h06ntn_4a", "NT", Some([128, 32, 128])),
     (13, "h06tn_4a", "TN", Some([128, 32, 128])),
@@ -1150,11 +1160,30 @@ const H_PATHS: [(i32, &str, &str, Option<[usize; 3]>); 21] = [
     (29, "h06w1_narrow", "NN", None),
     (30, "h06tz_4a", "TN", None),
     (31, "h06fz_n256", "NT", None),
+    (43, "hs_nn", "NN", None),
+    (44, "hs_nt", "NT", None),
+    (45, "hs_tn", "TN", None),
+    (46, "hs_nn_swap", "NN", None),
+    (47, "hs_nt_swap", "NT", None),
+    (48, "hs_tn_swap", "TN", None),
+    // Any M (more shapes in h_shapes).
+    (55, "hnt64", "NT", Some([64, 64, 128])),
 ];
 
 /// (M, K, N) for a tile multiple path: one tile with one K step, and several tiles and K steps.
 fn h_tiles([m, k, n]: [usize; 3]) -> Vec<[usize; 3]> {
     vec![[m, k, n], [2 * m, 3 * k, 3 * n], [3 * m, 2 * k, n]]
+}
+
+/// The shapes an H path is tested on: its tile multiples or H_EDGES; hnt64 (any M) also on
+/// partial row tiles, and on 10 K steps over 4 column tiles, whose K loops start at steps 0, 7,
+/// 4 and 1 and wrap.
+fn h_shapes(name: &str, tiles: Option<[usize; 3]>) -> Vec<[usize; 3]> {
+    let mut shapes = tiles.map_or(H_EDGES.to_vec(), h_tiles);
+    if name == "hnt64" {
+        shapes.extend([[5, 64, 128], [70, 640, 512], [130, 128, 384]]);
+    }
+    shapes
 }
 
 /// (M, K, N) for the any-shape paths: single elements, partial tiles and K steps, one K step
@@ -1170,6 +1199,359 @@ const H_EDGES: [[usize; 3]; 8] = [
     [5, 2081, 3],
 ];
 
+/// The configurations of the HS paths (csrc/gemm_hs.hip, `Compiled`): rows and columns of the
+/// tile in 16s, waves, K16 steps per wave and step.
+const HS_CONFIGS: [[i32; 4]; 21] = [
+    [1, 2, 2, 4],
+    [1, 2, 4, 2],
+    [1, 2, 4, 4],
+    [1, 2, 4, 8],
+    [1, 2, 8, 2],
+    [1, 2, 8, 4],
+    [1, 2, 8, 8],
+    [2, 2, 2, 4],
+    [2, 2, 4, 1],
+    [2, 2, 4, 2],
+    [2, 2, 4, 4],
+    [2, 2, 8, 2],
+    [2, 2, 8, 4],
+    [4, 2, 2, 2],
+    [4, 2, 4, 1],
+    [4, 2, 4, 2],
+    [4, 2, 8, 1],
+    [4, 2, 8, 2],
+    [2, 4, 4, 1],
+    [2, 4, 4, 2],
+    [2, 4, 8, 1],
+];
+
+/// Whether an HS path lacks a configuration: CT = 4 is compiled only for `hs_nn`, KS = 8 only for
+/// `hs_nt` and `hs_nt_swap`, and MR = 2 with KS = 4 is omitted where both factors are read
+/// transposed (`hs_tn` and `hs_tn_swap`).
+fn hs_lacks(name: &str, [mr, ct, _, ks]: [i32; 4]) -> bool {
+    if ct == 4 {
+        return name != "hs_nn";
+    }
+    if ks == 8 {
+        return !matches!(name, "hs_nt" | "hs_nt_swap");
+    }
+    matches!(name, "hs_tn" | "hs_tn_swap") && mr == 2 && ks == 4
+}
+
+/// Forces an HS configuration on this thread until dropped.
+struct HsConfig;
+
+fn hs_config([mr, ct, waves, ks]: [i32; 4]) -> HsConfig {
+    // SAFETY: sets a thread-local value.
+    unsafe { hmr_test_force_gemm_hs_config(mr, ct, waves, ks) };
+    HsConfig
+}
+
+impl Drop for HsConfig {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { hmr_test_force_gemm_hs_config(0, 0, 0, 0) };
+    }
+}
+
+/// Every configuration of every HS path, forced, gives the CPU's bits on small integers (exact
+/// in f32): shapes with partial tiles in both directions, K of one partial step, of several steps
+/// with a partial last one (in which whole waves lie past K), and of whole steps, in F16 and BF16,
+/// with a batch of 2. A configuration a path lacks (`hs_lacks`) is refused.
+#[test]
+fn every_hs_configuration_matches_the_cpu() {
+    const SHAPES: [[usize; 3]; 4] = [[3, 5, 7], [70, 300, 45], [17, 1031, 100], [33, 2048, 66]];
+    for (path, name, layout, _) in H_PATHS.into_iter().filter(|p| (43..=48).contains(&p.0)) {
+        for (c, config) in HS_CONFIGS.into_iter().enumerate() {
+            let dtype = if c % 2 == 0 { DType::F16 } else { DType::BF16 };
+            let small = |n: usize, seed: u64| {
+                homura::manual_seed(seed);
+                homura::randint(-8, 9, [n]).to(dtype)
+            };
+            for shape in SHAPES {
+                let what = format!("{name} {config:?} {dtype} {shape:?}");
+                let [(xc, xg), (yc, yg)] = factors(shape, 2, layout, &small);
+                let _c = hs_config(config);
+                let _f = force(path);
+                if hs_lacks(name, config) {
+                    let e =
+                        catch_unwind(AssertUnwindSafe(|| drop(xg.matmul(&yg)))).expect_err(&what);
+                    assert_eq!(
+                        e.downcast_ref::<String>().map(String::as_str),
+                        Some(
+                            format!(
+                                "matrix product path {path} can't take this description: a forced configuration it lacks"
+                            )
+                            .as_str()
+                        ),
+                        "{what}"
+                    );
+                    continue;
+                }
+                assert_same(&xg.matmul(&yg), &xc.matmul(&yc), &what);
+            }
+        }
+    }
+}
+
+/// The configurations of the FS paths (csrc/gemm_fs.hip, `Compiled` and, for NT and its swap,
+/// `CompiledK`): rows of the tile, columns a lane, waves.
+const FS_CONFIGS: [[i32; 3]; 6] = [
+    [8, 2, 16],
+    [8, 4, 8],
+    [8, 4, 16],
+    [16, 4, 8],
+    [16, 4, 16],
+    [32, 4, 8],
+];
+const FS_CONFIGS_K: [[i32; 3]; 12] = [
+    [4, 4, 1],
+    [4, 4, 2],
+    [4, 4, 4],
+    [4, 4, 8],
+    [8, 4, 1],
+    [8, 4, 2],
+    [8, 4, 4],
+    [8, 4, 8],
+    [16, 4, 1],
+    [16, 4, 2],
+    [16, 4, 4],
+    [16, 4, 8],
+];
+
+/// Forces an FS configuration on this thread until dropped.
+struct FsConfig;
+
+fn fs_config([rows, cols, waves]: [i32; 3]) -> FsConfig {
+    // SAFETY: sets a thread-local value.
+    unsafe { hmr_test_force_gemm_fs_config(rows, cols, waves) };
+    FsConfig
+}
+
+impl Drop for FsConfig {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { hmr_test_force_gemm_fs_config(0, 0, 0) };
+    }
+}
+
+/// Every configuration of every FS path, forced, gives the CPU's bits on small integers: shapes
+/// with partial tiles in both directions, K of one partial chunk, of several chunks with a partial
+/// last one (in which whole waves lie past K), and of whole chunks, with a batch of 2. The
+/// configurations of the other kernel (NT and its swap read both factors along k) are refused.
+#[test]
+fn every_fs_configuration_matches_the_cpu() {
+    const SHAPES: [[usize; 3]; 4] = [[3, 5, 7], [70, 300, 45], [17, 1031, 100], [33, 2048, 66]];
+    let small = |n: usize, seed: u64| {
+        homura::manual_seed(seed);
+        homura::randint(-8, 9, [n]).to(DType::F32)
+    };
+    for (path, name, layout, _) in S_PATHS.into_iter().filter(|p| p.0 >= 49) {
+        let along_k = layout == "NT";
+        let own: &[[i32; 3]] = if along_k { &FS_CONFIGS_K } else { &FS_CONFIGS };
+        let others = FS_CONFIGS_K
+            .into_iter()
+            .chain(FS_CONFIGS)
+            .filter(|c| !own.contains(c));
+        for config in own.iter().copied().chain(others) {
+            let lacks = !own.contains(&config);
+            for shape in SHAPES {
+                let what = format!("{name} {config:?} {shape:?}");
+                let [(xc, xg), (yc, yg)] = factors(shape, 2, layout, &small);
+                let _c = fs_config(config);
+                let _f = force(path);
+                if lacks {
+                    let e =
+                        catch_unwind(AssertUnwindSafe(|| drop(xg.matmul(&yg)))).expect_err(&what);
+                    assert_eq!(
+                        e.downcast_ref::<String>().map(String::as_str),
+                        Some(
+                            format!(
+                                "matrix product path {path} can't take this description: a forced configuration it lacks"
+                            )
+                            .as_str()
+                        ),
+                        "{what}"
+                    );
+                    continue;
+                }
+                assert_same(&xg.matmul(&yg), &xc.matmul(&yc), &what);
+            }
+        }
+    }
+}
+
+/// The FS paths zero the elements past K they read with a row's last chunk (the start of the next
+/// row in memory), so that infinities there don't make NaNs of the zeros they meet: rows and
+/// columns of odd index start with an infinity, the others' products stay finite.
+#[test]
+fn fs_paths_ignore_infinities_past_k() {
+    for (path, name, layout, _) in S_PATHS.into_iter().filter(|p| p.0 >= 49) {
+        for [m, k, n] in [[6, 5, 7], [9, 37, 70], [17, 1031, 100]] {
+            let ints = |len: usize, seed: u64| {
+                homura::manual_seed(seed);
+                homura::randint(-8, 9, [len]).to(DType::F32).to_vec::<f32>()
+            };
+            let (mut a, mut b) = (ints(m * k, 63), ints(k * n, 64));
+            for i in (1..m).step_by(2) {
+                a[i * k] = f32::INFINITY;
+            }
+            for j in (1..n).step_by(2) {
+                b[j] = f32::NEG_INFINITY;
+            }
+            let x = Tensor::from_slice(&a, [m, k]);
+            let y = Tensor::from_slice(&b, [k, n]);
+            let on_gpu = |t: &Tensor, transposed: bool| {
+                if transposed {
+                    t.transpose(0, 1).contiguous().to(GPU).transpose(0, 1)
+                } else {
+                    t.to(GPU)
+                }
+            };
+            let (xg, yg) = (on_gpu(&x, layout == "TN"), on_gpu(&y, layout == "NT"));
+            let got = {
+                let _f = force(path);
+                xg.matmul(&yg)
+            };
+            let want = x.matmul(&y);
+            let finite = want
+                .to_vec::<f32>()
+                .iter()
+                .filter(|v| v.is_finite())
+                .count();
+            assert!(finite > 0, "{name} {:?}", [m, k, n]);
+            assert_bitwise(&got, &want, &format!("{name} {:?}", [m, k, n]));
+        }
+        // Leading-dimension padding with NaN/Inf must not leak into results.
+        let (ta, tb) = (layout == "TN", layout == "NT");
+        for [m, k, n] in [[9, 37, 70], [33, 65, 131]] {
+            for inf in [false, true] {
+                let (xc, xg) = padded(m, k, ta, DType::F32, 85, inf);
+                let (yc, yg) = padded(k, n, tb, DType::F32, 86, inf);
+                let got = {
+                    let _f = force(path);
+                    xg.matmul(&yg)
+                };
+                assert_same(
+                    &got,
+                    &xc.matmul(&yc),
+                    &format!("{name} padded [{m},{k},{n}] inf {inf}"),
+                );
+            }
+        }
+        // Broadcast factors (lda == 0 and ldb == 0).
+        let (m, k, n) = (17usize, 37usize, 33usize);
+        let small = |len: usize, seed: u64| {
+            homura::manual_seed(seed);
+            homura::randint(-8, 9, [len]).to(DType::F32)
+        };
+        let a_row = small(if ta { m } else { k }, 87);
+        let b_row = small(if tb { k } else { n }, 88);
+        let make_bcast = |vec: &Tensor, rows: usize, cols: usize, transposed: bool| {
+            let expanded = vec.reshape([1, cols]).expand([rows, cols]);
+            if transposed {
+                expanded.transpose(0, 1)
+            } else {
+                expanded
+            }
+        };
+        let ac = make_bcast(&a_row, if ta { k } else { m }, if ta { m } else { k }, ta);
+        let bc = make_bcast(&b_row, if tb { n } else { k }, if tb { k } else { n }, tb);
+        let ag = make_bcast(
+            &a_row.to(GPU),
+            if ta { k } else { m },
+            if ta { m } else { k },
+            ta,
+        );
+        let bg = make_bcast(
+            &b_row.to(GPU),
+            if tb { n } else { k },
+            if tb { k } else { n },
+            tb,
+        );
+        let got = {
+            let _f = force(path);
+            ag.matmul(&bg)
+        };
+        assert_same(&got, &ac.matmul(&bc), &format!("{name} broadcast ld=0"));
+    }
+}
+
+/// The HS and FS paths, whose waves add their partial products in LDS in a fixed tree, and
+/// hnt64, whose column tiles start their K loops at different steps, give the same bits in
+/// another process on rounded products (uniform factors; K of several chunks a wave or steps, a
+/// partial last tile, two batches).
+#[test]
+fn hs_and_fs_paths_have_the_same_bits_in_another_process() {
+    let run = || -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut one = |path: i32, name: &str, layout: &str, dtype: DType| {
+            // From a generator of the test's own: the global one is shared with the tests that
+            // run in parallel, which may seed or draw from it between a seed and its draws.
+            let uniform = |n: usize, seed: u64| {
+                let mut w = rocm::Words::new(seed);
+                let v: Vec<f32> = (0..n)
+                    .map(|_| ((w.next() >> 11) as f64 * rocm::pow2(-51) - 2.0) as f32)
+                    .collect();
+                Tensor::from_slice(&v, [n]).to(dtype)
+            };
+            let shapes = if name == "hnt64" {
+                [[33, 2048, 256], [70, 1024, 384]]
+            } else {
+                [[33, 2048, 66], [5, 1031, 300]]
+            };
+            for shape in shapes {
+                let [(_, xg), (_, yg)] = factors(shape, 2, layout, &uniform);
+                let _f = force(path);
+                let bits = xg.matmul(&yg).to((DType::F32, Device::Cpu)).to_vec::<f32>();
+                let hash = bits.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                    (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                });
+                lines.push(format!("{name} {dtype} {shape:?} {hash:016x}"));
+            }
+        };
+        for (path, name, layout, _) in H_PATHS.into_iter().filter(|p| p.0 >= 43) {
+            one(path, name, layout, DType::F16);
+            one(path, name, layout, DType::BF16);
+        }
+        for (path, name, layout, _) in S_PATHS.into_iter().filter(|p| p.0 >= 49) {
+            one(path, name, layout, DType::F32);
+        }
+        lines
+    };
+    if std::env::var_os("HOMURA_SPLIT_BITS_CHILD").is_some() {
+        for line in run() {
+            println!("BITS {line}");
+        }
+        return;
+    }
+    let mine = run();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hs_and_fs_paths_have_the_same_bits_in_another_process",
+            "--nocapture",
+        ])
+        .env("HOMURA_SPLIT_BITS_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let theirs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("BITS ").map(str::to_owned))
+        .collect();
+    // Two shapes of each HS path and hnt64 in two dtypes and of each FS path.
+    let h = H_PATHS.iter().filter(|p| p.0 >= 43).count();
+    let fs = S_PATHS.iter().filter(|p| p.0 >= 49).count();
+    assert_eq!((h, fs), (7, 6));
+    assert_eq!(mine.len(), 2 * (2 * h + fs));
+    assert_eq!(theirs, mine);
+}
+
 /// Every H path, forced, on shapes it takes, in F16 and BF16: exact products have the CPU's bits,
 /// rounded ones are within the GEMM class, and the scaled entries within theirs.
 #[test]
@@ -1181,7 +1563,7 @@ fn every_half_path_matches_the_cpu() {
             homura::randint(-8, 9, [n]).to(dtype)
         };
         for (path, name, layout, tiles) in H_PATHS {
-            let mut shapes = tiles.map_or(H_EDGES.to_vec(), h_tiles);
+            let mut shapes = h_shapes(name, tiles);
             if name == "h06w1_narrow" {
                 // M <= 16: one row, a K step, several slices with a tail, columns past a block.
                 shapes = vec![
@@ -1265,7 +1647,7 @@ fn vector_writebacks_of_scaled_products_have_the_cpus_bits() {
     let s9 = S9_PATHS.map(|(path, _, layout)| (DType::F32, path, layout));
     let half: Vec<(DType, i32, &str)> = H_PATHS
         .iter()
-        .filter(|(path, ..)| [14, 15, 16, 20, 21, 23].contains(path))
+        .filter(|(path, ..)| [14, 15, 16, 20, 21, 23, 43, 44, 45, 46, 47, 48].contains(path))
         .flat_map(|&(path, _, layout, _)| {
             [DType::F16, DType::BF16].map(|dtype| (dtype, path, layout))
         })
@@ -1333,6 +1715,58 @@ fn vector_writebacks_of_scaled_products_have_the_cpus_bits() {
                     };
                     assert_bitwise(&got, &input.baddbmm(&xc, &yc, b, a), &what);
                 }
+            }
+        }
+    }
+    // `hnt64` (path 55, N a multiple of 128 and K of 64) also uses `Out::scaled8`: check full and
+    // partial row tiles with 1-D bias, full matrix, transposed C, and multi-batch `baddbmm`.
+    for dtype in [DType::F16, DType::BF16] {
+        let small = |n: usize, seed: u64| {
+            homura::manual_seed(seed);
+            homura::randint(-8, 9, [n]).to(dtype)
+        };
+        for [m, k, n] in [[64usize, 64, 128], [70, 128, 256]] {
+            let [(xc, xg), (yc, yg)] = factors([m, k, n], 1, "NT", &small);
+            let (xc, xg) = (xc.select(0, 0), xg.select(0, 0));
+            let (yc, yg) = (yc.select(0, 0), yg.select(0, 0));
+            let inputs = [
+                values(dtype, n, 26),
+                values(dtype, m * n, 27).reshape([m, n]),
+                values(dtype, m * n, 28).reshape([n, m]).transpose(0, 1),
+            ];
+            for (i, input) in inputs.iter().enumerate() {
+                let input_gpu = if i == 2 {
+                    input.transpose(0, 1).to(GPU).transpose(0, 1)
+                } else {
+                    input.to(GPU)
+                };
+                for (beta, alpha) in COEFFICIENTS {
+                    let what = format!("hnt64 {dtype} {m}x{k}x{n} input {i} {beta} {alpha}");
+                    let (b, a) = (Scalar::Float(beta), Scalar::Float(alpha));
+                    let got = {
+                        let _f = force(55);
+                        input_gpu.addmm(&xg, &yg, b, a)
+                    };
+                    assert_bitwise(&got, &input.addmm(&xc, &yc, b, a), &what);
+                }
+            }
+            let batch = 2;
+            let [(xc, xg), (yc, yg)] = factors([m, k, n], batch, "NT", &small);
+            let binput = values(dtype, n, 29)
+                .reshape([1, 1, n])
+                .expand([batch, m, n]);
+            let binput_gpu = values(dtype, n, 29)
+                .to(GPU)
+                .reshape([1, 1, n])
+                .expand([batch, m, n]);
+            for (beta, alpha) in [(1.0, 1.0), (-3.0, 2.0), (0.0, 2.0)] {
+                let what = format!("hnt64 {dtype} b={batch} {m}x{k}x{n} {beta} {alpha}");
+                let (b, a) = (Scalar::Float(beta), Scalar::Float(alpha));
+                let got = {
+                    let _f = force(55);
+                    binput_gpu.baddbmm(&xg, &yg, b, a)
+                };
+                assert_bitwise(&got, &binput.baddbmm(&xc, &yc, b, a), &what);
             }
         }
     }
@@ -1512,6 +1946,79 @@ fn forced_paths_refuse_what_they_dont_take() {
             format!("matrix product path {path} can't take this description: a sum of batches")
         );
     }
+    // HS (43..=48) and hnt64 (55): refuse F32, wrong layouts, and (for hnt64) non-multiple N / K.
+    for path in [43, 44, 45, 46, 47, 48, 55] {
+        let m = message(&|| {
+            let _f = force(path);
+            drop(x.matmul(&y))
+        });
+        assert_eq!(
+            m,
+            format!("matrix product path {path} can't take this description: an F16 or BF16 path")
+        );
+    }
+    let hx = homura::ones_with([64, 64], GPU).to(DType::F16);
+    let hy_nt = homura::ones_with([128, 64], GPU)
+        .to(DType::F16)
+        .transpose(0, 1);
+    let hy_nn = homura::ones_with([64, 128], GPU).to(DType::F16);
+    // Wrong layout for HS NN (43) on NT, and HS NT (44) / hnt64 (55) on NN.
+    assert_eq!(
+        message(&|| {
+            let _f = force(43);
+            drop(hx.matmul(&hy_nt))
+        }),
+        "matrix product path 43 can't take this description: another layout"
+    );
+    for path in [44, 55] {
+        assert_eq!(
+            message(&|| {
+                let _f = force(path);
+                drop(hx.matmul(&hy_nn))
+            }),
+            format!("matrix product path {path} can't take this description: another layout")
+        );
+    }
+    // hnt64 refuses N not a multiple of 128 and K not a multiple of 64.
+    let hy_bad_n = homura::ones_with([64, 64], GPU)
+        .to(DType::F16)
+        .transpose(0, 1);
+    assert_eq!(
+        message(&|| {
+            let _f = force(55);
+            drop(hx.matmul(&hy_bad_n))
+        }),
+        "matrix product path 55 can't take this description: sizes that aren't multiples of 1, 128, 64"
+    );
+    let hx_bad_k = homura::ones_with([64, 32], GPU).to(DType::F16);
+    let hy_bad_k = homura::ones_with([128, 32], GPU)
+        .to(DType::F16)
+        .transpose(0, 1);
+    assert_eq!(
+        message(&|| {
+            let _f = force(55);
+            drop(hx_bad_k.matmul(&hy_bad_k))
+        }),
+        "matrix product path 55 can't take this description: sizes that aren't multiples of 1, 128, 64"
+    );
+    // FS (49..=54): refuse F16 and wrong layouts.
+    for path in 49..=54 {
+        let m = message(&|| {
+            let _f = force(path);
+            drop(hx.matmul(&hy_nn))
+        });
+        assert_eq!(
+            m,
+            format!("matrix product path {path} can't take this description: an F32 path")
+        );
+    }
+    assert_eq!(
+        message(&|| {
+            let _f = force(50);
+            drop(x.matmul(&y))
+        }),
+        "matrix product path 50 can't take this description: another layout"
+    );
 }
 
 /// The writeback rounds `beta * c` before adding `alpha * p` (`-ffp-contract=off`, no fused

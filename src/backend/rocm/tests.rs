@@ -1772,20 +1772,27 @@ fn gemm_selection_follows_the_measured_rules() {
     use ffi::*;
     let (nn, nt, tn) = (HMR_GEMM_NN, HMR_GEMM_NT, HMR_GEMM_TN);
     let cases = [
-        // NN: M >= 128, N >= 128, K >= 64 take S9v2 (M4 step 5d, rocm-exp V2); smaller shapes keep
-        // S8/S7 (M <= 16 narrow, 16 < M < 128 or K < 64 or N < 128 tile / split-K).
-        (nn, [1, 1, 4096, 4096], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 16, 11008, 4096], HMR_GEMM_S08C_NARROW_T256),
-        // 16 < M < 128, one batch ([batch, M, K, N]): S9v2's split-K from K = 1024 on, and from
-        // K = 256 on up to N = 1024 or M = 32 (M4-Perf step 1).
+        // NN, NT (from M = 2) and TN with M <= 64 take FS (M4-Perf step 2) where it takes the
+        // description; M >= 128, N >= 128, K >= 64 take S9v2 (M4 step 5d, rocm-exp V2); the shapes
+        // between keep S8/S7 (K < 64 or N < 128 tile, else split-K).
+        (nn, [1, 1, 4096, 4096], HMR_GEMM_FS_NN),
+        (nn, [1, 16, 11008, 4096], HMR_GEMM_FS_NN),
+        (nn, [1, 64, 4096, 4096], HMR_GEMM_FS_NN),
+        (nn, [1, 64, 1, 1], HMR_GEMM_FS_NN),
+        (nn, [3, 64, 4096, 4096], HMR_GEMM_FS_NN),
+        (nn, [1, 65, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        // 64 < M < 128, one batch ([batch, M, K, N]): S9v2's split-K from K = 1024 on, and from
+        // K = 256 on up to N = 1024 or M = 32 (M4-Perf step 1; M <= 32 now only where FS refuses
+        // a factor spanning 2^31 bytes or more).
         (nn, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
         (nn, [1, 127, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NN),
-        (nn, [1, 17, 1024, 11008], HMR_GEMM_S09V2_PWS4_BXS_NN),
-        (nn, [1, 33, 1023, 1024], HMR_GEMM_S09V2_PWS4_BXS_NN),
-        (nn, [1, 33, 1023, 1025], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 33, 1024, 1025], HMR_GEMM_S09V2_PWS4_BXS_NN),
-        (nn, [1, 32, 256, 11008], HMR_GEMM_S09V2_PWS4_BXS_NN),
-        (nn, [1, 32, 255, 64], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 65, 1024, 11008], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 65, 1023, 1024], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 65, 1023, 1025], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 65, 1024, 1025], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 65, 255, 64], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 32, 256, 1 << 21], HMR_GEMM_S09V2_PWS4_BXS_NN),
+        (nn, [1, 32, 255, 1 << 23], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [1, 127, 256, 1024], HMR_GEMM_S09V2_PWS4_BXS_NN),
         (nn, [2, 127, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [1, 128, 63, 4096], HMR_GEMM_S08A_S7A5_UNAL),
@@ -1833,13 +1840,13 @@ fn gemm_selection_follows_the_measured_rules() {
         (nn, [1, 8192, 8192, 8192], HMR_GEMM_S09V2_PW_BXS_NN),
         (nn, [1, 8193, 8193, 8193], HMR_GEMM_S09V2_PW_BXS_NN),
         // Batches: no split-K (measured with one batch only); total grid blocks = tiles * batch.
-        (nn, [2, 1, 4096, 4096], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [2, 1, 4096, 4096], HMR_GEMM_FS_NN),
         (nn, [2, 127, 11008, 4096], HMR_GEMM_S08A_S7A5_UNAL),
         (nn, [2, 128, 11008, 4096], HMR_GEMM_S09V2_PH_BXS_NN),
         (nn, [2, 1024, 1024, 1024], HMR_GEMM_S09V2_PW_BXS_NN),
         // NT.
         (nt, [1, 1, 4096, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [3, 16, 4096, 11008], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [3, 16, 4096, 11008], HMR_GEMM_FS_NT),
         (nt, [1, 127, 11008, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
         (nt, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_BXS_NT),
         (nt, [1, 127, 255, 4096], HMR_GEMM_S08B_S7G1_NT),
@@ -1859,48 +1866,64 @@ fn gemm_selection_follows_the_measured_rules() {
         (nt, [1, 4097, 4097, 4097], HMR_GEMM_S09V2_PW_BXS_NT),
         // The narrow paths need k >= 32 M (NN) or 16 M (TN); NT needs the bound of its table for
         // the r rows of its instance (M rounded up to a power of two) and n < 4096, < 8192 or
-        // larger (round 138, R161); below, the layout's tile path.
-        (nn, [1, 1, 32, 4096], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 1, 31, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 4, 128, 4096], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 4, 127, 4096], HMR_GEMM_S08A_S7A5_UNAL),
-        (nn, [1, 16, 512, 256], HMR_GEMM_S08C_NARROW_T256),
-        (nn, [1, 16, 511, 256], HMR_GEMM_S08A_S7A5_UNAL),
+        // larger (round 138, R161); below, the layout's tile path. FS takes these shapes except NT
+        // at M = 1, so the other bounds are checked where FS refuses (a factor of 2^31 bytes or
+        // more: N = 2^25).
+        (nn, [1, 1, 32, 1 << 25], HMR_GEMM_S08C_NARROW_T256),
+        (nn, [1, 1, 31, 1 << 25], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 4, 128, 1 << 25], HMR_GEMM_S08C_NARROW_T256),
+        (nn, [1, 4, 127, 1 << 25], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 16, 512, 1 << 25], HMR_GEMM_S08C_NARROW_T256),
+        (nn, [1, 16, 511, 1 << 25], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 4, 127, 4096], HMR_GEMM_FS_NN),
         (nt, [1, 1, 16, 4096], HMR_GEMM_S08B_NARROW_NT),
         (nt, [1, 1, 15, 4096], HMR_GEMM_S08B_S8A1_NT),
         (nt, [1, 1, 15, 256], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 2, 16, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 3, 24, 256], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 3, 23, 256], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 3, 40, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 3, 39, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 4, 24, 11008], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 4, 23, 11008], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 5, 64, 1024], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 5, 63, 1024], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 5, 80, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 5, 79, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 8, 80, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 9, 80, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 9, 192, 256], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 9, 144, 256], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 9, 352, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 9, 144, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [3, 16, 192, 2048], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [3, 16, 191, 2048], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [3, 16, 352, 4096], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [3, 16, 351, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 16, 256, 4096], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 16, 256, 8191], HMR_GEMM_S08B_S8A1_NT),
-        (nt, [1, 16, 256, 8192], HMR_GEMM_S08B_NARROW_NT),
-        (nt, [1, 16, 255, 11008], HMR_GEMM_S08B_S8A1_NT),
-        (tn, [1, 16, 256, 4096], HMR_GEMM_S08B_NARROW_TN),
-        (tn, [1, 16, 255, 4096], HMR_GEMM_S08B_S7G1_TN),
-        (tn, [1, 2, 32, 4096], HMR_GEMM_S08B_NARROW_TN),
-        (tn, [1, 2, 31, 4096], HMR_GEMM_S08B_S7G1_TN),
+        (nt, [1, 1, 16, 8192], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [1, 2, 16, 4096], HMR_GEMM_FS_NT),
+        (nt, [1, 2, 15, 256], HMR_GEMM_FS_NT),
+        (nt, [1, 3, 24, 1 << 25], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [1, 3, 23, 1 << 25], HMR_GEMM_S08B_S8A1_NT),
+        (nt, [1, 5, 80, 1 << 25], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [1, 5, 79, 1 << 25], HMR_GEMM_S08B_S8A1_NT),
+        (nt, [1, 9, 256, 1 << 25], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [1, 9, 255, 1 << 25], HMR_GEMM_S08B_S8A1_NT),
+        (nt, [1, 16, 255, 11008], HMR_GEMM_FS_NT),
+        (nt, [3, 16, 351, 4096], HMR_GEMM_FS_NT),
+        (nt, [1, 64, 4096, 4096], HMR_GEMM_FS_NT),
+        // NT keeps the S paths at M <= 8 from K = 8192 on, and past M = 32 for K <= 128 with
+        // N times the batches from 4096 on.
+        (nt, [1, 8, 8192, 4096], HMR_GEMM_S08B_NARROW_NT),
+        (nt, [1, 8, 8191, 4096], HMR_GEMM_FS_NT),
+        (nt, [1, 9, 8192, 4096], HMR_GEMM_FS_NT),
+        (nt, [32, 33, 64, 128], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [32, 32, 64, 128], HMR_GEMM_FS_NT),
+        (nt, [31, 64, 64, 128], HMR_GEMM_FS_NT),
+        (nt, [32, 64, 129, 128], HMR_GEMM_FS_NT),
+        (nt, [1, 64, 128, 4096], HMR_GEMM_S08B_S7G1_NT),
+        (nt, [1, 64, 128, 4095], HMR_GEMM_FS_NT),
+        // Past M = 64, the swapped forms for N <= 32, and for N <= 64 from K = 256 on (NT: 1024).
+        (nn, [1, 65, 64, 16], HMR_GEMM_FS_NN_SWAP),
+        (nn, [1, 8192, 64, 32], HMR_GEMM_FS_NN_SWAP),
+        (nn, [1, 8192, 64, 33], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 8192, 256, 64], HMR_GEMM_FS_NN_SWAP),
+        (nn, [1, 8192, 255, 64], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [1, 8192, 4096, 65], HMR_GEMM_S08A_S7A5_UNAL),
+        (nn, [32, 512, 512, 64], HMR_GEMM_FS_NN_SWAP),
+        (nt, [1, 8192, 64, 32], HMR_GEMM_FS_NT_SWAP),
+        (nt, [1, 8192, 1024, 64], HMR_GEMM_FS_NT_SWAP),
+        (nt, [1, 8192, 1023, 64], HMR_GEMM_S08B_S8A1_NT),
+        (tn, [1, 8192, 64, 32], HMR_GEMM_FS_TN_SWAP),
+        (tn, [1, 8192, 256, 64], HMR_GEMM_FS_TN_SWAP),
+        (tn, [1, 8192, 255, 64], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 16, 256, 1 << 25], HMR_GEMM_S08B_NARROW_TN),
+        (tn, [1, 16, 255, 1 << 25], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 2, 32, 1 << 25], HMR_GEMM_S08B_NARROW_TN),
+        (tn, [1, 2, 31, 1 << 25], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 2, 31, 4096], HMR_GEMM_FS_TN),
         // TN.
-        (tn, [1, 16, 4096, 4096], HMR_GEMM_S08B_NARROW_TN),
-        (tn, [2, 16, 4096, 4096], HMR_GEMM_S08B_S7G1_TN),
+        (tn, [1, 16, 4096, 4096], HMR_GEMM_FS_TN),
+        (tn, [2, 16, 4096, 4096], HMR_GEMM_FS_TN),
         (tn, [1, 127, 4096, 4096], HMR_GEMM_S09V2_PWS4_B_TN),
         (tn, [1, 127, 255, 4096], HMR_GEMM_S08B_S7G1_TN),
         (tn, [1, 128, 63, 4096], HMR_GEMM_S08B_S7G1_TN),
@@ -1960,7 +1983,7 @@ fn gemm_selection_follows_the_measured_rules() {
     d.sum_batches = 1;
     assert_eq!(super::matmul::select(&d).0, HMR_GEMM_GENERIC);
     d.batch = 1;
-    assert_eq!(super::matmul::select(&d).0, HMR_GEMM_S08A_S7A5_UNAL);
+    assert_eq!(super::matmul::select(&d).0, HMR_GEMM_FS_NN);
     // S9v2 split-K workspace uses only non-empty slices: K <= 16 needs 0 bytes (1 slice),
     // K = 65 and K = 80 with per = 32 use 3 slices (never 4 with an empty trailing slice), while
     // K = 64 (per = 16) and K = 97 (per = 32) use 4 slices.
@@ -1996,18 +2019,18 @@ fn gemm_selection_falls_back_from_a_refused_preference() {
 }
 
 /// A TT path's workspace holds the transposed factor and then what the product on it needs:
-/// here 64 x 2048 F32 elements and S9v2's four split-K slices of 64 x 256.
+/// here 96 x 2048 F32 elements and S9v2's four split-K slices of 96 x 256.
 #[test]
 fn gemm_tt_workspace_includes_the_inner_paths() {
     use ffi::*;
-    let d = sized_desc(HMR_GEMM_TT, [1, 64, 2048, 256]);
+    let d = sized_desc(HMR_GEMM_TT, [1, 96, 2048, 256]);
     assert_eq!(super::matmul::select(&d).0, HMR_GEMM_TT_A_NT);
     let mut bytes = 0i64;
     // SAFETY: a valid description and out-pointer; nothing at the addresses is read.
     super::expect(super::call(unsafe {
         hmr_gemm_workspace(&d, HMR_GEMM_TT_A_NT, &mut bytes)
     }));
-    assert_eq!(bytes, (64 * 2048 + 4 * 64 * 256) * 4);
+    assert_eq!(bytes, (96 * 2048 + 4 * 96 * 256) * 4);
 }
 
 /// When the smaller TT factor's path is refused, the rules try transposing the other factor
@@ -2054,23 +2077,73 @@ fn gemm_tt_rejects_an_unaligned_workspace() {
     );
 }
 
-/// The half precision rules: rocm-exp's measured preferences (LOG-H.md, the H series'
-/// configuration table, F32 accumulation) where the H paths take the description.
+/// Empty descriptions (`m == 0` or `n == 0`) must not divide by zero in `fs::config`, and huge
+/// broadcast batches must not overflow signed 64-bit block counts in `h_preferred` (`hnt64`) or
+/// `hs::config`.
+#[test]
+fn gemm_selection_handles_empty_dims_and_huge_batches() {
+    use ffi::*;
+    // Empty F32 NT (m = 0, k = 4096, n = 4096): FS refuses empty products instead of dividing by
+    // zero in `fs::config`.
+    let empty_nt = sized_desc(HMR_GEMM_NT, [1, 0, 4096, 4096]);
+    let (path, layout) = super::matmul::select(&empty_nt);
+    assert_eq!(layout, HMR_GEMM_NT);
+    assert_ne!(path, HMR_GEMM_FS_NT);
+    let mut bytes = -1i64;
+    // SAFETY: valid descriptor and out-pointer; nothing at the addresses is read.
+    let err = super::call(unsafe { hmr_gemm_workspace(&empty_nt, HMR_GEMM_FS_NT, &mut bytes) })
+        .expect_err("FS must refuse empty products");
+    assert_eq!(err.status, HMR_INVALID);
+
+    // Huge broadcast batch on F16 NT (128 x 64 x 128): must not wrap negative and drop `hnt64`.
+    let mut big_nt = sized_desc(HMR_GEMM_NT, [1, 128, 64, 128]);
+    big_nt.dtype = crate::DType::F16 as i32;
+    big_nt.batch = 1i64 << 62;
+    big_nt.a_strides[0] = 0;
+    big_nt.b_strides[0] = 0;
+    assert_eq!(super::matmul::select(&big_nt).0, HMR_GEMM_HNT64);
+
+    // Huge broadcast batch on F16 NN (64 x 4096 x 4096): must select HS cleanly without UB.
+    let mut big_nn = sized_desc(HMR_GEMM_NN, [1, 64, 4096, 4096]);
+    big_nn.dtype = crate::DType::F16 as i32;
+    big_nn.batch = 1i64 << 60;
+    big_nn.a_strides[0] = 0;
+    big_nn.b_strides[0] = 0;
+    assert_eq!(super::matmul::select(&big_nn).0, HMR_GEMM_HS_NN);
+}
+
+/// The half precision rules: the HS family's measured preferences (M4-Perf step 2), then
+/// rocm-exp's (LOG-H.md, the H series' configuration table, F32 accumulation), where the paths
+/// take the description.
 #[test]
 fn gemm_half_selection_follows_the_measured_rules() {
     use ffi::*;
     let (nn, nt, tn) = (HMR_GEMM_NN, HMR_GEMM_NT, HMR_GEMM_TN);
     let cases = [
-        // NN.
-        (nn, [1, 1, 4096, 4096], HMR_GEMM_H06W1_NARROW),
-        // One row ([batch, M, N, K]): split-K from K = 1024 on up to N = 6144.
-        (nn, [1, 1, 896, 4096], HMR_GEMM_H06W1_NARROW),
-        (nn, [1, 1, 6144, 1024], HMR_GEMM_H06W1_NARROW),
-        (nn, [1, 1, 6145, 1024], HMR_GEMM_H06C_4A),
-        (nn, [1, 1, 6144, 1023], HMR_GEMM_H06C_4A),
-        (nn, [2, 1, 4096, 4096], HMR_GEMM_H06C_4A),
-        (nn, [1, 1, 11008, 4096], HMR_GEMM_H06C_4A),
-        (nn, [1, 16, 4096, 4096], HMR_GEMM_H06C_4A),
+        // NN ([batch, M, N, K]). HS (M4-Perf step 2) for M <= 64, except N >= 12288 at
+        // K <= 4096 (the edge kernel).
+        (nn, [1, 1, 4096, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 1, 896, 4096], HMR_GEMM_HS_NN),
+        (nn, [2, 1, 4096, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 1, 11008, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 1, 14336, 4096], HMR_GEMM_H06C_4A),
+        (nn, [1, 1, 14336, 4097], HMR_GEMM_HS_NN),
+        (nn, [1, 16, 4096, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 64, 4096, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 64, 12288, 4096], HMR_GEMM_H06C_4A),
+        (nn, [1, 65, 4096, 4096], HMR_GEMM_H06C_4A),
+        // M of 65-128 with N <= 1024, one batch.
+        (nn, [1, 128, 1024, 4096], HMR_GEMM_HS_NN),
+        (nn, [1, 128, 1025, 4096], HMR_GEMM_H06C_4A),
+        (nn, [2, 128, 1024, 4096], HMR_GEMM_H06NNG_4X),
+        // N <= 64 up to M = 8192 (N <= 128 with one batch up to M = 2048); swapped from
+        // M = 8192 with K >= 4096.
+        (nn, [1, 2048, 128, 512], HMR_GEMM_HS_NN),
+        (nn, [32, 2048, 64, 2048], HMR_GEMM_HS_NN),
+        (nn, [1, 8192, 64, 2048], HMR_GEMM_HS_NN),
+        (nn, [1, 8192, 64, 4096], HMR_GEMM_HS_NN_SWAP),
+        (nn, [1, 8192, 128, 4096], HMR_GEMM_HS_NN_SWAP),
+        (nn, [32, 128, 128, 128], HMR_GEMM_H06NNG_4X),
         (nn, [1, 128, 4096, 4096], HMR_GEMM_H06NNG_4X),
         (nn, [1, 128, 4096, 11008], HMR_GEMM_H06NNG_4X),
         (nn, [1, 128, 11008, 4096], HMR_GEMM_H04A),
@@ -2095,12 +2168,43 @@ fn gemm_half_selection_follows_the_measured_rules() {
         // NT.
         (nt, [1, 1, 4096, 4096], HMR_GEMM_H06NTW32),
         (nt, [1, 16, 4096, 11008], HMR_GEMM_H06NTW32),
-        (nt, [1, 16, 4096, 100], HMR_GEMM_H06FK_NT4A),
-        (nt, [1, 128, 4096, 4096], HMR_GEMM_H06NTGP_4X),
-        (nt, [1, 128, 11008, 4096], HMR_GEMM_H06NTGP_4X),
-        (nt, [1, 128, 4096, 11008], HMR_GEMM_H06NTN_4A),
+        (nt, [1, 16, 4096, 100], HMR_GEMM_HS_NT),
+        (nt, [1, 16, 4096, 128], HMR_GEMM_HS_NT),
+        (nt, [1, 16, 4080, 4096], HMR_GEMM_HS_NT),
+        (nt, [1, 8192, 64, 4096], HMR_GEMM_HS_NT_SWAP),
+        (nt, [1, 8192, 64, 2048], HMR_GEMM_HS_NT),
+        // hnt64 (M4-Perf step 2b) for N a multiple of 128 and K of 64: M 17-128 from 32 blocks
+        // of 64 x 128 ...
+        (nt, [1, 17, 4096, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 32, 4096, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 64, 4096, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 64, 3968, 4096], HMR_GEMM_HS_NT),
+        (nt, [2, 64, 2048, 4096], HMR_GEMM_HNT64),
+        (nt, [2, 64, 1920, 4096], HMR_GEMM_HS_NT),
+        (nt, [1, 65, 2048, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 128, 1920, 4096], HMR_GEMM_H06NTGP_4X),
+        (nt, [1, 128, 4096, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 128, 11008, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 128, 4096, 11008], HMR_GEMM_HNT64),
+        (nt, [1, 128, 4096, 4064], HMR_GEMM_H06NTGP_4X),
+        (nt, [1, 128, 4032, 4096], HMR_GEMM_H06FK_NT4A),
+        // ... any number up to M = 256 ...
+        (nt, [1, 129, 128, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 256, 256, 1024], HMR_GEMM_HNT64),
+        // ... up to 512 with N <= 2048 or K a multiple of 8192 ...
+        (nt, [1, 257, 2048, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 257, 2176, 4096], HMR_GEMM_H06FK_NT4A),
+        (nt, [1, 512, 4096, 8192], HMR_GEMM_HNT64),
+        (nt, [1, 512, 4096, 12288], HMR_GEMM_H06NTK_N256),
+        (nt, [1, 513, 2048, 4096], HMR_GEMM_H06FK_NT256),
+        // ... and up to 1024 with N <= 1024 or such K and N <= 16384.
+        (nt, [1, 1024, 1024, 1024], HMR_GEMM_HNT64),
+        (nt, [1, 1024, 1024, 4096], HMR_GEMM_HNT64),
+        (nt, [1, 1024, 1152, 4096], HMR_GEMM_H06FK_NT256),
+        (nt, [1, 1024, 16384, 8192], HMR_GEMM_HNT64),
+        (nt, [1, 1024, 16512, 8192], HMR_GEMM_H06FK_NT256),
+        (nt, [1, 1025, 1024, 4096], HMR_GEMM_H06FK_NT256),
         (nt, [1, 1000, 1000, 1000], HMR_GEMM_H06FK_NT4A),
-        (nt, [1, 1024, 1024, 1024], HMR_GEMM_H06NTN_4A),
         (nt, [1, 2048, 2048, 2048], HMR_GEMM_H06NTK_N256),
         (nt, [1, 4096, 4096, 4096], HMR_GEMM_H06NTK_N256),
         (nt, [1, 2048, 2080, 2048], HMR_GEMM_H06FK_NT256),
@@ -2117,10 +2221,13 @@ fn gemm_half_selection_follows_the_measured_rules() {
         (nt, [1, 16384, 3200, 256], HMR_GEMM_H06FK_NT4A),
         (nt, [1, 131072, 128, 2048], HMR_GEMM_H06FK_NT256),
         // TN (M = 1 is NN in memory).
-        (tn, [1, 16, 4096, 4096], HMR_GEMM_H06TZ_4A),
-        (tn, [1, 16, 4096, 11008], HMR_GEMM_H06TZ_4A),
-        (tn, [1, 16, 11008, 4096], HMR_GEMM_H06TNGB_4X),
-        (tn, [1, 5, 300, 77], HMR_GEMM_H06FK_TN4A),
+        (tn, [1, 16, 4096, 4096], HMR_GEMM_HS_TN),
+        (tn, [1, 16, 4096, 11008], HMR_GEMM_HS_TN),
+        (tn, [1, 16, 11008, 4096], HMR_GEMM_HS_TN),
+        (tn, [1, 16, 14336, 4096], HMR_GEMM_H06FK_TN4A),
+        (tn, [1, 5, 300, 77], HMR_GEMM_HS_TN),
+        // Unswapped also at M = 8192, K >= 4096 (the swapped TN is up to 15% slower there).
+        (tn, [1, 8192, 64, 4096], HMR_GEMM_HS_TN),
         (tn, [1, 128, 4096, 4096], HMR_GEMM_H06TNG_4X),
         (tn, [1, 128, 11008, 4096], HMR_GEMM_H06TN_4A),
         (tn, [1, 1000, 1000, 1000], HMR_GEMM_H06FK_TN4A),
@@ -2258,8 +2365,9 @@ fn gemm_fold_merges_batches_that_share_b() {
             d.a_strides
         );
     }
-    // The folded description is chosen for: four rows of a long k take the narrow path.
-    let mut d = sized_desc(HMR_GEMM_NN, [4, 1, 4096, 11008]);
+    // The folded description is chosen for: four rows of a long k take the narrow path (with a
+    // factor of 2^31 bytes, which FS refuses).
+    let mut d = sized_desc(HMR_GEMM_NN, [4, 1, 4096, 1 << 17]);
     d.b_strides[0] = 0;
     assert_eq!(super::matmul::select(&d).0, HMR_GEMM_S08A_S7A5_UNAL);
     assert_eq!(

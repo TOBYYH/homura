@@ -14,10 +14,16 @@ All notable changes to this project are documented in this file. The format is b
   factor into a temporary buffer and use the kernels of the other layouts, except for small
   products. When a layout's preferred kernel can't take a shape, an any-shape kernel of the same
   layout is tried before the generic one.
-- On ROCm, F32 matrix products with 16 < M < 128 and a long K use the split-K kernels, and
-  F16 / BF16 products with one row and a long K a narrower kernel.
-- A ROCm matrix product that now takes another kernel (the cases above) adds in another order,
-  so its rounded result bits can differ from 0.5.0's.
+- On ROCm, F32 matrix products with `M <= 64` (and tall products with `N <= 32`, or `N <= 64`
+  from `K = 256`, `NT` from `K = 1024`) use a new wave-split family (`fs_*`) without a workspace;
+  single-batch F32 products with `64 < M < 128` and a long `K` use the split-K `s09v2` kernels.
+- On ROCm, F16 and BF16 matrix products with few rows or narrow `N` (`M <= 64`, `M <= 128` with
+  `N <= 1024`, or tall products with `M <= 8192` and `N <= 64` / `128`) use a new wave-split WMMA
+  family (`hs_*`) without a workspace; F16 and BF16 `NT` products with `16 < M <= 1024` (when `N`
+  is a multiple of 128 and `K` of 64) use a new 64 x 128 double-buffered WMMA kernel (`hnt64`).
+- A ROCm matrix product that now takes another kernel (the TT, split-K, `fs_*`, `hs_*` and
+  `hnt64` paths above) adds in another order, so its rounded result bits can differ from 0.5.0's
+  (while remaining bit-identical across runs of the same build).
 - On ROCm, matrix products with a bias or coefficients (`addmm`, a linear layer with a bias)
   write more of their results with vector stores, with the same bits.
 

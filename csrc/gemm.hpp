@@ -155,4 +155,18 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout);
 int64_t h_workspace(int32_t path, const hmr_gemm_desc &d);
 void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream);
 
+// The HS family (csrc/gemm_hs.hip, run through the H series' functions): why `path` doesn't take
+// `d` beyond the H series' common reasons ("": it does), the HS path the measurements prefer for
+// `d` (-1: none; h_preferred tries it first), and queues `d` along `path` on `stream`.
+std::string hs_refusal(int32_t path, const hmr_gemm_desc &d);
+int32_t hs_preferred(const hmr_gemm_desc &d, int layout);
+void hs_launch(int32_t path, const hmr_gemm_desc &d, hipStream_t stream);
+
+// The FS family (csrc/gemm_fs.hip, run through the S series' functions), as HS: why `path`
+// doesn't take `d` beyond the S series' common reasons, the FS path the measurements prefer for
+// `d` (-1: none; s_preferred tries it first), and queues `d` along `path` on `stream`.
+std::string fs_refusal(int32_t path, const hmr_gemm_desc &d);
+int32_t fs_preferred(const hmr_gemm_desc &d, int layout);
+void fs_launch(int32_t path, const hmr_gemm_desc &d, hipStream_t stream);
+
 }  // namespace hmr

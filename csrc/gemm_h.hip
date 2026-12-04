@@ -17,228 +17,11 @@
 
 #include <algorithm>
 
-#include "gemm.hpp"
+#include "gemm_h.hpp"
 
 namespace hmr {
 namespace {
 namespace h {
-
-typedef _Float16 h8 __attribute__((ext_vector_type(8)));
-typedef __bf16 b8 __attribute__((ext_vector_type(8)));
-typedef float f8 __attribute__((ext_vector_type(8)));
-typedef unsigned short u8 __attribute__((ext_vector_type(8)));
-// The loads and stores of 8 elements need only the elements' 2-byte alignment (gfx12 in the
-// driver's default unaligned mode, rocm-exp H2).
-typedef u8 u8a __attribute__((aligned(2)));
-typedef __amdgpu_buffer_rsrc_t rsrc_t;
-
-constexpr int64_t kMaxGridYZ = 65535;
-// The factors' spans in bytes stay below this (32-bit offsets and buffer ranges).
-constexpr int64_t kMaxSpanBytes = int64_t{1} << 31;
-
-// One 16 x 16 x 16 product with an f32 accumulator. A and B fragments hold 8 elements per lane:
-// A: i = t % 16, k = (t / 16) * 8 + e; B: j = t % 16, k as in A; the accumulator:
-// i = t % 16, j = (t / 16) * 8 + e. The programs pass B's fragment first (their tiles are the
-// transposes), which this keeps.
-template <int DT>
-__device__ __forceinline__ f8 mma(u8 b, u8 a, f8 c) {
-    if constexpr (DT == HMR_F16) {
-        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(h8, b),
-                                                                __builtin_bit_cast(h8, a), c);
-    } else {
-        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(__builtin_bit_cast(b8, b),
-                                                                 __builtin_bit_cast(b8, a), c);
-    }
-}
-
-// Rounding to the dtype, to nearest even (the instructions: the programs' conversion).
-template <int DT>
-__device__ __forceinline__ uint16_t round_to(float f) {
-    if constexpr (DT == HMR_F16) {
-        return __builtin_bit_cast(uint16_t, static_cast<_Float16>(f));
-    } else {
-        return __builtin_bit_cast(uint16_t, static_cast<__bf16>(f));
-    }
-}
-
-// The writeback's form, fixed for a block: SCALED (beta * c + alpha * p, or alpha * p) or the
-// product itself; FAST, a block within the output whose rows have unit stride, with the product
-// itself (the common case, whose writeback is the programs' own).
-template <bool SCALED, bool FAST>
-struct Form {
-    static constexpr bool scaled = SCALED;
-    static constexpr bool fast = FAST;
-};
-
-// The output of a product for output batch `ob`; VEC (scaled products): the writeback by vector
-// operations where the input's columns have unit stride, else one element at a time; SC: a scaled product (beta * c + alpha * p),
-// a launch of its own (the scaled writeback's code, even unexecuted, slows the other kernels
-// 2-6% on 1-block-per-CU shapes: M4 step 5b).
-template <int DT, bool SC, bool VEC = true>
-struct Out {
-    hmr_gemm_desc d;
-    int64_t ob;
-
-    // The output element of the f32 product `p` with the input element at `c` (read when
-    // reads_input), as write<DT> (csrc/gemm.hpp): alpha * p, then beta * c + that, in f32,
-    // rounded to the dtype once.
-    template <bool SCALED>
-    __device__ __forceinline__ uint16_t value(float p, const uint16_t *c) const {
-        if constexpr (!SCALED) {
-            return round_to<DT>(p);
-        } else {
-            const float alpha = static_cast<float>(d.alpha), beta = static_cast<float>(d.beta);
-            const float a = alpha == 1.0f ? p : p * alpha;
-            if (!d.reads_input) return round_to<DT>(a);
-            const float v = up<DT>(*c);
-            return round_to<DT>(beta == 1.0f ? v + a : v * beta + a);
-        }
-    }
-
-    // value<true> of 8 elements whose inputs are consecutive at `c` (read when reads_input; a row
-    // of a 1-D bias, say), by vector operations in the same order.
-    __device__ __forceinline__ u8 scaled8(f8 p, const uint16_t *c) const {
-        const float alpha = static_cast<float>(d.alpha), beta = static_cast<float>(d.beta);
-        f8 r = alpha == 1.0f ? p : p * alpha;
-        if (d.reads_input) {
-            const u8 bits = *reinterpret_cast<const u8a *>(c);
-            f8 v;
-            if constexpr (DT == HMR_F16) {
-                v = __builtin_convertvector(__builtin_bit_cast(h8, bits), f8);
-            } else {
-                typedef unsigned u32x8 __attribute__((ext_vector_type(8)));
-                v = __builtin_bit_cast(f8, __builtin_convertvector(bits, u32x8) << 16);
-            }
-            r = beta == 1.0f ? v + r : v * beta + r;
-        }
-        if constexpr (DT == HMR_F16) {
-            return __builtin_bit_cast(u8, __builtin_convertvector(r, h8));
-        } else {
-            return __builtin_bit_cast(u8, __builtin_convertvector(r, b8));
-        }
-    }
-
-    // Elements (i, c + e) for e < 8, those within the output: one 16-byte store for 8 columns in
-    // a row of unit stride (the programs' vector store), else one at a time in a short loop.
-    // FAST: all 8 are within the output, in a row of unit stride.
-    template <class F>
-    __device__ __forceinline__ void put8(int64_t i, int64_t c, f8 v) const {
-        if (!F::fast && i >= d.m) return;
-        uint16_t *o = static_cast<uint16_t *>(d.out) + ob * d.out_strides[0] + i * d.out_strides[1];
-        const uint16_t *in = F::scaled ? static_cast<const uint16_t *>(d.c) + ob * d.c_strides[0] + i * d.c_strides[1]
-                                       : nullptr;
-        const int64_t os = d.out_strides[2], cs = d.c_strides[2];
-        if (F::fast || (c + 8 <= d.n && os == 1)) {
-            u8 r;
-            if constexpr (!F::scaled) {
-                // The programs' conversion of a whole vector.
-                if constexpr (DT == HMR_F16) {
-                    r = __builtin_bit_cast(u8, __builtin_convertvector(v, h8));
-                } else {
-                    r = __builtin_bit_cast(u8, __builtin_convertvector(v, b8));
-                }
-            } else if (!VEC || (d.reads_input && cs != 1)) {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) r[e] = value<true>(v[e], in + (c + e) * cs);
-            } else {
-                r = scaled8(v, in + c);
-            }
-            *reinterpret_cast<u8a *>(o + c) = r;
-        } else {
-            // A loop, not unrolled, that rotates the vector (no dynamic indexing): the rare case
-            // is kept small.
-#pragma unroll 1
-            for (int e = 0; e < 8 && c + e < d.n; ++e) {
-                o[(c + e) * os] = value<F::scaled>(v[0], in + (c + e) * cs);
-                v = __builtin_shufflevector(v, v, 1, 2, 3, 4, 5, 6, 7, 0);
-            }
-        }
-    }
-
-    // Element (i, j), within the output.
-    __device__ __forceinline__ void put1(int64_t i, int64_t j, float v) const {
-        uint16_t *o = static_cast<uint16_t *>(d.out) + ob * d.out_strides[0] + i * d.out_strides[1] + j * d.out_strides[2];
-        const uint16_t *in = static_cast<const uint16_t *>(d.c) + ob * d.c_strides[0] + i * d.c_strides[1] + j * d.c_strides[2];
-        *o = value<SC>(v, in);
-    }
-
-    // Calls f(Form<SC, FAST>{}) for the block of rows i0.. i0 + rows and columns j0.. j0 + cols:
-    // one uniform branch, so that each form's writeback is straight-line code.
-    template <class F>
-    __device__ __forceinline__ void form(int64_t i0, int64_t j0, int rows, int cols, F f) const {
-        if constexpr (SC) {
-            f(Form<true, false>{});
-        } else if (i0 + rows <= d.m && j0 + cols <= d.n && d.out_strides[2] == 1) {
-            f(Form<false, true>{});
-        } else {
-            f(Form<false, false>{});
-        }
-    }
-};
-
-// ---- Buffer loads of the any-shape kernels (rocm-exp H6a) ------------------------------------
-
-// Elements of a rows x cols matrix with leading dimension ld, up to its last element.
-__device__ __forceinline__ unsigned span(int rows, int cols, int ld) {
-    return unsigned(rows - 1) * ld + cols;
-}
-
-// A buffer over the first n elements of p. Reads past the range are zero, per dword: a dword
-// that straddles the end reads as zero too.
-__device__ __forceinline__ rsrc_t rsrc(const uint16_t *p, unsigned n) {
-    return __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t *>(p), 0, int(2 * n), 0x31004000);
-}
-
-// 8 consecutive elements from element offset off (zero past the range).
-__device__ __forceinline__ u8 ld8(rsrc_t r, unsigned off) {
-    return __builtin_bit_cast(u8, __builtin_amdgcn_raw_buffer_load_b128(r, int(2 * off), 0, 0));
-}
-
-// The same for a vector that may cross the end n of the range. Only the last element can be
-// lost: at an even position d of the vector its dword straddles the end, so that dword is
-// replaced by the element read on its own (the upper half, past the matrix, is zero), by
-// selects, without branches.
-__device__ __forceinline__ u8 ld8_end(rsrc_t r, unsigned off, unsigned n) {
-    typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
-    u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r, int(2 * off), 0, 0);
-    const unsigned last = __builtin_amdgcn_raw_buffer_load_b16(r, int(2 * (n - 1)), 0, 0);
-    const unsigned d = n - 1 - off;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = d == 2u * j ? last : v[j];
-    return __builtin_bit_cast(u8, v);
-}
-
-// The elements of a vector along k from column kc that lie past K read as zero (by dwords: zero
-// those past K, keep the lower half of the one K splits).
-__device__ __forceinline__ void mask_k(u8 &v, int kc, int K) {
-    typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
-    u32x4 u = __builtin_bit_cast(u32x4, v);
-    const int q = K - kc;  // elements to keep
-#pragma unroll
-    for (int j = 0; j < 4; ++j) u[j] = 2 * j >= q ? 0u : 2 * j + 1 == q ? u[j] & 0xffffu : u[j];
-    v = __builtin_bit_cast(u8, u);
-}
-
-// A vector along k (NT's A and B): in the last K tile, the last element of the matrix read on
-// its own and the elements past K zeroed.
-template <bool LAST>
-__device__ __forceinline__ u8 ldk(rsrc_t r, unsigned off, unsigned n, int kc, int K) {
-    if constexpr (!LAST) {
-        return ld8(r, off);
-    } else {
-        u8 v = ld8_end(r, off, n);
-        mask_k(v, kc, K);
-        return v;
-    }
-}
-
-// Keeps the 8 loads into v issued before any of them is used (a transpose of loaded rows):
-// otherwise the compiler issues them in pairs with a wait for each pair (the edge kernels with
-// every ROCm; the tile kernels from ROCm 10.2 on, 1.10-1.16x slower, LOG-C "ROCm 10.2").
-__device__ __forceinline__ void issued(u8 (&v)[8]) {
-    __asm__ volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]), "+v"(v[4]), "+v"(v[5]), "+v"(v[6]),
-                     "+v"(v[7]));
-}
 
 // The block of the grouped launch order (rocm-exp H2a-g4): groups of 4 block rows, column by
 // column within a group. Gives the block's first row i0 and column j0.
@@ -986,6 +769,133 @@ __global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, c
 
 }  // namespace k4x
 
+// ---- NT with few rows: 64 x 128 blocks, K steps of 64 (M4-Perf step 2b) -----------------------
+//
+// hnt64 for N a multiple of 128 and K of 64, any M. NT with few rows streams B (N x K) from
+// memory: h06ntgp_4x asks for 64 bytes of each of a block's 128 rows of B per K step, by 16
+// lanes per load, one step in flight, and is 1.24-1.44x slower than the library at M = 128.
+// Here the 8 lanes of a group read the 128 bytes of a row's K step (4 rows a load, as the
+// library's MT64x128x64 kernel does), stored as rows in LDS with 16 bytes of padding, which keeps
+// the fragment reads off each other's banks. 4 waves, each 32 columns of the block (4 x 2 tiles of
+// 16 x 16); two LDS buffers, the next K step staged into one while the other is computed, and two
+// register stages, so that the loads of the two steps after that are in flight. Lane l of tile n
+// is column 16 n + l. Column tiles start their K loops at different steps (below). At M = 128
+// 0.97-1.17x the library's time (M4-Perf step 2b).
+namespace knl {
+
+constexpr int BM = 64, BN = 128, BK = 64;
+// Bytes per row of a stage: BK elements and 16 of padding.
+constexpr int kRow = 2 * BK + 16;
+
+// AM: any M (A's rows from M on read as zero by a buffer load, rows of C from M on not written).
+template <int DT, bool SC, bool AM>
+__global__ __launch_bounds__(128) void kernel(const uint16_t *__restrict__ A_, const uint16_t *__restrict__ B_,
+                                              hmr_gemm_desc d, int M, int N, int K, int lda, int ldb,
+                                              int64_t batch0, int nbn, int nbm, int nz) {
+    __shared__ __attribute__((aligned(16))) char As[2][BM * kRow], Bs[2][BN * kRow];
+    const Out<DT, SC> out{d, batch0 + blockIdx.z};
+    const uint16_t *__restrict__ A = A_ + out.ob * d.a_strides[0];
+    const uint16_t *__restrict__ B = B_ + out.ob * d.b_strides[0];
+    const int t = threadIdx.x, w = threadIdx.y, lane = t % 16, g = t / 16;
+    if (past_grid(nbn, nbm, nz, A, B, M, N, K, lda, ldb)) return;
+    unsigned i0, j0;
+    grouped(BM, BN, nbn, nbm, i0, j0);
+    // Thread (w, t) loads chunk c (8 elements) of rows lr + 16 q.
+    const int lr = (w * 32 + t) / 8, c = t % 8;
+    auto at = [](const uint16_t *p, unsigned off) {
+        return *reinterpret_cast<const u8a *>(reinterpret_cast<const char *>(p) + 2 * off);
+    };
+    // Two register stages: the loads of the next two K steps stay in flight.
+    u8 a0[BM / 16], b0[BN / 16], a1[BM / 16], b1[BN / 16];
+    // AM: a buffer over the block's rows of A below M (the reads past them are zero).
+    const rsrc_t rsa = rsrc(A + size_t(i0) * lda, AM ? span(min(BM, M - int(i0)), K, lda) : 0);
+    auto load = [&](u8(&a)[BM / 16], u8(&b)[BN / 16], int k0) {
+#pragma unroll
+        for (int q = 0; q < BN / 16; ++q) b[q] = at(B, (j0 + lr + 16 * q) * ldb + k0 + c * 8);
+#pragma unroll
+        for (int q = 0; q < BM / 16; ++q) {
+            const unsigned off = (lr + 16 * q) * lda + k0 + c * 8;
+            a[q] = AM ? ld8(rsa, off) : at(A, i0 * lda + off);
+        }
+    };
+    auto put = [&](const u8(&a)[BM / 16], const u8(&b)[BN / 16], int p) {
+#pragma unroll
+        for (int q = 0; q < BN / 16; ++q) *reinterpret_cast<u8 *>(Bs[p] + (lr + 16 * q) * kRow + c * 16) = b[q];
+#pragma unroll
+        for (int q = 0; q < BM / 16; ++q) *reinterpret_cast<u8 *>(As[p] + (lr + 16 * q) * kRow + c * 16) = a[q];
+    };
+    f8 acc[4][2];
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int n = 0; n < 2; ++n) acc[r][n] = f8(0.0f);
+    // The fragments of K tile kt + 1 are read while the products of kt are issued.
+    auto frag = [&](u8(&ra)[4], u8(&rb)[2], int p, int kt) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            ra[r] = *reinterpret_cast<const u8 *>(As[p] + (r * 16 + lane) * kRow + (2 * kt + g) * 16);
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+            rb[n] = *reinterpret_cast<const u8 *>(Bs[p] + (w * 32 + n * 16 + lane) * kRow + (2 * kt + g) * 16);
+    };
+    auto compute = [&](int p) {
+        u8 ra[2][4], rb[2][2];
+        frag(ra[0], rb[0], p, 0);
+#pragma unroll
+        for (int kt = 0; kt < BK / 16; ++kt) {
+            if (kt + 1 < BK / 16) frag(ra[(kt + 1) % 2], rb[(kt + 1) % 2], p, kt + 1);
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) acc[r][n] = mma<DT>(rb[kt % 2][n], ra[kt % 2][r], acc[r][n]);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    };
+    // K step k0 in buffer p: the next step (in registers a, b) staged into the other buffer and
+    // the step 3 ahead loaded into them. Both unconditional (past K: the last step again, staged
+    // into the buffer no step reads): after a conditional load or staging ROCm 10.2's compiler
+    // waits for all loads at the next staging, which leaves one step in flight instead of two.
+    // The K loop of column tile j0 / BN starts at step (j0 / BN) * 37 mod K / BK and wraps, so
+    // that the blocks don't all read the same columns of B's rows at once (with a leading
+    // dimension of 2^n bytes those fall on the same memory channels); the row tiles of a column
+    // tile read its rows of B in the same order, which they share in L2.
+    const int last = K - BK, ks = int(j0 / BN) * 37 % (K / BK) * BK;
+    auto kw = [&](int k) {
+        k = min(k, last) + ks;
+        return k < K ? k : k - K;
+    };
+    auto step = [&](int k0, u8(&a)[BM / 16], u8(&b)[BN / 16], int p) {
+        put(a, b, 1 - p);
+        load(a, b, kw(k0 + 3 * BK));
+        __builtin_amdgcn_sched_barrier(0);
+        compute(p);
+        __barrier(__CLK_LOCAL_MEM_FENCE);
+    };
+    load(a0, b0, kw(0));
+    load(a1, b1, kw(BK));
+    put(a0, b0, 0);
+    __barrier(__CLK_LOCAL_MEM_FENCE);
+    load(a0, b0, kw(2 * BK));
+    // Two steps an iteration, one block of code (a test between them lets the compiler enter the
+    // loop in the middle, where it waits for all loads again), and an odd last step.
+    int k0 = 0;
+    for (; k0 + 2 * BK <= K; k0 += 2 * BK) {
+        step(k0, a1, b1, 0);
+        step(k0 + BK, a0, b0, 1);
+    }
+    if (k0 < K) step(k0, a1, b1, 0);
+    out.form(i0, j0, BM, BN, [&](auto form) {
+        using F = decltype(form);
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+                out.template put8<F>(i0 + r * 16 + lane, j0 + (w * 2 + n) * 16 + g * 8, acc[r][n]);
+    });
+}
+
+}  // namespace knl
+
 // ---- NT, M <= 16 (rocm-exp H6e-w32) ----------------------------------------------------------
 //
 // h06ntw32: a 16 x 32 tile of C per block, for N a multiple of 32 and K of 256, any M (made for
@@ -1319,10 +1229,20 @@ constexpr PathInfo kPaths[] = {
     {HMR_GEMM_H06W1_NARROW, HMR_GEMM_NN, 1, 1, 1},
     {HMR_GEMM_H06TZ_4A, HMR_GEMM_TN, 1, 1, 1},
     {HMR_GEMM_H06FZ_N256, HMR_GEMM_NT, 1, 1, 1},
+    {HMR_GEMM_HS_NN, HMR_GEMM_NN, 1, 1, 1},
+    {HMR_GEMM_HS_NT, HMR_GEMM_NT, 1, 1, 1},
+    {HMR_GEMM_HS_TN, HMR_GEMM_TN, 1, 1, 1},
+    {HMR_GEMM_HS_NN_SWAP, HMR_GEMM_NN, 1, 1, 1},
+    {HMR_GEMM_HS_NT_SWAP, HMR_GEMM_NT, 1, 1, 1},
+    {HMR_GEMM_HS_TN_SWAP, HMR_GEMM_TN, 1, 1, 1},
+    {HMR_GEMM_HNT64, HMR_GEMM_NT, 1, 128, 64},
 };
 
 // The leading dimension of a pre-transposed factor: its row length rounded up to 8.
 int64_t padded(int64_t n) { return ceil_div(n, 8) * 8; }
+
+// The rows of a path's block tile.
+int64_t block_rows(int32_t path) { return path == HMR_GEMM_HNT64 ? 64 : 128; }
 
 // The columns of a path's block tile.
 int64_t block_cols(int32_t path) {
@@ -1398,6 +1318,14 @@ std::string h_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
         }
         case HMR_GEMM_H06W1_NARROW:
             return d.m > 16 ? "M > 16" : "";
+        case HMR_GEMM_HS_NN:
+        case HMR_GEMM_HS_NT:
+        case HMR_GEMM_HS_TN:
+        case HMR_GEMM_HS_NN_SWAP:
+        case HMR_GEMM_HS_NT_SWAP:
+        case HMR_GEMM_HS_TN_SWAP: {
+            return hs_refusal(path, d);
+        }
         case HMR_GEMM_H06TZ_4A:
         case HMR_GEMM_H06FZ_N256: {
             // The transposed factor: M x padded(K) for A, K x padded(N) for B.
@@ -1412,7 +1340,7 @@ std::string h_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
         default:
             break;
     }
-    const int64_t rows = ceil_div(d.m, 128), cols = ceil_div(d.n, h::block_cols(path));
+    const int64_t rows = ceil_div(d.m, h::block_rows(path)), cols = ceil_div(d.n, h::block_cols(path));
     int64_t blocks = 0;
     if (rows > h::kMaxGridYZ) return "more row tiles than its grid holds";
     if (!checked_mul(rows, cols, blocks) || blocks > INT32_MAX) return "more tiles than its grid holds";
@@ -1428,6 +1356,26 @@ std::string h_refusal(int32_t path, const hmr_gemm_desc &d, int layout) {
 // or one launch per batch (split-K, pre-transposition) are taken for one batch only, as measured.
 int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
     if (d.dtype != HMR_F16 && d.dtype != HMR_BF16) return -1;
+    // NT from 17 rows (N a multiple of 128, K of 64): hnt64 where it was faster than the kernels
+    // below, at F16 and BF16, M 17-1024, N 256-28672, K 1024-16384, batches 1-8 (M4-Perf step
+    // 2b): up to M = 128 from 32 blocks of 64 x 128 (with fewer, 2048^2 and N = 1024, HS and
+    // h06ntw32 are up to 1.4x faster), always up to M = 256 (0.26-0.98 of the time), up to 512
+    // with N <= 2048 or K a multiple of 8192 (B's rows 2^14 bytes apart, which h06ntk_n256 reads
+    // slowly: 0.40-0.95), up to 1024 with N <= 1024 or such K and N <= 16384 (0.64-0.99; at N =
+    // 28672 1.07-1.13x slower). Elsewhere from M = 320 on it is up to 1.18x slower.
+    if (layout == HMR_GEMM_NT && d.m > 16 && d.m <= 1024) {
+        const int64_t batch = std::max<int64_t>(d.batch, 1);
+        const int64_t row_tiles = ceil_div(d.m, h::knl::BM), col_tiles = d.n / h::knl::BN;
+        const bool enough = col_tiles >= 32 || row_tiles * col_tiles >= ceil_div(32, batch);
+        const bool k2n = d.k % 8192 == 0;
+        const bool take = d.m <= 128   ? enough
+                          : d.m <= 256 ? true
+                          : d.m <= 512 ? d.n <= 2048 || k2n
+                                       : d.n <= 1024 || (k2n && d.n <= 16384);
+        if (take && h_refusal(HMR_GEMM_HNT64, d, layout).empty()) return HMR_GEMM_HNT64;
+    }
+    // The HS kernels where the measurements prefer them and they take `d`; else the rules below.
+    if (const int32_t hs = hs_preferred(d, layout); hs >= 0 && h_refusal(hs, d, layout).empty()) return hs;
     const bool one = d.batch == 1;
     // Tile multiples of the 128 x 128 and 128 x 256 kernels (M of 128, N of 128 / 256, K of 32).
     const bool t128 = d.m % 128 == 0 && d.n % 128 == 0 && d.k % 32 == 0;
@@ -1450,14 +1398,10 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
     const bool wide_n = d.n == 11008 && d.k == 4096, long_k = d.n == 4096 && d.k == 11008;
     switch (layout) {
         case HMR_GEMM_NN:
-            if (d.m <= 16) {
-                // One row from K = 1024 on, up to N = 6144: one launch of split-K (1.05-4x as
-                // fast as the edge kernel at N = 16-6144, K = 1024-14336; M4-Perf step 1), which
-                // loses at shorter K and ties from N = 8192 on. Otherwise the 128 x 128 edge
-                // kernel.
-                return one && d.m == 1 && d.k >= 1024 && d.n <= 6144 ? HMR_GEMM_H06W1_NARROW
-                                                                     : HMR_GEMM_H06C_4A;
-            }
+            // M <= 16 that HS leaves (N >= 12288 at K <= 4096): the 128 x 128 edge kernel. (The
+            // split-K h06w1_narrow, preferred for one row before M4-Perf step 2, is 1.03-2x
+            // slower than HS at its shapes.)
+            if (d.m <= 16) return HMR_GEMM_H06C_4A;
             if (m128) return wide_n ? HMR_GEMM_H04A : HMR_GEMM_H06NNG_4X;
             if (small) return t128 ? HMR_GEMM_H04A : HMR_GEMM_H06C_4A;
             if (narrow_nn) return HMR_GEMM_H06C_4A;
@@ -1479,13 +1423,10 @@ int32_t h_preferred(const hmr_gemm_desc &d, int layout) {
             if (t256 && d.k % 64 == 0 && d.m * d.n <= 4096 * 4096) return HMR_GEMM_H06NTK_N256;
             return HMR_GEMM_H06FK_NT256;
         case HMR_GEMM_TN:
-            if (d.m <= 16) {
-                // N = 4096: A pre-transposed for the NN edge kernel; N = 11008 (K = 4096): the
-                // double-buffered kernel for any M; elsewhere the 128 x 128 edge kernel.
-                if (one && d.n == 4096 && (d.k == 4096 || d.k == 11008)) return HMR_GEMM_H06TZ_4A;
-                if (wide_n) return HMR_GEMM_H06TNGB_4X;
-                return HMR_GEMM_H06FK_TN4A;
-            }
+            // M <= 16 that HS leaves: the 128 x 128 edge kernel. (A pre-transposed for the NN edge
+            // kernel and the double-buffered h06tngb_4x, preferred at N = 4096 and 11008 before
+            // M4-Perf step 2, are 1.04-2.5x slower than HS there.)
+            if (d.m <= 16) return HMR_GEMM_H06FK_TN4A;
             if (m128) return wide_n ? HMR_GEMM_H06TN_4A : HMR_GEMM_H06TNG_4X;
             if (small) return t128 ? HMR_GEMM_H06TN_4A : HMR_GEMM_H06FK_TN4A;
             if (narrow) return HMR_GEMM_H06FK_TN4A;
@@ -1518,6 +1459,10 @@ int64_t h_workspace(int32_t path, const hmr_gemm_desc &d) {
 }
 
 void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t stream) {
+    if (path >= HMR_GEMM_HS_NN && path <= HMR_GEMM_HS_TN_SWAP) {
+        hs_launch(path, d, stream);
+        return;
+    }
     const int layout = h::info(path)->layout;
     h::Stored a, b;
     h::stored(d, layout, a, b);
@@ -1525,7 +1470,7 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
     const int lda = static_cast<int>(a.ld), ldb = static_cast<int>(b.ld);
     const uint16_t *A = static_cast<const uint16_t *>(d.a), *B = static_cast<const uint16_t *>(d.b);
     const dim3 tiles(static_cast<unsigned>(ceil_div(d.n, h::block_cols(path))),
-                     static_cast<unsigned>(ceil_div(d.m, 128)));
+                     static_cast<unsigned>(ceil_div(d.m, h::block_rows(path))));
     const int nbn = static_cast<int>(tiles.x), nbm = static_cast<int>(tiles.y);
     auto go = [&](auto kernel, dim3 block) {
         for (int64_t z = 0; z < d.batch; z += h::kMaxGridYZ) {
@@ -1556,6 +1501,8 @@ void h_launch(int32_t path, const hmr_gemm_desc &d, void *workspace, hipStream_t
             case HMR_GEMM_H06NTGP_4X: return go(h::k4x::kernel<DT, SC, HMR_GEMM_NT, false>, b4);
             case HMR_GEMM_H06TNG_4X: return go(h::k4x::kernel<DT, SC, HMR_GEMM_TN, false>, b4);
             case HMR_GEMM_H06TNGB_4X: return go(h::k4x::kernel<DT, SC, HMR_GEMM_TN, true>, b4);
+            case HMR_GEMM_HNT64:
+                return d.m % h::knl::BM ? go(h::knl::kernel<DT, SC, true>, b4) : go(h::knl::kernel<DT, SC, false>, b4);
             case HMR_GEMM_H06NTW32: {
                 const dim3 grid0(static_cast<unsigned>(d.n / h::kw32::NB), static_cast<unsigned>(ceil_div(d.m, 16)));
                 const int wbn = static_cast<int>(grid0.x), wbm = static_cast<int>(grid0.y);

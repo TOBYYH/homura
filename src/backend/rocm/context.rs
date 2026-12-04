@@ -12,15 +12,16 @@ use crate::backend::locks::{self, Rank};
 /// is never dropped).
 #[derive(Debug)]
 pub(crate) struct Context {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
     index: u32,
     raw: ffi::hmr_context_t,
     /// Serializes submissions to the stream, see [`exec`].
     exec: Mutex<()>,
 }
 
-// SAFETY: the context is a device index and a HIP stream, which HIP lets any thread use; the
-// library doesn't mutate it after creation.
+// SAFETY: the context holds a device index, a HIP stream (which HIP lets any thread use), and a
+// small-upload staging ring mutated only by `hmr_copy_from_host`, which callers serialize with
+// `exec`.
 unsafe impl Send for Context {}
 // SAFETY: see above.
 unsafe impl Sync for Context {}
@@ -60,10 +61,16 @@ impl Context {
         })
     }
 
-    /// Copies `src` into device memory at `dst`, after the work queued before, and returns when
-    /// the copy is complete.
+    /// Copies `src` into device memory at `dst` in stream order. The source is released when
+    /// this returns. Small copies can still be in flight. Call inside the device's execution lock.
     pub(super) fn copy_from_host(&self, dst: *mut u8, src: &[u8]) -> Result<(), Failure> {
-        // SAFETY: `raw` is a live context; `dst` holds `src.len()` bytes of this device.
+        debug_assert!(
+            HOLDS.with_borrow(|h| h.contains(&self.index)),
+            "internal error: copy_from_host called without the execution lock of rocm:{}",
+            self.index
+        );
+        // SAFETY: `raw` is a live context serialized by `exec`; `dst` holds `src.len()` bytes of
+        // this device.
         call(unsafe {
             ffi::hmr_copy_from_host(self.raw, dst.cast(), src.as_ptr().cast(), src.len() as u64)
         })

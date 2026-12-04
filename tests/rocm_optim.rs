@@ -219,6 +219,35 @@ fn edge_values_golden_on_the_gpu() {
     }
 }
 
+#[test]
+fn aliased_momentum_and_strided_parameters_use_ordered_steps() {
+    let run = |device| {
+        let data = homura::tensor([[2.0f32, 3.0], [4.0, 5.0]]).to(device);
+        let mut result = Vec::new();
+        for p in [
+            Parameter::new(data.deep_clone()),
+            Parameter::new(data.deep_clone().transpose(0, 1)),
+        ] {
+            let mut opt = Sgd::new([p.clone()], 0.25).momentum(0.5).nesterov(true);
+            p.set_grad(Some(homura::ones_with([2, 2], device)));
+            opt.step();
+            let buf = opt.state(&p).unwrap().momentum_buffer().clone();
+            // The old step multiplies this buffer in place before reading it as the gradient.
+            p.set_grad(Some(buf.clone()));
+            opt.step();
+            result.extend([p.as_tensor().clone(), buf]);
+        }
+        result
+    };
+    for (actual, expected) in run(GPU).iter().zip(run(Device::Cpu)) {
+        assert_same(
+            actual,
+            &expected,
+            "SGD aliased gradient and momentum buffer",
+        );
+    }
+}
+
 fn panic_message(f: impl FnOnce()) -> String {
     let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("a panic");
     e.downcast_ref::<String>()

@@ -573,10 +573,22 @@ fn scaled_add(a: &Tensor, b: &Tensor, alpha: f64) -> Tensor {
     fused(Fused::ScaledAdd(alpha), a, b, None)
 }
 
-/// `lerp(a, b, weight)`, rounded once.
+/// `lerp(a, b, weight)`, rounded once, and written back to the first moment.
 #[track_caller]
-fn lerp(a: &Tensor, b: &Tensor, weight: f64) -> Tensor {
-    fused(Fused::Lerp(weight), a, b, None)
+fn lerp_(a: &Tensor, b: &Tensor, weight: f64) {
+    let (dst, src) = (a.data(), b.data());
+    if dst.device() == Device::Cpu
+        && !dst.layout.may_overlap_internally()
+        && !dst.partially_overlaps(&src)
+    {
+        check_coefficient(weight, computation(dst.dtype));
+        backend::exec(&dst, Some(&src), || {
+            backend::cpu::fused(Fused::Lerp(weight), &dst, &dst, &src, None);
+            dst.storage.bump_version();
+        });
+    } else {
+        a.copy_(&fused(Fused::Lerp(weight), a, b, None));
+    }
 }
 
 /// `a + value * b * c`, rounded once.
@@ -608,7 +620,9 @@ fn fused(op: Fused, a: &Tensor, b: &Tensor, c: Option<&Tensor>) -> Tensor {
         };
         check_coefficient(value, dtype);
         let c = c.map(Tensor::data);
-        backend::fused(op, &out.data(), &a.data(), &b.data(), c.as_ref());
+        if let Err(f) = backend::fused(op, &out.data(), &a.data(), &b.data(), c.as_ref()) {
+            f.raise();
+        }
     }
     out
 }

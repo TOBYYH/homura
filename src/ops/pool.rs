@@ -88,11 +88,12 @@ pub(crate) fn max_pool2d_backward(
     input: &Tensor,
     indices: &Tensor,
     geometry: &Pool2d,
+    forward_indices: Option<(usize, u64)>,
 ) -> Tensor {
     let g = grad.data();
     let out = Tensor::uninit_on(input.shape(), g.dtype, g.device());
     if g.device() != Device::Meta {
-        backend::max_pool2d_backward(&out.data(), &g, &indices.data(), geometry);
+        backend::max_pool2d_backward(&out.data(), &g, &indices.data(), geometry, forward_indices);
     }
     formulas::max_pool2d_backward(grad, input, indices, &out);
     out

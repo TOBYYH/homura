@@ -173,6 +173,30 @@ pub struct hmr_tensor_desc {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct hmr_sgd_options {
+    pub lr: f64,
+    pub weight_decay: f64,
+    pub momentum: f64,
+    pub dampening: f64,
+    pub maximize: i32,
+    pub nesterov: i32,
+    pub initialize: i32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hmr_adam_options {
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub step_size: f64,
+    pub bias_correction2_sqrt: f64,
+    pub weight_decay: f64,
+    pub decay_factor: f64,
+    pub maximize: i32,
+    pub decoupled: i32,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct hmr_gemm_desc {
     pub dtype: i32,
     pub sum_batches: i32,
@@ -269,6 +293,10 @@ pub struct hmr_abi_info {
     pub conv_desc_align: u32,
     pub batch_norm_desc_size: u32,
     pub batch_norm_desc_align: u32,
+    pub sgd_options_size: u32,
+    pub sgd_options_align: u32,
+    pub adam_options_size: u32,
+    pub adam_options_align: u32,
 }
 unsafe extern "C" {
     pub fn hmr_last_error() -> *const ::core::ffi::c_char;
@@ -349,6 +377,26 @@ unsafe extern "C" {
         c: *const hmr_tensor_desc,
         coefficient: f64,
         small: i32,
+    ) -> hmr_status;
+    pub fn hmr_sgd_step(
+        ctx: hmr_context_t,
+        dtype: i32,
+        n: i64,
+        param: *mut ::core::ffi::c_void,
+        grad: *const ::core::ffi::c_void,
+        moment: *mut ::core::ffi::c_void,
+        options: *const hmr_sgd_options,
+    ) -> hmr_status;
+    pub fn hmr_adam_step(
+        ctx: hmr_context_t,
+        dtype: i32,
+        n: i64,
+        param: *mut ::core::ffi::c_void,
+        grad: *const ::core::ffi::c_void,
+        avg: *mut ::core::ffi::c_void,
+        avg_sq: *mut ::core::ffi::c_void,
+        max_avg_sq: *mut ::core::ffi::c_void,
+        options: *const hmr_adam_options,
     ) -> hmr_status;
     pub fn hmr_addr(
         ctx: hmr_context_t,

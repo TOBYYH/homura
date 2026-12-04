@@ -206,9 +206,13 @@ fn run_checked(
     bounds: Bounds,
     then: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
 ) {
-    let check = expect(bounds_check(kernel, index, size, bounds));
+    let Some(check) = expect(bounds_check(kernel, index, size, bounds)) else {
+        let ctx = buffer(kernel, data).context();
+        expect(exec(device_index(data), || call(then(ctx.raw()))));
+        return;
+    };
     let slots = status(1, data.device());
-    match expect(checked(kernel, data, &slots, &[check], |ctx| {
+    match expect(checked(kernel, data, &slots, &[Some(check)], |ctx| {
         call(then(ctx.raw()))
     })) {
         Ok(()) => {}
@@ -271,7 +275,13 @@ pub(crate) fn index_select(
 
 /// See `cpu::gather`.
 #[track_caller]
-pub(crate) fn gather(out: &TensorData, src: &TensorData, dim: usize, index: &TensorData) {
+pub(crate) fn gather(
+    out: &TensorData,
+    src: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    bounds: Bounds,
+) {
     let size = src.layout.shape[dim];
     let shape = out.layout.shape.clone();
     let descs = if shape.num_elements() > 0 {
@@ -279,21 +289,13 @@ pub(crate) fn gather(out: &TensorData, src: &TensorData, dim: usize, index: &Ten
     } else {
         None
     };
-    run_checked(
-        "gather",
-        out,
-        index,
-        dim,
-        size,
-        Bounds::NonNegative,
-        |ctx| {
-            let Some(([o, s, i], at)) = descs else {
-                return ffi::HMR_OK;
-            };
-            // SAFETY: as in `index_select`.
-            unsafe { ffi::hmr_gather(ctx, &o, &s, &i, at as i32) }
-        },
-    );
+    run_checked("gather", out, index, dim, size, bounds, |ctx| {
+        let Some(([o, s, i], at)) = descs else {
+            return ffi::HMR_OK;
+        };
+        // SAFETY: as in `index_select`.
+        unsafe { ffi::hmr_gather(ctx, &o, &s, &i, at as i32) }
+    });
 }
 
 /// See `cpu::index_overwrite`.
@@ -379,7 +381,13 @@ pub(crate) fn index_add(
 
 /// See `cpu::scatter_add`.
 #[track_caller]
-pub(crate) fn scatter_add(out: &TensorData, dim: usize, index: &TensorData, src: &TensorData) {
+pub(crate) fn scatter_add(
+    out: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    src: &TensorData,
+    bounds: Bounds,
+) {
     let size = out.layout.shape[dim];
     let shape = index.layout.shape.clone();
     let n = shape.num_elements();
@@ -397,21 +405,13 @@ pub(crate) fn scatter_add(out: &TensorData, dim: usize, index: &TensorData, src:
     }));
     let ws = workspace(bytes, out.device());
     let (ptr, len) = raw("scatter_add", &ws);
-    run_checked(
-        "scatter_add",
-        out,
-        index,
-        dim,
-        size,
-        Bounds::NonNegative,
-        |ctx| {
-            let Some(([i, o, s], at)) = descs else {
-                return ffi::HMR_OK;
-            };
-            // SAFETY: as in `index_add`.
-            unsafe { ffi::hmr_scatter_add(ctx, &o, &s, &i, at as i32, ptr, len) }
-        },
-    );
+    run_checked("scatter_add", out, index, dim, size, bounds, |ctx| {
+        let Some(([i, o, s], at)) = descs else {
+            return ffi::HMR_OK;
+        };
+        // SAFETY: as in `index_add`.
+        unsafe { ffi::hmr_scatter_add(ctx, &o, &s, &i, at as i32, ptr, len) }
+    });
 }
 
 /// The two ways of `max_pool2d_backward`.
@@ -462,6 +462,7 @@ pub(crate) fn max_pool2d_backward(
     grad: &TensorData,
     indices: &TensorData,
     g: &Pool2d,
+    forward_indices: Option<(usize, u64)>,
 ) {
     let n = grad.layout.num_elements();
     if n == 0 {
@@ -482,17 +483,29 @@ pub(crate) fn max_pool2d_backward(
         ])
     }));
     let geometry = super::pool::geometry_words(g);
-    let mut bytes = 0;
-    // SAFETY: a valid output location.
-    expect(call(unsafe {
-        ffi::hmr_max_pool2d_backward_workspace(n as i64, &mut bytes)
-    }));
     let device = out.device();
-    // Three words: the first index outside the plane, its value, and the window flag.
-    let slots = status(2, device);
-    let slot: *mut u64 = first_element("max_pool2d_backward", &slots.data());
     let ctx = buffer("max_pool2d_backward", out).context();
     let result = expect(exec(device_index(out), || -> Result<_, Failure> {
+        let gather = || {
+            // SAFETY: the descriptions lie inside device memory of this device. The index
+            // values' provenance or the check below establishes their bounds under this lock.
+            call(unsafe {
+                ffi::hmr_max_pool2d_gather_backward(ctx.raw(), &o, &gr, &i, geometry.as_ptr())
+            })
+        };
+        let identity = std::sync::Arc::as_ptr(&indices.storage) as usize;
+        if forward_indices == Some((identity, indices.storage.version()))
+            && pool_path(true) == PoolPath::Gather
+        {
+            gather()?;
+            return Ok(Ok(()));
+        }
+        // Three words: the first index outside the plane, its value, and the window flag.
+        let slots = match Tensor::try_uninit_on(Shape::new(&[3]), DType::I64, device) {
+            Ok(slots) => slots,
+            Err(e) => return Ok(Err(Rejected::Memory(e))),
+        };
+        let slot: *mut u64 = first_element("max_pool2d_backward", &slots.data());
         // SAFETY: the description lies inside device memory of this device; `slot` is three
         // words of the status buffer.
         call(unsafe {
@@ -516,13 +529,12 @@ pub(crate) fn max_pool2d_backward(
             return Ok(Err(Rejected::Index(word(1) as i64)));
         }
         match pool_path(word(2) == 0) {
-            // SAFETY: the descriptions lie inside device memory of this device; the indices
-            // were checked to lie in their windows in the same critical section.
-            PoolPath::Gather => call(unsafe {
-                ffi::hmr_max_pool2d_gather_backward(ctx.raw(), &o, &gr, &i, geometry.as_ptr())
-            })?,
+            PoolPath::Gather => gather()?,
             PoolPath::Sort => {
                 // Only this path needs the workspace, a few words per gradient element.
+                let mut bytes = 0;
+                // SAFETY: a valid output location.
+                call(unsafe { ffi::hmr_max_pool2d_backward_workspace(n as i64, &mut bytes) })?;
                 let shape = Shape::new(&[bytes as usize]);
                 let ws = match Tensor::try_uninit_on(shape, DType::U8, device) {
                     Ok(w) => Some(w),

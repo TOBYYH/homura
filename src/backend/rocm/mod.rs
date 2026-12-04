@@ -14,6 +14,7 @@ mod index;
 mod matmul;
 mod memory;
 mod norm;
+pub(crate) mod optim;
 mod pool;
 pub(crate) mod random;
 mod reduce;
@@ -25,8 +26,8 @@ pub(crate) use context::{context, exec};
 pub(crate) use conv::{conv2d, conv2d_backward_input, conv2d_backward_weight};
 pub(crate) use copy::{download, read_bytes, read_host, try_copy, try_fill, upload, write_host};
 pub(crate) use elementwise::{
-    addr, binary, binary_constant, binary_scalar, flip, fused, triangle, unary, where_,
-    where_constant,
+    addr, binary, binary_constant, binary_scalar, flip, fused, pointwise_layout_supported,
+    triangle, unary, where_, where_constant,
 };
 pub(crate) use index::{
     gather, index_add, index_overwrite, index_positions, index_select, mask_coordinates,

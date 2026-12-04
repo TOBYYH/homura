@@ -52,11 +52,100 @@ impl Resolved {
     }
 
     /// The operand as data of `dtype`, broadcast to `shape`.
+    #[track_caller]
     fn materialize(&self, dtype: DType, device: Device, shape: &Shape) -> TensorData {
         match self {
             Resolved::Tensor(t) => cast_data(t, dtype).expand_to(shape),
             Resolved::Scalar(s) => scalar_data(*s, dtype, device).expand_to(shape),
         }
+    }
+
+    fn branch(&self) -> backend::Branch<'_> {
+        match self {
+            Self::Tensor(t) => backend::Branch::Tensor(t),
+            Self::Scalar(s) => backend::Branch::Constant(*s),
+        }
+    }
+
+    #[track_caller]
+    fn cast_and_expand(self, dtype: DType, shape: &Shape) -> Self {
+        match self {
+            Self::Tensor(t) => Self::Tensor(cast_data(&t, dtype).expand_to(shape)),
+            scalar => scalar,
+        }
+    }
+}
+
+enum PointwiseOp {
+    Binary(BinaryOp, TensorData, TensorData),
+    Scalar(BinaryOp, TensorData, Scalar, bool),
+    Select(TensorData, Resolved, Resolved),
+}
+
+/// The validated shape and resolved operands of an elementwise operation.
+pub(super) struct Pointwise {
+    pub(super) dtype: DType,
+    device: Device,
+    shape: Shape,
+    op: Option<PointwiseOp>,
+}
+
+impl Pointwise {
+    #[track_caller]
+    fn write(&self, out: &TensorData) -> Result<(), backend::DeviceFailure> {
+        match &self.op {
+            Some(PointwiseOp::Binary(op, a, b)) => backend::binary(*op, out, a, b),
+            Some(PointwiseOp::Scalar(op, a, s, first)) => {
+                // Half products and quotients keep the scalar in their F32 computation type.
+                if matches!(op, BinaryOp::Mul | BinaryOp::Div)
+                    && matches!(a.dtype, DType::F16 | DType::BF16)
+                {
+                    backend::binary_scalar(*op, out, a, s.to_f64(), *first)
+                } else {
+                    backend::binary_constant(*op, out, a, *s, *first)
+                }
+            }
+            Some(PointwiseOp::Select(cond, Resolved::Tensor(x), Resolved::Tensor(y))) => {
+                backend::where_(out, cond, x, y)
+            }
+            Some(PointwiseOp::Select(cond, x, y)) => {
+                backend::where_constant(out, cond, x.branch(), y.branch())
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn can_write_into(&self, dst: &TensorData) -> bool {
+        if !matches!(dst.device(), Device::Rocm(_))
+            || dst.device() != self.device
+            || dst.dtype != self.dtype
+            || dst.layout.shape != self.shape
+            || dst.layout.may_overlap_internally()
+        {
+            return false;
+        }
+        let inputs = match &self.op {
+            Some(PointwiseOp::Binary(_, a, b)) => [Some(a), Some(b), None],
+            Some(PointwiseOp::Scalar(_, a, _, _)) => [Some(a), None, None],
+            Some(PointwiseOp::Select(cond, x, y)) => [Some(cond), x.tensor(), y.tensor()],
+            None => return false,
+        };
+        if inputs.iter().flatten().any(|t| dst.partially_overlaps(t)) {
+            return false;
+        }
+        #[cfg(feature = "rocm")]
+        return backend::rocm::pointwise_layout_supported(dst, inputs);
+        #[cfg(not(feature = "rocm"))]
+        false
+    }
+
+    #[track_caller]
+    pub(super) fn to_tensor(&self) -> Tensor {
+        let out = Tensor::uninit_on(self.shape.clone(), self.dtype, self.device);
+        if let Err(f) = self.write(&out.data()) {
+            f.raise();
+        }
+        out
     }
 }
 
@@ -68,8 +157,15 @@ fn device_of(operands: &[&Resolved]) -> Device {
 /// `op(lhs, rhs)` with broadcasting and type promotion. At least one operand must be a tensor.
 #[track_caller]
 pub(crate) fn binary_op(op: BinaryOp, lhs: Operand, rhs: Operand) -> Tensor {
+    let out = prepare_binary(op, &lhs, &rhs).to_tensor();
+    crate::autograd::formulas::binary(op, &lhs, &rhs, &out);
+    out
+}
+
+#[track_caller]
+pub(super) fn prepare_binary(op: BinaryOp, lhs: &Operand, rhs: &Operand) -> Pointwise {
     use BinaryOp::*;
-    let (a, b) = (Resolved::new(&lhs), Resolved::new(&rhs));
+    let (a, b) = (Resolved::new(lhs), Resolved::new(rhs));
     let device = device_of(&[&a, &b]);
     let mut rt = ResultType::new();
     a.add_to(&mut rt);
@@ -113,33 +209,29 @@ pub(crate) fn binary_op(op: BinaryOp, lhs: Operand, rhs: Operand) -> Tensor {
         _ => compute,
     };
     let shape = broadcast_shapes(&a.shape(), &b.shape());
-    let out = Tensor::uninit_on(shape.clone(), out_dtype, device);
-    if device != Device::Meta {
-        // As in PyTorch, `f16` and `bf16` products and quotients keep a scalar operand in their
-        // `f32` computation type, while the other operations round it to the dtype first.
-        // A scalar rounded to the dtype is passed to the kernel as a constant, not as a tensor.
-        let keeps_scalar = matches!(op, Mul | Div) && matches!(compute, DType::F16 | DType::BF16);
-        match (&a, &b) {
-            (Resolved::Tensor(_), Resolved::Scalar(s))
-            | (Resolved::Scalar(s), Resolved::Tensor(_)) => {
-                let scalar_first = matches!(a, Resolved::Scalar(_));
-                let t = if scalar_first { &b } else { &a };
-                let td = t.materialize(compute, device, &shape);
-                if keeps_scalar {
-                    backend::binary_scalar(op, &out.data(), &td, s.to_f64(), scalar_first);
-                } else {
-                    backend::binary_constant(op, &out.data(), &td, *s, scalar_first);
-                }
+    let op = if device == Device::Meta {
+        None
+    } else {
+        Some(match (&a, &b) {
+            (Resolved::Tensor(_), Resolved::Scalar(s)) => {
+                PointwiseOp::Scalar(op, a.materialize(compute, device, &shape), *s, false)
             }
-            _ => {
-                let ad = a.materialize(compute, device, &shape);
-                let bd = b.materialize(compute, device, &shape);
-                backend::binary(op, &out.data(), &ad, &bd);
+            (Resolved::Scalar(s), Resolved::Tensor(_)) => {
+                PointwiseOp::Scalar(op, b.materialize(compute, device, &shape), *s, true)
             }
-        }
+            _ => PointwiseOp::Binary(
+                op,
+                a.materialize(compute, device, &shape),
+                b.materialize(compute, device, &shape),
+            ),
+        })
+    };
+    Pointwise {
+        dtype: out_dtype,
+        device,
+        shape,
+        op,
     }
-    crate::autograd::formulas::binary(op, &lhs, &rhs, &out);
-    out
 }
 
 /// The tensor of an operand, `None` for a scalar.
@@ -147,6 +239,30 @@ fn tensor_of(o: &Operand) -> Option<&Tensor> {
     match o {
         Operand::Tensor(t) => Some(t),
         Operand::Scalar(_) => None,
+    }
+}
+
+#[cfg(all(test, feature = "rocm"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointwise_write_rejects_cross_element_aliases() {
+        crate::storage::fake_rocm::with(|| {
+            let x = Tensor::uninit_on(Shape::new(&[8]), DType::F32, Device::Rocm(0));
+            let dst = x.narrow(0, 1, 3);
+            let dst_data = dst.data();
+            let lhs = Operand::Tensor(dst);
+            for (rhs, eligible) in [
+                (x.narrow(0, 1, 3), true),
+                (x.narrow(0, 5, 3), true),
+                (x.narrow(0, 0, 3), false),
+                (x.narrow(0, 1, 1), false),
+            ] {
+                let op = prepare_binary(BinaryOp::Add, &lhs, &rhs.into());
+                assert_eq!(op.can_write_into(&dst_data), eligible);
+            }
+        });
     }
 }
 
@@ -166,19 +282,26 @@ pub fn where_(condition: &Tensor, x: impl Into<Operand>, y: impl Into<Operand>) 
         );
     }
     let (x, y) = (x.into(), y.into());
+    let out = prepare_where(condition, &x, &y).to_tensor();
+    crate::autograd::formulas::where_(condition, &x, &y, &out);
+    out
+}
+
+#[track_caller]
+pub(super) fn prepare_where(condition: &Tensor, x: &Operand, y: &Operand) -> Pointwise {
     let mut rt = ResultType::new();
-    Resolved::new(&x).add_to(&mut rt);
-    Resolved::new(&y).add_to(&mut rt);
-    select(condition, &x, &y, rt.result())
+    Resolved::new(x).add_to(&mut rt);
+    Resolved::new(y).add_to(&mut rt);
+    prepare_select(condition, x, y, rt.result())
 }
 
 /// [`where_`] with the result's dtype given (`masked_fill` keeps the dtype of `self`): a tensor
 /// operand is converted to it, a scalar one is passed to the kernel as a constant of it, without
 /// a tensor of its own.
 #[track_caller]
-fn select(condition: &Tensor, x_operand: &Operand, y_operand: &Operand, dtype: DType) -> Tensor {
+fn prepare_select(condition: &Tensor, x: &Operand, y: &Operand, dtype: DType) -> Pointwise {
     let cond = condition.data();
-    let (x, y) = (Resolved::new(x_operand), Resolved::new(y_operand));
+    let (x, y) = (Resolved::new(x), Resolved::new(y));
     let mut devices = vec![&cond];
     devices.extend(x.tensor());
     devices.extend(y.tensor());
@@ -187,32 +310,21 @@ fn select(condition: &Tensor, x_operand: &Operand, y_operand: &Operand, dtype: D
         &broadcast_shapes(&cond.layout.shape, &x.shape()),
         &y.shape(),
     );
-    let out = Tensor::uninit_on(shape.clone(), dtype, device);
-    if device != Device::Meta {
-        let cond = cond.expand_to(&shape);
-        match (&x, &y) {
-            (Resolved::Tensor(_), Resolved::Tensor(_)) => backend::where_(
-                &out.data(),
-                &cond,
-                &x.materialize(dtype, device, &shape),
-                &y.materialize(dtype, device, &shape),
-            ),
-            _ => {
-                let data = |r: &Resolved| r.tensor().map(|_| r.materialize(dtype, device, &shape));
-                let (xd, yd) = (data(&x), data(&y));
-                fn branch<'a>(r: &Resolved, d: &'a Option<TensorData>) -> backend::Branch<'a> {
-                    match (r, d) {
-                        (Resolved::Tensor(_), Some(d)) => backend::Branch::Tensor(d),
-                        (Resolved::Scalar(s), _) => backend::Branch::Constant(*s),
-                        (Resolved::Tensor(_), None) => unreachable!("a tensor has its data"),
-                    }
-                }
-                backend::where_constant(&out.data(), &cond, branch(&x, &xd), branch(&y, &yd));
-            }
-        }
+    let op = if device == Device::Meta {
+        None
+    } else {
+        Some(PointwiseOp::Select(
+            cond.expand_to(&shape),
+            x.cast_and_expand(dtype, &shape),
+            y.cast_and_expand(dtype, &shape),
+        ))
+    };
+    Pointwise {
+        dtype,
+        device,
+        shape,
+        op,
     }
-    crate::autograd::formulas::where_(condition, x_operand, y_operand, &out);
-    out
 }
 
 impl Tensor {
@@ -232,11 +344,43 @@ impl Tensor {
             _ => false,
         };
         let begun = self.begin_in_place(&[other_tensor]);
-        let computed = (self.binary(op, other.clone()), ());
-        self.finish_in_place(begun, computed, saves_self, |original, ()| {
+        let computed = prepare_binary(op, &Operand::Tensor(self.clone()), &other);
+        self.finish_pointwise(begun, computed, saves_self, |original| {
             let lhs = Operand::Tensor(original.clone());
             crate::autograd::formulas::binary(op, &lhs, &other, self)
         })
+    }
+
+    /// Use the original write-and-record transaction with a direct kernel write when its
+    /// target is also a valid, non-overlapping output of the computation.
+    #[track_caller]
+    pub(super) fn finish_pointwise(
+        &self,
+        begun: super::InPlace,
+        computed: Pointwise,
+        saves_self: bool,
+        record: impl FnOnce(&Tensor),
+    ) -> &Self {
+        let dst = self.data();
+        if (begun.recorded && saves_self) || !computed.can_write_into(&dst) {
+            return self.finish_in_place(begun, (computed.to_tensor(), ()), saves_self, |t, ()| {
+                record(t);
+            });
+        }
+        let super::InPlace { recorded, _no_grad } = begun;
+        drop(_no_grad);
+        self.write_in_place(
+            recorded,
+            move || {
+                backend::exec(&dst, None, || {
+                    computed.write(&dst)?;
+                    dst.storage.bump_version();
+                    Ok(())
+                })
+            },
+            || record(self),
+        );
+        self
     }
 
     /// `self + other`, with broadcasting and type promotion.
@@ -422,8 +566,11 @@ impl Tensor {
         let (min, max) = (min.into(), max.into());
         // The formula computes in the dtypes of the computation, not in the dtype of `self`.
         let begun = self.begin_in_place(&[tensor_of(&min), tensor_of(&max)]);
-        let computed = self.clamp_values(&min, &max);
-        self.finish_in_place(begun, computed, true, |original, dtypes| {
+        let lower = self.maximum(min.clone());
+        let lower_dtype = lower.dtype();
+        let computed = prepare_binary(BinaryOp::Minimum, &Operand::Tensor(lower), &max);
+        let dtypes = [lower_dtype, computed.dtype];
+        self.finish_pointwise(begun, computed, true, |original| {
             crate::autograd::formulas::clamp(original, Some(&min), Some(&max), dtypes, self)
         })
     }
@@ -441,7 +588,10 @@ impl Tensor {
     #[track_caller]
     pub fn masked_fill(&self, mask: &Tensor, value: impl Into<Operand>) -> Tensor {
         let value = self.masked_fill_value(mask, value.into());
-        select(mask, &value, &Operand::Tensor(self.clone()), self.dtype())
+        let input = Operand::Tensor(self.clone());
+        let out = prepare_select(mask, &value, &input, self.dtype()).to_tensor();
+        crate::autograd::formulas::where_(mask, &value, &input, &out);
+        out
     }
 
     /// Checks the arguments of [`masked_fill`](Tensor::masked_fill) and returns `value` for the
@@ -479,8 +629,9 @@ impl Tensor {
     pub fn masked_fill_(&self, mask: &Tensor, value: impl Into<Operand>) -> &Self {
         let value = value.into();
         let begun = self.begin_in_place(&[Some(mask), tensor_of(&value)]);
-        let computed = (self.masked_fill(mask, value.clone()), ());
-        self.finish_in_place(begun, computed, false, |original, ()| {
+        let checked = self.masked_fill_value(mask, value.clone());
+        let computed = prepare_select(mask, &checked, &Operand::Tensor(self.clone()), self.dtype());
+        self.finish_pointwise(begun, computed, false, |original| {
             let value = self.masked_fill_value(mask, value.clone());
             let original = Operand::Tensor(original.clone());
             crate::autograd::formulas::where_(mask, &value, &original, self)
@@ -561,9 +712,8 @@ impl Tensor {
     /// [`write_in_place`](Tensor::write_in_place), so it returns the device's failure instead of
     /// panicking for it (review round 124, R149); nothing is written then.
     ///
-    /// Every public in-place operation writes its data with this function or
-    /// [`write_fill`](Tensor::write_fill), exactly once, and never through another public
-    /// in-place operation.
+    /// In-place operations use this to copy a prepared result, or submit a fill or direct
+    /// pointwise write through the same transaction.
     #[track_caller]
     pub(crate) fn write_copy(&self, src: &Tensor) -> Result<(), backend::DeviceFailure> {
         let (dst, s) = self.check_copy(src);

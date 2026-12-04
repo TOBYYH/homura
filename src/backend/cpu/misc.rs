@@ -295,9 +295,15 @@ pub(crate) fn index_add(
 /// index tensor (`torch.scatter_add`), whose values are checked to be positions along `dim`.
 /// `out` is contiguous and `src` may be larger than the index; see [`add_at`] for the precision.
 #[track_caller]
-pub(crate) fn scatter_add(out: &TensorData, dim: usize, index: &TensorData, src: &TensorData) {
+pub(crate) fn scatter_add(
+    out: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    src: &TensorData,
+    bounds: Bounds,
+) {
     let index_shape = &index.layout.shape;
-    let index = positions(index, dim, out.layout.shape[dim], Bounds::NonNegative);
+    let index = positions(index, dim, out.layout.shape[dim], bounds);
     if index.is_empty() {
         return;
     }
@@ -319,8 +325,14 @@ pub(crate) fn scatter_add(out: &TensorData, dim: usize, index: &TensorData, src:
 /// contiguous `out`, which has the shape of the index tensor (`torch.gather`), whose values are
 /// checked to be positions along `dim`.
 #[track_caller]
-pub(crate) fn gather(out: &TensorData, src: &TensorData, dim: usize, index: &TensorData) {
-    let index = positions(index, dim, src.layout.shape[dim], Bounds::NonNegative);
+pub(crate) fn gather(
+    out: &TensorData,
+    src: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    bounds: Bounds,
+) {
+    let index = positions(index, dim, src.layout.shape[dim], bounds);
     let (lo, ls) = (&out.layout, &src.layout);
     assert!(lo.is_contiguous() && lo.num_elements() == index.len());
     if index.is_empty() {

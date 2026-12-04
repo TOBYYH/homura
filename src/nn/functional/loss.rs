@@ -196,10 +196,15 @@ pub fn nll_loss(
     {
         panic!("expected scalar type {dtype} but found {}", w.dtype());
     }
-    let (out, total_weight) = {
+    let (out, total_weight, index, valid) = {
         let _guard = no_grad();
-        let target = target.to(DType::I64);
-        // Checked on the device of `target`, without reading it back.
+        // Check a private snapshot so a concurrent write to the caller's target can't
+        // invalidate the indices used by gather and scatter.
+        let target = if target.dtype() == DType::I64 {
+            target.deep_clone()
+        } else {
+            target.to(DType::I64)
+        };
         if target.device() != Device::Meta {
             let bad = crate::backend::out_of_range(
                 &target.data(),
@@ -221,9 +226,9 @@ pub fn nll_loss(
             (zeros, valid.sum().to(dtype))
         } else {
             let picked = if class_dim == 0 {
-                input.gather(0, &index.reshape([1]))
+                input.gather_with_bounds(0, &index.reshape([1]), crate::backend::Bounds::Valid)
             } else {
-                input.gather(1, &index.unsqueeze(1))
+                input.gather_with_bounds(1, &index.unsqueeze(1), crate::backend::Bounds::Valid)
             }
             .reshape(index.shape());
             // `nll_loss2d` takes a weight of any shape with one element per class.
@@ -232,7 +237,7 @@ pub fn nll_loss(
             let weights = match weight {
                 Some(w) => Some(
                     w.reshape([-1])
-                        .index_select(0, &index.reshape([-1]))
+                        .gather_with_bounds(0, &index.reshape([-1]), crate::backend::Bounds::Valid)
                         .reshape(index.shape()),
                 ),
                 None => None,
@@ -255,15 +260,22 @@ pub fn nll_loss(
             Reduction::Sum => losses.sum(),
             Reduction::Mean => losses.sum().div(&total_weight),
         };
-        (out, total_weight)
+        (out, total_weight, index, valid)
     };
     let args = NllLoss {
         reduction,
-        ignore_index,
         class_dim,
         spatial,
     };
-    formulas::nll_loss(input, target, weight, &total_weight, args, &out);
+    formulas::nll_loss(
+        input,
+        target,
+        weight,
+        (&index, &valid),
+        &total_weight,
+        args,
+        &out,
+    );
     out
 }
 

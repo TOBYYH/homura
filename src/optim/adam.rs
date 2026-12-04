@@ -3,7 +3,7 @@
 use super::state_dict::{Fields, Schema, load_moment, load_step};
 use super::{
     GroupOptions, Groups, LoadError, Optimizer, OptimizerStateDict, ParamCheck, ParamGroup,
-    TypedOptimizer, addcdiv, addcmul, check_coefficients, check_state_tensor, computation, lerp,
+    TypedOptimizer, addcdiv, addcmul, check_coefficients, check_state_tensor, computation, lerp_,
     scaled_add,
 };
 use crate::io::Value;
@@ -133,6 +133,12 @@ impl Inner {
             let (o, p) = (group.options, &group.params[item.index]);
             let state = self.groups.state[item.group][item.index]
                 .get_or_insert_with(|| AdamState::new(p, o.amsgrad));
+            #[cfg(feature = "rocm")]
+            if matches!(p.device(), Device::Rocm(_))
+                && fused_step(p, &item.grad, state, o, self.decoupled_weight_decay)
+            {
+                continue;
+            }
             let mut grad = if o.maximize {
                 item.grad.neg()
             } else {
@@ -148,7 +154,7 @@ impl Inner {
             }
             let (beta1, beta2) = o.betas;
             let (exp_avg, exp_avg_sq) = (&state.exp_avg, &state.exp_avg_sq);
-            exp_avg.copy_(&lerp(exp_avg, &grad, 1.0 - beta1));
+            lerp_(exp_avg, &grad, 1.0 - beta1);
             exp_avg_sq
                 .mul_(beta2)
                 .copy_(&addcmul(exp_avg_sq, &grad, &grad, 1.0 - beta2));
@@ -168,6 +174,80 @@ impl Inner {
             denom.add_(o.eps);
             p.copy_(&addcdiv(p, &state.exp_avg, &denom, -step_size));
         }
+    }
+}
+
+fn cpu_step_counter(step: &crate::tensor::TensorData) -> bool {
+    step.device() == Device::Cpu
+        && step.layout.shape.is_empty()
+        && matches!(step.dtype, DType::F32 | DType::F64)
+}
+
+/// The scalar addition rounds in the counter's own dtype before the bias correction reads it.
+fn next_cpu_step(step: &crate::tensor::TensorData) -> f64 {
+    let count = crate::backend::cpu::read_host::<f64>(step)[0];
+    if step.dtype == DType::F32 {
+        f64::from(count as f32 + 1.0)
+    } else {
+        count + 1.0
+    }
+}
+
+#[cfg(feature = "rocm")]
+#[track_caller]
+fn fused_step(p: &Tensor, g: &Tensor, state: &AdamState, o: AdamOptions, decoupled: bool) -> bool {
+    use crate::backend::{
+        self,
+        rocm::optim::{AdamStep, adam_step},
+    };
+
+    let count = state.step.data();
+    if !cpu_step_counter(&count) {
+        return false;
+    }
+    let (p, g, avg, sq) = (
+        p.data(),
+        g.data(),
+        state.exp_avg.data(),
+        state.exp_avg_sq.data(),
+    );
+    let max = state
+        .max_exp_avg_sq
+        .as_ref()
+        .filter(|_| o.amsgrad)
+        .map(Tensor::data);
+    // Lock the CPU count before the ROCm device. Keep it stable through submission and commit
+    // its increment only after the GPU has accepted the parameter and moment updates.
+    let result: Result<bool, backend::DeviceFailure> = backend::exec(&count, None, || {
+        let next = next_cpu_step(&count);
+        let step_size = step_size(&o, next);
+        if crate::Scalar::Float(-step_size)
+            .checked_to(computation(p.dtype))
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let options = AdamStep {
+            beta1: o.betas.0,
+            beta2: o.betas.1,
+            eps: o.eps,
+            step_size,
+            bias_correction2_sqrt: (1.0 - o.betas.1.powf(next)).powf(0.5),
+            weight_decay: o.weight_decay,
+            decay_factor: 1.0 - o.lr * o.weight_decay,
+            maximize: i32::from(o.maximize),
+            decoupled: i32::from(decoupled),
+        };
+        let submitted = adam_step(&p, &g, &avg, &sq, max.as_ref(), options)?;
+        if submitted {
+            backend::cpu::fill(&count, next.into());
+            count.storage.bump_version();
+        }
+        Ok(submitted)
+    });
+    match result {
+        Ok(submitted) => submitted,
+        Err(f) => f.raise(),
     }
 }
 
@@ -292,9 +372,15 @@ impl ParamCheck<AdamOptions, AdamState> for AdamCheck {
     fn check_param(&self, o: &AdamOptions, p: &Tensor, s: Option<&AdamState>) {
         // `alpha` of the coupled weight decay in the parameter's dtype, `value` of the update's
         // addcdiv in its computation type, at the step that comes next.
-        let step = match s {
-            Some(s) => s.step.add(1.0).to(DType::F64).item::<f64>(),
-            None => 1.0,
+        let step = if let Some(s) = s {
+            let data = s.step.data();
+            if cpu_step_counter(&data) {
+                next_cpu_step(&data)
+            } else {
+                s.step.add(1.0).to(DType::F64).item::<f64>()
+            }
+        } else {
+            1.0
         };
         let mut coefficients = vec![(-step_size(o, step), computation(p.dtype()))];
         if o.weight_decay != 0.0 && !self.decoupled {

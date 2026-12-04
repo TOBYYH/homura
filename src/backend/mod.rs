@@ -77,6 +77,24 @@ macro_rules! dispatch_rocm_only {
     }};
 }
 
+// Pointwise kernels can also write a caller's tensor. Return the submission failure so the
+// caller can commit its version and autograd history only after a successful launch.
+macro_rules! pointwise {
+    ($out:ident, $kernel:ident($($arg:expr),* $(,)?)) => {{
+        match $out.device() {
+            Device::Cpu => {
+                cpu::$kernel($($arg),*);
+                Ok(())
+            }
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => rocm_result(rocm::$kernel($($arg),*), $out),
+            #[cfg(not(feature = "rocm"))]
+            Device::Rocm(i) => rocm_todo(stringify!($kernel), i),
+            Device::Meta => meta(stringify!($kernel)),
+        }
+    }};
+}
+
 /// Runs `f`, which writes `dst` from `src`, while holding the execution locks it needs: on the
 /// CPU those of both storages (see `cpu::exec`), on a ROCm device the device's. Writes and
 /// version bumps in `f` are atomic. Meta tensors have no data and need no lock.
@@ -329,8 +347,13 @@ pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
 }
 
 #[track_caller]
-pub(crate) fn binary(op: BinaryOp, out: &TensorData, a: &TensorData, b: &TensorData) {
-    dispatch_rocm!(out, binary(op, out, a, b))
+pub(crate) fn binary(
+    op: BinaryOp,
+    out: &TensorData,
+    a: &TensorData,
+    b: &TensorData,
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, binary(op, out, a, b))
 }
 
 /// `out = op(a, c)`, or `op(c, a)` if `constant_first`, with `c` the value converted to `a`'s
@@ -342,8 +365,8 @@ pub(crate) fn binary_constant(
     a: &TensorData,
     value: Scalar,
     constant_first: bool,
-) {
-    dispatch_rocm!(out, binary_constant(op, out, a, value, constant_first))
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, binary_constant(op, out, a, value, constant_first))
 }
 
 #[track_caller]
@@ -353,8 +376,8 @@ pub(crate) fn binary_scalar(
     a: &TensorData,
     s: f64,
     scalar_first: bool,
-) {
-    dispatch_rocm!(out, binary_scalar(op, out, a, s, scalar_first))
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, binary_scalar(op, out, a, s, scalar_first))
 }
 
 #[track_caller]
@@ -364,20 +387,30 @@ pub(crate) fn fused(
     a: &TensorData,
     b: &TensorData,
     c: Option<&TensorData>,
-) {
-    dispatch_rocm!(out, fused(op, out, a, b, c))
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, fused(op, out, a, b, c))
 }
 
 #[track_caller]
-pub(crate) fn where_(out: &TensorData, cond: &TensorData, x: &TensorData, y: &TensorData) {
-    dispatch_rocm!(out, where_(out, cond, x, y))
+pub(crate) fn where_(
+    out: &TensorData,
+    cond: &TensorData,
+    x: &TensorData,
+    y: &TensorData,
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, where_(out, cond, x, y))
 }
 
 /// `out = cond ? x : y` with a branch that may be a constant, converted to the output's dtype as
 /// [`fill`] converts it.
 #[track_caller]
-pub(crate) fn where_constant(out: &TensorData, cond: &TensorData, x: Branch, y: Branch) {
-    dispatch_rocm!(out, where_constant(out, cond, x, y))
+pub(crate) fn where_constant(
+    out: &TensorData,
+    cond: &TensorData,
+    x: Branch,
+    y: Branch,
+) -> Result<(), DeviceFailure> {
+    pointwise!(out, where_constant(out, cond, x, y))
 }
 
 #[track_caller]
@@ -443,15 +476,27 @@ pub(crate) fn index_add(
 /// `out[.., index[p], ..] += src[p]` for every position `p` of `index`, whose values are checked
 /// to be positions along `dim` (non-negative).
 #[track_caller]
-pub(crate) fn scatter_add(out: &TensorData, dim: usize, index: &TensorData, src: &TensorData) {
-    dispatch_rocm!(out, scatter_add(out, dim, index, src))
+pub(crate) fn scatter_add(
+    out: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    src: &TensorData,
+    bounds: Bounds,
+) {
+    dispatch_rocm!(out, scatter_add(out, dim, index, src, bounds))
 }
 
 /// `out[p] = src[.., index[p], ..]`, the values of `index` checked to be positions along `dim`
 /// (non-negative).
 #[track_caller]
-pub(crate) fn gather(out: &TensorData, src: &TensorData, dim: usize, index: &TensorData) {
-    dispatch_rocm!(out, gather(out, src, dim, index))
+pub(crate) fn gather(
+    out: &TensorData,
+    src: &TensorData,
+    dim: usize,
+    index: &TensorData,
+    bounds: Bounds,
+) {
+    dispatch_rocm!(out, gather(out, src, dim, index, bounds))
 }
 
 /// The positions of advanced indexing: checks each index of `coords` (`None` for one without
@@ -515,8 +560,12 @@ pub(crate) fn max_pool2d_backward(
     grad: &TensorData,
     indices: &TensorData,
     g: &Pool2d,
+    forward_indices: Option<(usize, u64)>,
 ) {
-    dispatch_rocm!(out, max_pool2d_backward(out, grad, indices, g))
+    dispatch_rocm!(
+        out,
+        max_pool2d_backward(out, grad, indices, g, forward_indices)
+    )
 }
 
 #[track_caller]

@@ -3,16 +3,28 @@
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <exception>
 #include <new>
 #include <string>
 
 #include "homura_rocm.h"
 
-// A device's execution context (hmr_context_t): its stream.
+// A device's execution context (hmr_context_t), serialized by Rust's device lock.
 struct hmr_context {
+    static constexpr size_t upload_slot_bytes = 4096;
+    struct UploadSlot {
+        hipEvent_t done = nullptr;
+        // An upload was queued but recording its event failed. Only a stream sync can show
+        // that its host buffer is reusable.
+        bool untracked = false;
+    };
+
     int device;
     hipStream_t stream;
+    uint8_t *upload_buffer = nullptr;
+    std::array<UploadSlot, 16> uploads{};
+    size_t next_upload = 0;
 };
 
 namespace hmr {
@@ -35,6 +47,9 @@ hmr_status hip_status(hipError_t error);
 // if the message can't be stored, the status stays the HIP error's, with HIP's own (static) text
 // for it (review round 120, R143).
 hmr_status hip_fail(hipError_t error, const char *call) noexcept;
+
+// Drains and releases the small-upload ring on the context's current device.
+hmr_status release_uploads(hmr_context_t ctx) noexcept;
 
 // Fails with the HIP error of `expr` (text of the call) unless it is hipSuccess.
 #define HMR_HIP(expr)                                                                              \

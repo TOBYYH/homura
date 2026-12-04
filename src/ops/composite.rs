@@ -1,6 +1,7 @@
 //! Operations defined in terms of other operations, plus softmax.
 
-use super::{Operand, common_device, reshape_data, scalar_data};
+use super::binary::{Pointwise, prepare_binary, prepare_where};
+use super::{BinaryOp, Operand, common_device, reshape_data, scalar_data};
 use crate::autograd::formulas::ScaledProduct;
 use crate::backend;
 use crate::shape::normalize_dim;
@@ -464,12 +465,7 @@ impl Tensor {
     /// Panics if both `tensor1` and `tensor2` are integer tensors, as PyTorch does.
     #[track_caller]
     pub fn addcdiv(&self, tensor1: &Tensor, tensor2: &Tensor, value: impl Into<Scalar>) -> Tensor {
-        if !tensor1.is_floating_point() && !tensor2.is_floating_point() {
-            panic!(
-                "Integer division with addcdiv is no longer supported. Use \
-                 self.add(tensor1.div(tensor2).mul(value)) instead."
-            );
-        }
+        check_addcdiv(tensor1, tensor2);
         let value = value.into();
         let out = {
             let _guard = crate::no_grad();
@@ -486,22 +482,7 @@ impl Tensor {
         let weight = weight.into();
         let out = {
             let _guard = crate::no_grad();
-            let diff = end.sub(self);
-            match &weight {
-                Operand::Scalar(w) => {
-                    let wf = w.to_f64();
-                    if wf.abs() < 0.5 {
-                        self.add(diff.mul(*w))
-                    } else {
-                        end.sub(diff.mul(1.0 - wf))
-                    }
-                }
-                Operand::Tensor(w) => {
-                    let low = self.add(w.mul(&diff));
-                    let high = end.sub(diff.mul(w.neg().add(1.0)));
-                    crate::where_(&w.abs().less(0.5), &low, &high)
-                }
-            }
+            self.prepare_lerp(end, &weight).to_tensor()
         };
         crate::autograd::formulas::lerp(self, end, &weight, &out);
         out
@@ -512,8 +493,9 @@ impl Tensor {
     pub fn addcmul_(&self, tensor1: &Tensor, tensor2: &Tensor, value: impl Into<Scalar>) -> &Self {
         let value = value.into();
         let begun = self.begin_in_place(&[Some(tensor1), Some(tensor2)]);
-        let computed = (self.addcmul(tensor1, tensor2, value), ());
-        self.finish_in_place(begun, computed, false, |original, ()| {
+        let product = tensor1.mul(value).mul(tensor2);
+        let computed = prepare_binary(BinaryOp::Add, &self.into(), &product.into());
+        self.finish_pointwise(begun, computed, false, |original| {
             crate::autograd::formulas::addcmul(original, tensor1, tensor2, value, self)
         })
     }
@@ -523,8 +505,10 @@ impl Tensor {
     pub fn addcdiv_(&self, tensor1: &Tensor, tensor2: &Tensor, value: impl Into<Scalar>) -> &Self {
         let value = value.into();
         let begun = self.begin_in_place(&[Some(tensor1), Some(tensor2)]);
-        let computed = (self.addcdiv(tensor1, tensor2, value), ());
-        self.finish_in_place(begun, computed, false, |original, ()| {
+        check_addcdiv(tensor1, tensor2);
+        let ratio = tensor1.mul(value).div(tensor2);
+        let computed = prepare_binary(BinaryOp::Add, &self.into(), &ratio.into());
+        self.finish_pointwise(begun, computed, false, |original| {
             crate::autograd::formulas::addcdiv(original, tensor1, tensor2, value, self)
         })
     }
@@ -540,9 +524,39 @@ impl Tensor {
         // A tensor weight saves both endpoints for its own gradient.
         let saves_self = weight_tensor.is_some_and(Tensor::requires_grad);
         let begun = self.begin_in_place(&[Some(end), weight_tensor]);
-        let computed = (self.lerp(end, weight.clone()), ());
-        self.finish_in_place(begun, computed, saves_self, |original, ()| {
+        let computed = self.prepare_lerp(end, &weight);
+        self.finish_pointwise(begun, computed, saves_self, |original| {
             crate::autograd::formulas::lerp(original, end, &weight, self)
         })
+    }
+
+    #[track_caller]
+    fn prepare_lerp(&self, end: &Tensor, weight: &Operand) -> Pointwise {
+        let diff = end.sub(self);
+        match weight {
+            Operand::Scalar(w) if w.to_f64().abs() < 0.5 => {
+                prepare_binary(BinaryOp::Add, &self.into(), &diff.mul(*w).into())
+            }
+            Operand::Scalar(w) => prepare_binary(
+                BinaryOp::Sub,
+                &end.into(),
+                &diff.mul(1.0 - w.to_f64()).into(),
+            ),
+            Operand::Tensor(w) => {
+                let low = self.add(w.mul(&diff));
+                let high = end.sub(diff.mul(w.neg().add(1.0)));
+                prepare_where(&w.abs().less(0.5), &low.into(), &high.into())
+            }
+        }
+    }
+}
+
+#[track_caller]
+fn check_addcdiv(tensor1: &Tensor, tensor2: &Tensor) {
+    if !tensor1.is_floating_point() && !tensor2.is_floating_point() {
+        panic!(
+            "Integer division with addcdiv is no longer supported. Use \
+             self.add(tensor1.div(tensor2).mul(value)) instead."
+        );
     }
 }

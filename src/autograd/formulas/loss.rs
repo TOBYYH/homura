@@ -7,7 +7,7 @@ use crate::autograd::node::{ApplyContext, Node};
 use crate::autograd::record::record;
 use crate::autograd::saved::SavedId;
 use crate::nn::functional::Reduction;
-use crate::{DType, Tensor, where_};
+use crate::{Tensor, where_};
 
 /// Records `out = mse_loss(input, target)` for an `input` and `target` of the same shape.
 #[track_caller]
@@ -50,7 +50,6 @@ impl Node for MseLossBackward0 {
 /// What the gradient of `nll_loss` needs besides the saved tensors.
 pub(crate) struct NllLoss {
     pub reduction: Reduction,
-    pub ignore_index: i64,
     /// The dimension of the classes, 0 for a 1-D input and 1 otherwise.
     pub class_dim: usize,
     /// Whether the input has more than two dimensions, which PyTorch computes with
@@ -66,6 +65,7 @@ pub(crate) fn nll_loss(
     input: &Tensor,
     target: &Tensor,
     weight: Option<&Tensor>,
+    (index, valid): (&Tensor, &Tensor),
     total_weight: &Tensor,
     args: NllLoss,
     out: &Tensor,
@@ -73,6 +73,8 @@ pub(crate) fn nll_loss(
     record(&[Some(input)], &[out], |b| NllLossBackward0 {
         input: b.save(input),
         target: b.save(target),
+        index: b.save(index),
+        valid: b.save(valid),
         weight: weight.map(|w| b.save(w)),
         total_weight: b.save(total_weight),
         args,
@@ -87,6 +89,8 @@ pub(crate) fn nll_loss(
 struct NllLossBackward0 {
     input: SavedId,
     target: SavedId,
+    index: SavedId,
+    valid: SavedId,
     weight: Option<SavedId>,
     total_weight: SavedId,
     args: NllLoss,
@@ -105,7 +109,6 @@ impl Node for NllLossBackward0 {
         let g = only(grads);
         let NllLoss {
             reduction,
-            ignore_index,
             class_dim,
             ..
         } = self.args;
@@ -114,7 +117,9 @@ impl Node for NllLossBackward0 {
         let input = ctx.unpack(self.input);
         let never = crate::full_with([], false, input.device());
         let zeros = where_(&never, &input, 0.0);
-        let target = ctx.unpack(self.target).to(DType::I64);
+        // Preserve the version check for the caller's target. The values below are owned by
+        // this node and come from the forward pass that checked the bounds.
+        drop(ctx.unpack(self.target));
         let weight = self.weight.map(|w| ctx.unpack(w));
         // The gradient of each position, before the weight.
         let grad = match reduction {
@@ -135,12 +140,11 @@ impl Node for NllLossBackward0 {
             };
             return vec![Some(zeros.add(grad.expand(input.shape())))];
         }
-        let valid = target.not_equal(ignore_index);
-        let index = where_(&valid, &target, 0i64);
+        let (index, valid) = (ctx.unpack(self.index), ctx.unpack(self.valid));
         let grad = match weight {
             Some(w) => w
                 .reshape([-1])
-                .index_select(0, &index.reshape([-1]))
+                .gather_with_bounds(0, &index.reshape([-1]), crate::backend::Bounds::Valid)
                 .reshape(index.shape())
                 .mul(&grad),
             None => grad.expand(index.shape()),
@@ -151,7 +155,12 @@ impl Node for NllLossBackward0 {
         } else {
             (index.unsqueeze(1), grad.unsqueeze(1))
         };
-        vec![Some(zeros.scatter_add(class_dim as i64, &index, &grad))]
+        vec![Some(zeros.scatter_add_with_bounds(
+            class_dim as i64,
+            &index,
+            &grad,
+            crate::backend::Bounds::Valid,
+        ))]
     }
 }
 

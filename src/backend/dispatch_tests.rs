@@ -23,7 +23,7 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
 
 /// The kernels that the ROCm backend implements: with the `rocm` feature they reach the
 /// placeholder storage and panic there.
-const IMPLEMENTED: [&str; 46] = [
+const IMPLEMENTED: [&str; 47] = [
     "write_host",
     "read_host",
     "copy",
@@ -35,6 +35,7 @@ const IMPLEMENTED: [&str; 46] = [
     "binary_constant",
     "binary_scalar",
     "fused",
+    "sgd_step",
     "where_",
     "where_constant",
     "triangle",
@@ -157,8 +158,12 @@ fn elementwise() {
     });
     reaches("triangle", || gpu(&[2, 2]).triu(0));
     reaches("flip", || gpu(&[2, 2]).flip([0]));
-    // The optimizers' steps run fused kernels on the parameters' device.
     reaches("fused", || {
+        let (a, b, out) = (gpu(&[2]).data(), gpu(&[2]).data(), gpu(&[2]).data());
+        super::fused(super::Fused::ScaledAdd(0.5), &out, &a, &b, None)
+    });
+    // Contiguous SGD uses one launch on the parameter's device.
+    reaches("sgd_step", || {
         use crate::optim::Optimizer;
         let p = crate::nn::Parameter::new(gpu(&[2]));
         p.set_grad(Some(gpu(&[2])));
@@ -255,12 +260,13 @@ fn indexing_and_pooling() {
     });
     reaches("scatter_add", || {
         let (out, index, src) = operands();
-        super::scatter_add(&out, 0, &index, &src)
+        super::scatter_add(&out, 0, &index, &src, super::Bounds::NonNegative)
     });
     reaches("out_of_range", || {
         drop(F::embedding(&gpu_index(2), &gpu(&[3, 2]), None))
     });
-    reaches("out_of_range", || {
+    // NLL first snapshots the target on its device, then checks the private values.
+    reaches("copy", || {
         drop(F::nll_loss(
             &gpu(&[2, 3]),
             &gpu_index(2),
@@ -285,6 +291,7 @@ fn indexing_and_pooling() {
             &input,
             &indices,
             &g,
+            None,
         ))
     });
     reaches("adaptive_avg_pool2d_backward", || {

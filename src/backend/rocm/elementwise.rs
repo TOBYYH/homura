@@ -8,13 +8,31 @@
 //! the lock's closure, where `#[track_caller]` still names the caller (review round 124, R149).
 
 use super::context::exec;
-use super::copy::{buffer, descs, descs_with_dims, device_index, scalar_bits};
-use super::{call, expect, ffi};
+use super::copy::{
+    MAX_DIMS, buffer, descs, descs_with_dims, device_index, merge_dims, scalar_bits,
+};
+use super::{Failure, call, expect, ffi};
 use crate::Scalar;
 use crate::backend::cpu::{FloatElement, dispatch_float};
 use crate::backend::{Branch, Fused, Outer};
 use crate::ops::{BinaryOp, UnaryOp};
 use crate::tensor::TensorData;
+
+/// A strided output can make the combined walk need more dimensions than a contiguous
+/// temporary and its subsequent copy each need separately.
+#[track_caller]
+pub(crate) fn pointwise_layout_supported(
+    out: &TensorData,
+    inputs: [Option<&TensorData>; 3],
+) -> bool {
+    let shape = &out.layout.shape;
+    if shape.len() <= MAX_DIMS || out.layout.is_contiguous() {
+        return true;
+    }
+    let out_strides = &out.layout.strides[..];
+    let [a, b, c] = inputs.map(|i| i.map_or(out_strides, |t| &t.layout.strides[..]));
+    merge_dims(shape, [out_strides, a, b, c]).is_none_or(|dims| dims.len() <= MAX_DIMS)
+}
 
 fn unary_code(op: UnaryOp) -> i32 {
     use UnaryOp::*;
@@ -62,12 +80,15 @@ fn binary_code(op: BinaryOp) -> i32 {
     }
 }
 
-/// Queues `launch` with the context of `out`'s device inside its execution lock, then reports
-/// a failure.
+/// Queues a launch with the context of the output's device inside its execution lock.
 #[track_caller]
-fn run(kernel: &str, out: &TensorData, launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status) {
+fn run(
+    kernel: &str,
+    out: &TensorData,
+    launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
+) -> Result<(), Failure> {
     let ctx = buffer(kernel, out).context();
-    expect(exec(device_index(out), || call(launch(ctx.raw()))));
+    exec(device_index(out), || call(launch(ctx.raw())))
 }
 
 /// The descriptions of `operands` (see `copy::descs`), reporting too many dimensions here.
@@ -89,23 +110,28 @@ pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
     // SAFETY: the descriptions lie inside device memory of `out`'s device (ops put both
     // operands there); `out` has distinct elements and is either `src` itself or doesn't
     // overlap it.
-    run("unary", out, |ctx| unsafe {
+    expect(run("unary", out, |ctx| unsafe {
         ffi::hmr_unary(ctx, unary_code(op), &o, &s)
-    });
+    }));
 }
 
 /// `out = op(a, b)`, as `cpu::binary`.
 #[track_caller]
-pub(crate) fn binary(op: BinaryOp, out: &TensorData, a: &TensorData, b: &TensorData) {
+pub(crate) fn binary(
+    op: BinaryOp,
+    out: &TensorData,
+    a: &TensorData,
+    b: &TensorData,
+) -> Result<(), Failure> {
     check_shape(out, a);
     check_shape(out, b);
-    let Some([o, x, y]) = checked("binary", [out, a, b]) else {
-        return;
+    let Some([o, x, y]) = descs("binary", [out, a, b])? else {
+        return Ok(());
     };
     // SAFETY: as in `unary`.
     run("binary", out, |ctx| unsafe {
         ffi::hmr_binary(ctx, binary_code(op), &o, &x, &y)
-    });
+    })
 }
 
 /// `out = op(a, c)`, or `op(c, a)` if `constant_first`, with `c` the value converted to `a`'s
@@ -118,16 +144,16 @@ pub(crate) fn binary_constant(
     a: &TensorData,
     value: Scalar,
     constant_first: bool,
-) {
+) -> Result<(), Failure> {
     check_shape(out, a);
     let bits = scalar_bits(value, a.dtype);
-    let Some([o, x]) = checked("binary_constant", [out, a]) else {
-        return;
+    let Some([o, x]) = descs("binary_constant", [out, a])? else {
+        return Ok(());
     };
     // SAFETY: as in `unary`.
     run("binary_constant", out, |ctx| unsafe {
         ffi::hmr_binary_constant(ctx, binary_code(op), &o, &x, bits, constant_first as i32)
-    });
+    })
 }
 
 /// `out = a * s`, `a / s` or `s / a`, as `cpu::binary_scalar`.
@@ -138,19 +164,19 @@ pub(crate) fn binary_scalar(
     a: &TensorData,
     s: f64,
     scalar_first: bool,
-) {
+) -> Result<(), Failure> {
     check_shape(out, a);
     assert!(
         matches!(op, BinaryOp::Mul | BinaryOp::Div),
         "{op:?} rounds its scalar to the dtype"
     );
-    let Some([o, x]) = checked("binary_scalar", [out, a]) else {
-        return;
+    let Some([o, x]) = descs("binary_scalar", [out, a])? else {
+        return Ok(());
     };
     // SAFETY: as in `unary`.
     run("binary_scalar", out, |ctx| unsafe {
         ffi::hmr_binary_scalar(ctx, binary_code(op), &o, &x, s, scalar_first as i32)
-    });
+    })
 }
 
 /// `out = op(a, b)` or `op(a, b, c)`, as `cpu::fused`. The coefficients are computed here as the
@@ -164,7 +190,7 @@ pub(crate) fn fused(
     a: &TensorData,
     b: &TensorData,
     c: Option<&TensorData>,
-) {
+) -> Result<(), Failure> {
     check_shape(out, a);
     check_shape(out, b);
     let (code, coefficient, small) = dispatch_float!(out.dtype, T => {
@@ -187,17 +213,17 @@ pub(crate) fn fused(
     match c {
         Some(c) => {
             check_shape(out, c);
-            let Some([o, x, y, z]) = checked("fused", [out, a, b, c]) else {
-                return;
+            let Some([o, x, y, z]) = descs("fused", [out, a, b, c])? else {
+                return Ok(());
             };
             // SAFETY: as in `unary`.
             run("fused", out, |ctx| unsafe {
                 ffi::hmr_fused(ctx, code, &o, &x, &y, &z, coefficient, small as i32)
-            });
+            })
         }
         None => {
-            let Some([o, x, y]) = checked("fused", [out, a, b]) else {
-                return;
+            let Some([o, x, y]) = descs("fused", [out, a, b])? else {
+                return Ok(());
             };
             // SAFETY: as in `unary`; `c` may be null for the two-operand steps.
             run("fused", out, |ctx| unsafe {
@@ -211,7 +237,7 @@ pub(crate) fn fused(
                     coefficient,
                     small as i32,
                 )
-            });
+            })
         }
     }
 }
@@ -256,32 +282,42 @@ pub(crate) fn addr(out: &TensorData, o: &Outer) {
     let input: *const ffi::hmr_tensor_desc = if reads { &d_in } else { std::ptr::null() };
     // SAFETY: as in `unary`; every element of the descriptions lies inside its operand's
     // layout, and the input is only read (and only described) when it is used.
-    run("addr", out, |ctx| unsafe {
+    expect(run("addr", out, |ctx| unsafe {
         ffi::hmr_addr(
             ctx, &d_out, &d1, &d2, input, alpha, beta, alpha_int, beta_int,
         )
-    });
+    }));
 }
 
 /// `out = cond ? x : y`, as `cpu::where_`.
 #[track_caller]
-pub(crate) fn where_(out: &TensorData, cond: &TensorData, x: &TensorData, y: &TensorData) {
+pub(crate) fn where_(
+    out: &TensorData,
+    cond: &TensorData,
+    x: &TensorData,
+    y: &TensorData,
+) -> Result<(), Failure> {
     check_shape(out, cond);
     check_shape(out, x);
     check_shape(out, y);
-    let Some([o, c, a, b]) = checked("where_", [out, cond, x, y]) else {
-        return;
+    let Some([o, c, a, b]) = descs("where_", [out, cond, x, y])? else {
+        return Ok(());
     };
     // SAFETY: as in `unary`.
     run("where_", out, |ctx| unsafe {
         ffi::hmr_where(ctx, &o, &c, &a, &b)
-    });
+    })
 }
 
 /// `out = cond ? x : y` with a branch that may be a constant, as `cpu::where_constant`: the
 /// constant is converted as `fill` converts it and passed to the kernel, so no tensor for it.
 #[track_caller]
-pub(crate) fn where_constant(out: &TensorData, cond: &TensorData, x: Branch, y: Branch) {
+pub(crate) fn where_constant(
+    out: &TensorData,
+    cond: &TensorData,
+    x: Branch,
+    y: Branch,
+) -> Result<(), Failure> {
     check_shape(out, cond);
     let null = std::ptr::null::<ffi::hmr_tensor_desc>();
     match (x, y) {
@@ -290,8 +326,8 @@ pub(crate) fn where_constant(out: &TensorData, cond: &TensorData, x: Branch, y: 
             check_shape(out, b);
             let bits = scalar_bits(v, out.dtype);
             let x_constant = matches!(x, Branch::Constant(_));
-            let Some([o, c, t]) = checked("where_constant", [out, cond, b]) else {
-                return;
+            let Some([o, c, t]) = descs("where_constant", [out, cond, b])? else {
+                return Ok(());
             };
             let (xd, yd) = if x_constant {
                 (null, &t as *const _)
@@ -301,17 +337,17 @@ pub(crate) fn where_constant(out: &TensorData, cond: &TensorData, x: Branch, y: 
             // SAFETY: as in `unary`; a null branch is the constant.
             run("where_constant", out, |ctx| unsafe {
                 ffi::hmr_where_constant(ctx, &o, &c, xd, bits, yd, bits)
-            });
+            })
         }
         (Branch::Constant(u), Branch::Constant(v)) => {
             let (xb, yb) = (scalar_bits(u, out.dtype), scalar_bits(v, out.dtype));
-            let Some([o, c]) = checked("where_constant", [out, cond]) else {
-                return;
+            let Some([o, c]) = descs("where_constant", [out, cond])? else {
+                return Ok(());
             };
             // SAFETY: as in `unary`; both branches are constants.
             run("where_constant", out, |ctx| unsafe {
                 ffi::hmr_where_constant(ctx, &o, &c, null, xb, null, yb)
-            });
+            })
         }
     }
 }
@@ -340,9 +376,9 @@ pub(crate) fn triangle(out: &TensorData, src: &TensorData, diagonal: i64, upper:
     let offsets = [lo.offset as i64, ls.offset as i64];
     let [o, s] = expect(descs_with_dims("triangle", [out, src], offsets, &dims));
     // SAFETY: as in `unary`.
-    run("triangle", out, |ctx| unsafe {
+    expect(run("triangle", out, |ctx| unsafe {
         ffi::hmr_triangle(ctx, &o, &s, diagonal, upper as i32)
-    });
+    }));
 }
 
 /// Copies `src` into the contiguous `out`, reversing the dimensions selected by `mask`, as
@@ -382,7 +418,9 @@ pub(crate) fn flip(out: &TensorData, src: &TensorData, mask: &[bool]) {
     let offsets = [out.layout.offset as i64, src_offset];
     let [o, s] = expect(descs_with_dims("flip", [out, src], offsets, &dims));
     // SAFETY: as in `unary`; every element `src` is read at lies inside its layout.
-    run("flip", out, |ctx| unsafe { ffi::hmr_flip(ctx, &o, &s) });
+    expect(run("flip", out, |ctx| unsafe {
+        ffi::hmr_flip(ctx, &o, &s)
+    }));
 }
 
 #[track_caller]

@@ -155,6 +155,11 @@ impl Optimizer for Sgd {
         for item in params {
             let group = &self.groups.groups[item.group];
             let (o, p) = (group.options, &group.params[item.index]);
+            let state = &mut self.groups.state[item.group][item.index];
+            #[cfg(feature = "rocm")]
+            if matches!(p.device(), crate::Device::Rocm(_)) && fused_step(p, &item.grad, state, o) {
+                continue;
+            }
             let mut grad = if o.maximize {
                 item.grad.neg()
             } else {
@@ -164,7 +169,6 @@ impl Optimizer for Sgd {
                 grad = scaled_add(&grad, p, o.weight_decay);
             }
             if o.momentum != 0.0 {
-                let state = &mut self.groups.state[item.group][item.index];
                 let buf = match state {
                     None => {
                         let buf = grad.detach().deep_clone();
@@ -216,6 +220,49 @@ impl Optimizer for Sgd {
 
     fn load_state_dict(&mut self, state_dict: &OptimizerStateDict) -> Result<(), LoadError> {
         self.groups.load_state_dict(&SgdSchema, state_dict)
+    }
+}
+
+#[cfg(feature = "rocm")]
+#[track_caller]
+fn fused_step(p: &Tensor, g: &Tensor, state: &mut Option<SgdState>, o: SgdOptions) -> bool {
+    use crate::backend::rocm::optim::{SgdStep, sgd_compatible, sgd_step};
+
+    let (pd, gd) = (p.data(), g.data());
+    let existing = if o.momentum == 0.0 {
+        None
+    } else {
+        state.as_ref().map(|s| s.momentum_buffer.data())
+    };
+    if !sgd_compatible(&pd, &gd, existing.as_ref()) {
+        return false;
+    }
+    let new = if state.is_none() && o.momentum != 0.0 {
+        Some(SgdState {
+            momentum_buffer: Tensor::uninit_on(p.shape(), p.dtype(), p.device()),
+        })
+    } else {
+        None
+    };
+    let buf = existing.or_else(|| new.as_ref().map(|s| s.momentum_buffer.data()));
+    let options = SgdStep {
+        lr: o.lr,
+        weight_decay: o.weight_decay,
+        momentum: o.momentum,
+        dampening: o.dampening,
+        maximize: i32::from(o.maximize),
+        nesterov: i32::from(o.nesterov),
+        initialize: i32::from(new.is_some()),
+    };
+    match sgd_step(&pd, &gd, buf.as_ref(), options) {
+        Ok(true) => {
+            if new.is_some() {
+                *state = new;
+            }
+            true
+        }
+        Ok(false) => false,
+        Err(f) => f.raise(),
     }
 }
 

@@ -252,7 +252,38 @@ fn index_sort_scan_and_mask_in_dispatch_window() {
     }
 }
 
-/// Pooling (forward, 3-D check & gather backward, adaptive avg pool) in the dispatch window.
+/// Fused optimizers must ignore blocks beyond the parameter and moment arrays.
+#[test]
+fn optimizer_steps_in_dispatch_window() {
+    use homura::nn::Parameter;
+    use homura::optim::{AdamW, Optimizer, Sgd};
+
+    for n in [241 * 256, 256 * 256, 512 * 256] {
+        let initial = values(DType::F32, n, n as u64);
+        let grad = values(DType::F32, n, n as u64 + 1);
+        for adam in [false, true] {
+            let run = |device| {
+                let p = Parameter::new(initial.to(device).deep_clone());
+                p.set_grad(Some(grad.to(device)));
+                let mut opt: Box<dyn Optimizer> = if adam {
+                    Box::new(AdamW::new([p.clone()], 0.01).amsgrad(true))
+                } else {
+                    Box::new(Sgd::new([p.clone()], 0.01).momentum(0.9).nesterov(true))
+                };
+                opt.step();
+                opt.step();
+                p
+            };
+            assert_bitwise(
+                &run(GPU),
+                &run(Device::Cpu),
+                &format!("optimizer {adam}, N={n}"),
+            );
+        }
+    }
+}
+
+/// Pooling (forward, 3-D gather backward, adaptive avg pool) in the dispatch window.
 #[test]
 fn pool_in_dispatch_window() {
     // 3-D tile_blocks(planes, h, w) with kTileW=32, kTileH=8 (256 threads/block):
@@ -268,7 +299,7 @@ fn pool_in_dispatch_window() {
         assert_same(&y_gpu, &y_cpu, &format!("max_pool2d ({c},{h},{w})"));
         assert_same(&idx_gpu, &idx_cpu, &format!("max_pool2d idx ({c},{h},{w})"));
 
-        // Backward exercises pool_check_kernel and max_pool_gather_kernel on the 3-D grid.
+        // The saved forward indices take max_pool_gather_kernel on the 3-D grid.
         let x_c = x_cpu.deep_clone();
         x_c.requires_grad_(true);
         let x_g = x_gpu.deep_clone();

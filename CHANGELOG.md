@@ -26,6 +26,11 @@ All notable changes to this project are documented in this file. The format is b
   (while remaining bit-identical across runs of the same build).
 - On ROCm, matrix products with a bias or coefficients (`addmm`, a linear layer with a bias)
   write more of their results with vector stores, with the same bits.
+- On ROCm, eligible in-place elementwise operations write directly into their target. SGD,
+  Adam and AdamW update disjoint, contiguous parameters and their moments in one kernel per
+  parameter, preserving the rounding of the individual operations.
+- On ROCm, negative log-likelihood loss reuses checked targets, max-pool backward reuses
+  unchanged forward indices, and small host uploads can finish asynchronously.
 
 ## [0.5.0] - 2026-12-02
 

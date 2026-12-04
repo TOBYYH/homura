@@ -62,6 +62,12 @@ fn the_abi_matches_the_library() {
     type B = ffi::hmr_batch_norm_desc;
     assert_eq!(abi.batch_norm_desc_size as usize, size_of::<B>());
     assert_eq!(abi.batch_norm_desc_align as usize, align_of::<B>());
+    type S = ffi::hmr_sgd_options;
+    assert_eq!(abi.sgd_options_size as usize, size_of::<S>());
+    assert_eq!(abi.sgd_options_align as usize, align_of::<S>());
+    type A = ffi::hmr_adam_options;
+    assert_eq!(abi.adam_options_size as usize, size_of::<A>());
+    assert_eq!(abi.adam_options_align as usize, align_of::<A>());
 }
 
 #[test]
@@ -298,7 +304,7 @@ fn rocm_storage_is_zeroed_also_when_its_block_is_reused() {
     assert_eq!(size, 4096);
     assert_eq!(read_back(&first), vec![0; 4096]);
     let b = first.rocm_buffer();
-    b.context().copy_from_host(b.ptr(), &[0xab; 4096]).unwrap();
+    super::exec(0, || b.context().copy_from_host(b.ptr(), &[0xab; 4096])).unwrap();
     assert_eq!(read_back(&first), vec![0xab; 4096]);
     drop(first);
     // 4000 bytes round to the same 4 KiB, which the freed block fits best.
@@ -316,7 +322,7 @@ fn unset_rocm_storage_is_poisoned_in_debug_builds_and_left_as_it_was_otherwise()
     let first = rocm_storage(4096);
     let ptr = first.rocm_buffer().ptr();
     let b = first.rocm_buffer();
-    b.context().copy_from_host(b.ptr(), &[0xab; 4096]).unwrap();
+    super::exec(0, || b.context().copy_from_host(b.ptr(), &[0xab; 4096])).unwrap();
     drop(first);
     let unset = Storage::new(4096, crate::Device::Rocm(0), Fill::Unset { poison: 0xcd });
     assert_eq!(unset.rocm_buffer().ptr(), ptr);
@@ -799,6 +805,10 @@ fn failed_data_operations_panic_and_in_place_writes_keep_their_version() {
         });
         fail_data(1, out_of_memory);
         let _ = panic_message(|| {
+            y.add_(&other);
+        });
+        fail_data(1, out_of_memory);
+        let _ = panic_message(|| {
             y.fill_(2.0);
         });
     }
@@ -816,6 +826,171 @@ fn failed_data_operations_panic_and_in_place_writes_keep_their_version() {
     t.copy_(&other);
     assert_eq!(t.data().storage.version(), version + 2);
     assert_eq!(t.to_vec::<f32>(), [9.0; 4]);
+}
+
+#[test]
+fn pointwise_in_place_handles_exact_and_shifted_aliases() {
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::arange_with(12, (DType::F32, gpu)).reshape([3, 4]);
+    let t = x.transpose(0, 1);
+    t.add_(&t);
+    assert_eq!(x.version(), 1);
+    assert_eq!(
+        x.to_vec::<f32>(),
+        (0..12).map(|i| 2.0 * i as f32).collect::<Vec<_>>()
+    );
+    let src = x.narrow(1, 0, 3);
+    let dst = x.narrow(1, 1, 3);
+    let expected = dst.add(&src);
+    dst.add_(&src);
+    assert_eq!(x.version(), 2);
+    assert_eq!(dst.to_vec::<f32>(), expected.to_vec::<f32>());
+    let broadcast = x.narrow(0, 0, 1).expand([3, 4]);
+    let before = x.to_vec::<f32>();
+    let _ = panic_message(|| {
+        broadcast.add_(1.0);
+    });
+    assert_eq!(x.version(), 2);
+    assert_eq!(x.to_vec::<f32>(), before);
+
+    // A broadcast from the destination's first element would race with all later workgroups.
+    let n = 65_537usize;
+    let flat = crate::arange_with(n, (DType::F32, gpu));
+    let first = flat.narrow(0, 0, 1);
+    first.fill_(2.0);
+    let expected = flat.add(&first);
+    flat.add_(&first);
+    assert_eq!(flat.to_vec::<f32>(), expected.to_vec::<f32>());
+}
+
+#[test]
+fn pointwise_in_place_keeps_the_value_saved_for_backward() {
+    use crate::Device;
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::tensor([2.0f32, 3.0]).to(gpu);
+    let other = crate::tensor([3.0f32, 4.0]).to(gpu);
+    x.requires_grad_(true);
+    other.requires_grad_(true);
+    let y = x.add(1.0);
+    y.mul_(&other);
+    assert_eq!(y.version(), 1);
+    y.sum().backward();
+    assert_eq!(x.grad().unwrap().to_vec::<f32>(), [3.0, 4.0]);
+    assert_eq!(other.grad().unwrap().to_vec::<f32>(), [3.0, 4.0]);
+}
+
+#[test]
+fn optimizer_launch_failure_does_not_advance_adam_state() {
+    use crate::Device;
+    use crate::nn::Parameter;
+    use crate::optim::{AdamW, Optimizer};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let p = Parameter::new(crate::tensor([2.0f32, 3.0]).to(gpu));
+    p.set_grad(Some(crate::ones_with([2], gpu)));
+    let mut opt = AdamW::new([p.clone()], 0.01).amsgrad(true);
+    opt.step();
+    let snapshot = |opt: &AdamW| {
+        let s = opt.state(&p).unwrap();
+        [
+            &*p,
+            s.step(),
+            s.exp_avg(),
+            s.exp_avg_sq(),
+            s.max_exp_avg_sq().unwrap(),
+        ]
+        .map(|t| (t.version(), t.to_vec::<f32>()))
+    };
+    let before = snapshot(&opt);
+    fail_data(1, false);
+    let msg = panic_message(|| opt.step());
+    assert!(msg.contains("invalid resource handle"), "{msg}");
+    assert_eq!(snapshot(&opt), before);
+    opt.step();
+    for ((version, _), ((previous, _), increment)) in snapshot(&opt)
+        .into_iter()
+        .zip(before.into_iter().zip([2, 1, 1, 2, 1]))
+    {
+        assert_eq!(version, previous + increment);
+    }
+}
+
+#[test]
+fn optimizer_c_abi_rejects_negative_size_and_null_options() {
+    let _lock = memory_lock();
+    let ctx = super::context(0);
+    let sgd = ffi::hmr_sgd_options {
+        lr: 0.01,
+        weight_decay: 0.0,
+        momentum: 0.0,
+        dampening: 0.0,
+        maximize: 0,
+        nesterov: 0,
+        initialize: 0,
+    };
+    let adam = ffi::hmr_adam_options {
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        step_size: 0.01,
+        bias_correction2_sqrt: 1.0,
+        weight_decay: 0.0,
+        decay_factor: 1.0,
+        maximize: 0,
+        decoupled: 0,
+    };
+    let null_mut = std::ptr::null_mut();
+    let null = std::ptr::null();
+    // SAFETY: invalid size / null options are rejected before dereferencing device pointers.
+    unsafe {
+        assert_eq!(
+            ffi::hmr_sgd_step(ctx.raw(), ffi::HMR_F32, -1, null_mut, null, null_mut, &sgd),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_sgd_step(
+                ctx.raw(),
+                ffi::HMR_F32,
+                0,
+                null_mut,
+                null,
+                null_mut,
+                std::ptr::null(),
+            ),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_adam_step(
+                ctx.raw(),
+                ffi::HMR_F32,
+                -1,
+                null_mut,
+                null,
+                null_mut,
+                null_mut,
+                null_mut,
+                &adam,
+            ),
+            ffi::HMR_INVALID
+        );
+        assert_eq!(
+            ffi::hmr_adam_step(
+                ctx.raw(),
+                ffi::HMR_F32,
+                0,
+                null_mut,
+                null,
+                null_mut,
+                null_mut,
+                null_mut,
+                std::ptr::null(),
+            ),
+            ffi::HMR_INVALID
+        );
+    }
 }
 
 /// Pseudo-random values of a float dtype on the CPU: a mix of magnitudes, signs, zeros and
@@ -889,7 +1064,7 @@ fn scalar_products_and_quotients_match_the_cpu() {
                     Tensor::uninit_on(a.shape(), dtype, gpu),
                 );
                 cpu::binary_scalar(op, &out.data(), &a.data(), s, first);
-                super::binary_scalar(op, &outg.data(), &ag.data(), s, first);
+                super::binary_scalar(op, &outg.data(), &ag.data(), s, first).unwrap();
                 assert_same_bits(&outg, &out, &format!("{dtype} {op:?} {s} first={first}"));
             }
         }
@@ -937,7 +1112,8 @@ fn fused_steps_match_the_cpu() {
                     &ag.data(),
                     &bg.data(),
                     three.then_some(&cgd),
-                );
+                )
+                .unwrap();
                 assert_same_bits(&outg, &out, &format!("{dtype} {op:?}"));
             }
         }
@@ -1301,12 +1477,78 @@ fn max_pool2d_backward_checks_its_indices() {
             .reshape([1, 2, 2, 2])
             .to(device);
         let g = pool_geometry(&input, [2, 2], [2, 2], [0, 0], [1, 1]);
-        let message =
-            panic_message(|| drop(crate::ops::max_pool2d_backward(&grad, &input, &indices, &g)));
+        let message = panic_message(|| {
+            drop(crate::ops::max_pool2d_backward(
+                &grad, &input, &indices, &g, None,
+            ))
+        });
         assert_eq!(
             message, "max_pool2d index 16 is outside a plane of 16 elements",
             "{device}"
         );
+    }
+}
+
+#[test]
+fn max_pool2d_forward_proof_requires_the_same_storage_and_version() {
+    use crate::Device;
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::ones_with([1, 4, 4], gpu);
+    let g = crate::ops::Pool2d {
+        kernel: [2, 2],
+        stride: [2, 2],
+        padding: [0, 0],
+        dilation: [1, 1],
+        output: [2, 2],
+    };
+    let (y, indices) = crate::ops::max_pool2d_with_indices(&x, g);
+    let storage = indices.data().storage;
+    let proof = Some((std::sync::Arc::as_ptr(&storage) as usize, storage.version()));
+    let grad = crate::ones_like(&y);
+    let out = crate::ops::max_pool2d_backward(&grad, &x, &indices, &g, proof);
+    assert_eq!(
+        out.to_vec::<f32>(),
+        [
+            1., 0., 1., 0., 0., 0., 0., 0., 1., 0., 1., 0., 0., 0., 0., 0.
+        ]
+    );
+    let bad = crate::full_with(indices.shape(), 16i64, (indices.dtype(), gpu));
+    for wrong_indices in [&bad, &indices] {
+        if wrong_indices.is_same(&indices) {
+            indices.fill_(16i64);
+        }
+        let msg = panic_message(|| {
+            drop(crate::ops::max_pool2d_backward(
+                &grad,
+                &x,
+                wrong_indices,
+                &g,
+                proof,
+            ));
+        });
+        assert_eq!(msg, "max_pool2d index 16 is outside a plane of 16 elements");
+    }
+}
+
+/// Checked `max_pool2d_backward` (`forward_indices: None`) still exercises `pool_check_kernel`
+/// across the 65536-thread dispatch window after O3 bypasses the check for forward-owned indices.
+#[test]
+fn max_pool2d_check_kernel_in_dispatch_window() {
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    for (c, h, w) in [(16usize, 32usize, 128usize), (16, 64, 128), (241, 8, 32)] {
+        let x_cpu = crate::arange_with(c * h * w, DType::F32).reshape([1, c, h, w]);
+        let x_gpu = x_cpu.to(gpu);
+        let g = pool_geometry(&x_cpu, [2, 2], [2, 2], [0, 0], [1, 1]);
+        let (y_cpu, idx_cpu) = crate::ops::max_pool2d_with_indices(&x_cpu, g);
+        let (_, idx_gpu) = crate::ops::max_pool2d_with_indices(&x_gpu, g);
+        let grad_cpu = crate::arange_with(y_cpu.num_elements(), DType::F32).reshape(y_cpu.shape());
+        let grad_gpu = grad_cpu.to(gpu);
+        let expected = crate::ops::max_pool2d_backward(&grad_cpu, &x_cpu, &idx_cpu, &g, None);
+        let actual = crate::ops::max_pool2d_backward(&grad_gpu, &x_gpu, &idx_gpu, &g, None);
+        assert_same_bits(&actual, &expected, &format!("pool_check ({c},{h},{w})"));
     }
 }
 
@@ -1337,7 +1579,7 @@ fn pool_paths() {
     let run = |grad: &Tensor, x: &Tensor, indices: &Tensor, g: &crate::ops::Pool2d, force| {
         FORCE_POOL_PATH.set(force);
         LAST_POOL_PATH.set(None);
-        let out = crate::ops::max_pool2d_backward(grad, x, indices, g);
+        let out = crate::ops::max_pool2d_backward(grad, x, indices, g, None);
         FORCE_POOL_PATH.set(None);
         (bits(&out), LAST_POOL_PATH.get())
     };
@@ -1360,6 +1602,7 @@ fn pool_paths() {
                 &x.to(Device::Cpu),
                 &indices.to(Device::Cpu),
                 &g,
+                None,
             );
             let (chosen, path) = run(&grad, &x, &indices, &g, None);
             assert_eq!(path, Some(PoolPath::Gather), "{what}");
@@ -1369,7 +1612,13 @@ fn pool_paths() {
             assert_eq!(sorted, chosen, "{what}");
             // The gather writes every element from zero: it doesn't need a zero-filled output.
             let out = crate::full_with(x.shape(), f64::NAN, (dtype, gpu));
-            crate::backend::max_pool2d_backward(&out.data(), &grad.data(), &indices.data(), &g);
+            crate::backend::max_pool2d_backward(
+                &out.data(),
+                &grad.data(),
+                &indices.data(),
+                &g,
+                None,
+            );
             assert_eq!(LAST_POOL_PATH.get(), Some(PoolPath::Gather), "{what}");
             assert_eq!(bits(&out), chosen, "{what}: into NaNs");
         }
@@ -1395,7 +1644,7 @@ fn pool_paths() {
                 expected[i as usize] += (k + 1) as f64;
             }
             if device == Device::Cpu {
-                let out = crate::ops::max_pool2d_backward(&grad, &x, &indices, &g);
+                let out = crate::ops::max_pool2d_backward(&grad, &x, &indices, &g, None);
                 assert_eq!(bits(&out), expected, "{picked:?}");
                 continue;
             }
@@ -1420,7 +1669,8 @@ fn pool_paths() {
         let (got, path) = run(&one.to(device), &row, &between.to(device), &dilated, None);
         assert_eq!(path, Some(PoolPath::Sort));
         assert_eq!(got, [0.0, 5.0, 0.0, 0.0, 0.0]);
-        let cpu = crate::ops::max_pool2d_backward(&one, &row.to(Device::Cpu), &between, &dilated);
+        let cpu =
+            crate::ops::max_pool2d_backward(&one, &row.to(Device::Cpu), &between, &dilated, None);
         assert_eq!(bits(&cpu), got);
         let (gathered, _) = run(
             &one.to(device),
@@ -1434,7 +1684,8 @@ fn pool_paths() {
         let bad = crate::tensor([15i64, 16, 5, 10])
             .reshape([1, 1, 2, 2])
             .to(device);
-        let message = panic_message(|| drop(crate::ops::max_pool2d_backward(&grad, &x, &bad, &g)));
+        let message =
+            panic_message(|| drop(crate::ops::max_pool2d_backward(&grad, &x, &bad, &g, None)));
         assert_eq!(
             message,
             "max_pool2d index 16 is outside a plane of 16 elements"
@@ -1604,10 +1855,22 @@ fn indexing_timings() {
     let target = tokens.reshape([2048, 1]);
     let one = Tensor::uninit_on(Shape::new(&[2048, 1]), DType::F32, gpu);
     time("gather [2048, 32000] f32 at [2048, 1]", &|| {
-        crate::backend::gather(&one.data(), &logits.data(), 1, &target.data())
+        crate::backend::gather(
+            &one.data(),
+            &logits.data(),
+            1,
+            &target.data(),
+            crate::backend::Bounds::NonNegative,
+        )
     });
     time("scatter_add [2048, 1] into [2048, 32000] f32", &|| {
-        crate::backend::scatter_add(&logits.data(), 1, &target.data(), &one.data())
+        crate::backend::scatter_add(
+            &logits.data(),
+            1,
+            &target.data(),
+            &one.data(),
+            crate::backend::Bounds::NonNegative,
+        )
     });
     // The max pooling of ResNet-50's stem (3x3, stride 2, padding 1; batch 32) and of
     // ResNet-18's at batch 1, and its backward on both paths.
@@ -1641,7 +1904,9 @@ fn indexing_timings() {
         ] {
             FORCE_POOL_PATH.set(Some(path));
             time(&format!("  its backward ({name})"), &|| {
-                drop(crate::ops::max_pool2d_backward(&g, &x, &indices, &geometry))
+                drop(crate::ops::max_pool2d_backward(
+                    &g, &x, &indices, &geometry, None,
+                ))
             });
             FORCE_POOL_PATH.set(None);
         }
@@ -2473,9 +2738,9 @@ fn dispatch_window_guards_protect_workspace_and_splitk() {
         super::expect(super::call(unsafe { hmr_free(0, ptr) }));
     };
     let h2d = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
-        // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes.
-        super::expect(super::call(unsafe {
-            hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64)
+        super::expect(super::exec(0, || {
+            // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes; serialized by exec.
+            super::call(unsafe { hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64) })
         }));
     };
     let d2h = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
@@ -2999,9 +3264,9 @@ fn s9v2_4byte_aligned_output_and_workspace_match_the_cpu() {
         super::expect(super::call(unsafe { hmr_free(0, p) }));
     };
     let h2d = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {
-        // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes.
-        super::expect(super::call(unsafe {
-            hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64)
+        super::expect(super::exec(0, || {
+            // SAFETY: `dst` and `src` hold at least `bytes` valid device/host bytes; serialized by exec.
+            super::call(unsafe { hmr_copy_from_host(ctx.raw(), dst, src, bytes as u64) })
         }));
     };
     let d2h = |dst: *mut std::ffi::c_void, src: *const std::ffi::c_void, bytes: usize| {

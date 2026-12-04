@@ -273,6 +273,43 @@ void memset_failure() {
     create_and_destroy();
 }
 
+void small_uploads() {
+    hmr_context_t ctx = nullptr;
+    CHECK(hmr_context_create(0, &ctx) == HMR_OK);
+    auto waits = fake::stream_waits;
+    fake::defer_uploads = true;
+    unsigned char source = 42;
+    unsigned char fallback = 0;
+    fake::fail_host_malloc = true;
+    CHECK(hmr_copy_from_host(ctx, &fallback, &source, 1) == HMR_OK);
+    CHECK(fallback == 42 && fake::stream_waits == ++waits);
+    CHECK(fake::last_error == hipSuccess);
+    fake::fail_host_malloc = false;
+
+    // All slots remain live until a synchronization; the first also loses its event.
+    unsigned char dest[18]{};
+    for (size_t i = 0; i < 16; ++i) {
+        source = static_cast<unsigned char>(i + 1);
+        fake::fail_event_record = i == 0;
+        CHECK(hmr_copy_from_host(ctx, &dest[i], &source, 1) == HMR_OK);
+        CHECK(dest[i] == 0 && fake::stream_waits == waits);
+        CHECK(fake::last_error == hipSuccess);
+    }
+    source = 17;
+    CHECK(hmr_copy_from_host(ctx, &dest[16], &source, 1) == HMR_OK);
+    CHECK(fake::stream_waits == ++waits);
+    for (size_t i = 0; i < 17; ++i) CHECK(dest[i] == i + 1);
+
+    // A synchronized ring can be reused. The final transfer still needs its bytes at teardown.
+    source = 18;
+    CHECK(hmr_copy_from_host(ctx, &dest[17], &source, 1) == HMR_OK);
+    CHECK(fake::stream_waits == waits);
+    source = 0;
+    CHECK(hmr_context_destroy(ctx) == HMR_OK);
+    CHECK(dest[17] == 18 && fake::stream_waits == waits + 1);
+    CHECK(fake::live_events == 0 && fake::host_allocations == 0);
+}
+
 // Unit tests for the ROCm dispatch-window detector and grid padder in csrc/kernel.hpp.
 void pad_grid_tests() {
     auto tot = [](dim3 g, dim3 b) -> uint64_t {
@@ -486,6 +523,7 @@ const Mode modes[] = {
     {"earlier-error-before-the-probe", earlier_error_before_the_probe},
     {"malloc-failure", malloc_failure},
     {"memset-failure", memset_failure},
+    {"small-uploads", small_uploads},
     {"pad-grid", pad_grid_tests},
 };
 

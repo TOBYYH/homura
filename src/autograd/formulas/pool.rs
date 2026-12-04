@@ -16,6 +16,10 @@ pub(crate) fn max_pool2d(x: &Tensor, indices: &Tensor, out: &Tensor, geometry: P
     record(&[Some(x)], &[out], |b| MaxPool2DWithIndicesBackward0 {
         input: b.save(x),
         indices: b.save(indices),
+        forward_indices: {
+            let storage = indices.data().storage;
+            (std::sync::Arc::as_ptr(&storage) as usize, storage.version())
+        },
         geometry,
     });
 }
@@ -58,6 +62,7 @@ pub(crate) fn adaptive_avg_pool2d_backward(grad: &Tensor, input: &Tensor, out: &
 struct MaxPool2DWithIndicesBackward0 {
     input: SavedId,
     indices: SavedId,
+    forward_indices: (usize, u64),
     geometry: Pool2d,
 }
 
@@ -73,6 +78,7 @@ impl Node for MaxPool2DWithIndicesBackward0 {
             &x,
             &indices,
             &self.geometry,
+            Some(self.forward_indices),
         ))]
     }
 }

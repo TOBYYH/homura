@@ -115,6 +115,7 @@ pub(crate) fn max_pool2d_backward(
     grad: &TensorData,
     indices: &TensorData,
     _: &Pool2d,
+    _: Option<(usize, u64)>,
 ) {
     let (lo, lg, li) = (&out.layout, &grad.layout, &indices.layout);
     if lg.num_elements() == 0 {

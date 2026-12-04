@@ -301,7 +301,12 @@ hmr_status hmr_context_destroy(hmr_context_t ctx) {
         hmr::DeviceGuard guard;
         if (hmr_status s = guard.enter(ctx->device)) return s;
         std::unique_ptr<hmr_context> owned(ctx);
+        hmr_status uploads = hmr::release_uploads(ctx);
         hipError_t e = hmr::destroy_stream(owned->stream);
+        if (uploads != HMR_OK) {
+            if (e != hipSuccess) (void)hipGetLastError();
+            return uploads;
+        }
         if (e != hipSuccess) return hmr::hip_fail(e, "hipStreamDestroy(ctx->stream)");
         return HMR_OK;
     });
@@ -351,6 +356,10 @@ void hmr_abi_check(hmr_abi_info *out) {
     out->conv_desc_align = alignof(hmr_conv_desc);
     out->batch_norm_desc_size = sizeof(hmr_batch_norm_desc);
     out->batch_norm_desc_align = alignof(hmr_batch_norm_desc);
+    out->sgd_options_size = sizeof(hmr_sgd_options);
+    out->sgd_options_align = alignof(hmr_sgd_options);
+    out->adam_options_size = sizeof(hmr_adam_options);
+    out->adam_options_align = alignof(hmr_adam_options);
 }
 
 void hmr_test_fail_stream_create(int32_t n) { hmr::failing_stream_creations = n; }

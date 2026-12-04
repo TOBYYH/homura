@@ -142,6 +142,11 @@ impl Tensor {
     /// range.
     #[track_caller]
     pub fn gather(&self, dim: i64, index: &Tensor) -> Tensor {
+        self.gather_with_bounds(dim, index, Bounds::NonNegative)
+    }
+
+    #[track_caller]
+    pub(crate) fn gather_with_bounds(&self, dim: i64, index: &Tensor, bounds: Bounds) -> Tensor {
         let (data, idx) = (self.data(), index.data());
         let device = common_device([&data, &idx]);
         check_index_dtype("gather", &idx);
@@ -160,7 +165,7 @@ impl Tensor {
         }
         let out = Tensor::uninit_on(idx.layout.shape.clone(), data.dtype, device);
         if device != Device::Meta {
-            backend::gather(&at_least_1d(&out.data()), &src, d, &index_1d);
+            backend::gather(&at_least_1d(&out.data()), &src, d, &index_1d, bounds);
         }
         formulas::gather(self, d, index, &out);
         out
@@ -188,6 +193,17 @@ impl Tensor {
     /// range.
     #[track_caller]
     pub fn scatter_add(&self, dim: i64, index: &Tensor, src: &Tensor) -> Tensor {
+        self.scatter_add_with_bounds(dim, index, src, Bounds::NonNegative)
+    }
+
+    #[track_caller]
+    pub(crate) fn scatter_add_with_bounds(
+        &self,
+        dim: i64,
+        index: &Tensor,
+        src: &Tensor,
+        bounds: Bounds,
+    ) -> Tensor {
         let (data, idx, source) = (self.data(), index.data(), src.data());
         let device = common_device([&data, &idx, &source]);
         check_index_dtype("scatter_add", &idx);
@@ -216,7 +232,7 @@ impl Tensor {
         let out = Tensor::from_data(clone_data(&data));
         if device != Device::Meta {
             let o = at_least_1d(&out.data());
-            backend::scatter_add(&o, d, &index_1d, &source_1d);
+            backend::scatter_add(&o, d, &index_1d, &source_1d, bounds);
         }
         formulas::scatter_add(self, d, index, src, &out);
         out

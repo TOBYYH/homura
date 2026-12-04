@@ -150,7 +150,7 @@ fn contiguous_bytes(kernel: &str, data: &TensorData) -> (*mut u8, usize) {
     (ptr, data.layout.num_elements() * size)
 }
 
-/// Writes host values into a contiguous ROCm tensor, returning when they are on the device.
+/// Writes host values into a contiguous ROCm tensor in stream order.
 ///
 /// The failures of this and the other functions here are reported outside the closures of
 /// `exec`, which don't pass `#[track_caller]` on (review round 124, R149).

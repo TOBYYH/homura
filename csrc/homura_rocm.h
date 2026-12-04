@@ -92,11 +92,13 @@ hmr_status hmr_free(int32_t device, void *ptr);
 /* Queues setting `nbytes` at `ptr` to the byte `value` on the context's stream (hipMemsetAsync). */
 hmr_status hmr_memset(hmr_context_t ctx, void *ptr, uint8_t value, uint64_t nbytes);
 
-/*
- * Copies `nbytes` between pageable host memory and the device, in the context's stream order,
- * and returns when the copy is complete.
- */
+/* Copies to host in stream order and returns when the copy is complete. */
 hmr_status hmr_copy_to_host(hmr_context_t ctx, void *dst, const void *src, uint64_t nbytes);
+/*
+ * Copies to the device in stream order. Small copies may finish asynchronously using a
+ * context-owned staging buffer. The host source can be reused as soon as this returns.
+ * Calls on the same context must serialize their submissions.
+ */
 hmr_status hmr_copy_from_host(hmr_context_t ctx, void *dst, const void *src, uint64_t nbytes);
 
 /* Element types, numbered as homura's DType. Bool elements are bytes holding 0 or 1, F16 and
@@ -227,6 +229,37 @@ hmr_status hmr_binary_scalar(hmr_context_t ctx, int32_t op, const hmr_tensor_des
 hmr_status hmr_fused(hmr_context_t ctx, int32_t op, const hmr_tensor_desc *out,
                      const hmr_tensor_desc *a, const hmr_tensor_desc *b,
                      const hmr_tensor_desc *c, double coefficient, int32_t small);
+
+/* One step on disjoint, contiguous arrays of the same floating point dtype. Moment pointers
+ * can be NULL when the corresponding state is disabled. The host computes Adam's bias
+ * corrections from its CPU step counter. */
+typedef struct hmr_sgd_options {
+    double lr;
+    double weight_decay;
+    double momentum;
+    double dampening;
+    int32_t maximize;
+    int32_t nesterov;
+    int32_t initialize;
+} hmr_sgd_options;
+
+typedef struct hmr_adam_options {
+    double beta1;
+    double beta2;
+    double eps;
+    double step_size;
+    double bias_correction2_sqrt;
+    double weight_decay;
+    double decay_factor;
+    int32_t maximize;
+    int32_t decoupled;
+} hmr_adam_options;
+
+hmr_status hmr_sgd_step(hmr_context_t ctx, int32_t dtype, int64_t n, void *param,
+                        const void *grad, void *moment, const hmr_sgd_options *options);
+hmr_status hmr_adam_step(hmr_context_t ctx, int32_t dtype, int64_t n, void *param,
+                         const void *grad, void *avg, void *avg_sq, void *max_avg_sq,
+                         const hmr_adam_options *options);
 
 /*
  * addr: out[i][j] = beta * input[i][j] + alpha * v1[i] * v2[j], with the steps of the CPU's
@@ -824,6 +857,10 @@ typedef struct hmr_abi_info {
     uint32_t conv_desc_align;
     uint32_t batch_norm_desc_size;
     uint32_t batch_norm_desc_align;
+    uint32_t sgd_options_size;
+    uint32_t sgd_options_align;
+    uint32_t adam_options_size;
+    uint32_t adam_options_align;
 } hmr_abi_info;
 
 void hmr_abi_check(hmr_abi_info *out);

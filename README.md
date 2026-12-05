@@ -12,6 +12,42 @@ hardware will be added once the ROCm backend is stable.
 > This project is in early development. The API is not stable yet and it is not ready for
 > real-world use.
 
+## Why homura
+
+- **Starts fast with precompiled kernels.** homura's own kernels are compiled at build time: no
+  JIT, no autotuning and no framework cache on disk (the HIP runtime itself still compiles a few
+  small kernels on a cold start). A fresh process runs its first ResNet-50 training step in 0.96 s
+  (PyTorch: 8.8 s, `torch.compile`: 15 s, Burn: 47 s, all with empty caches), and a new input
+  shape costs milliseconds, where `torch.compile` can take minutes.
+- **Light to deploy.** The ROCm backend does not use libtorch, hipBLASLt, rocBLAS or MIOpen: a 59
+  MiB executable plus the HIP runtime of the system, against a 6.7 GiB PyTorch environment.
+  Small inference jobs also need less VRAM than PyTorch eager.
+- **Fast on ResNet-50 training, small-model training and batch-1 ResNet inference.** ResNet-50
+  training steps run 1.1–1.3× faster than PyTorch eager (and 1.1–1.2× faster than `torch.compile`
+  in F32 and BF16), and convolutions and matrix products are on median 1.1–2.2× faster than
+  MIOpen's and hipBLASLt's. It is not faster everywhere: there are no fused kernels yet, so
+  `torch.compile` is ahead in half-precision inference and ResNet-50 F16 training (0.92–0.93×), and
+  a Llama decoder layer trains slower (below).
+- **Reproducible across processes.** The same build on the same GPU gave bitwise equal outputs and
+  losses across three independent processes in every measured case (PyTorch eager did too with its
+  defaults; `torch.compile` and Burn drifted).
+- **PyTorch's API, semantics and file formats.** Tensors, autograd, `nn` modules and optimizers
+  follow PyTorch's, and checkpoints (`.pt`, safetensors, Hugging Face layouts) are read and
+  written as they are.
+
+| One GPU (Radeon AI PRO R9700, ROCm 10.2) | homura | PyTorch eager | `torch.compile` | Burn |
+| --- | ---: | ---: | ---: | ---: |
+| ResNet-50 training step, F32, batch 32 (ms) | 84.5 | 105 | 99.5 | 678 |
+| ResNet-50 inference, F32, batch 1 (ms) | 2.03 | 2.73 | 2.13 | 6.70 |
+| Llama 7B decoder layer, forward, F32, 128 tokens (ms) | 2.98 | 4.18 | 4.04 | 4.56 |
+| Llama 7B decoder layer, F16, training step (ms) | 13.7 | 9.11 | 8.57 | 8.95 |
+| ResNet-50 training step to the first result, empty caches (s) | 0.96 | 8.8 | 15.3 | 47.1 |
+| Program and loaded framework / ROCm libraries | 237 MiB | 3.5 GiB | 3.5 GiB (same env) | 424 MiB |
+
+Medians of three rounds. The methods, all results (including every case where homura is slower,
+and why) and how to repeat them are in the
+[benchmark report](https://github.com/TOBYYH/homura/blob/master/docs/benchmarks.md).
+
 ## Status
 
 Implemented so far:

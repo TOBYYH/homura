@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- A "Why homura" section in the README and a benchmark report (`docs/benchmarks.md`, with the
+  full tables in `docs/benchmark-results.md`) comparing homura's ROCm backend with PyTorch (eager
+  and `torch.compile`) and Burn on one GPU: start-up, first calls, new shapes, inference and
+  training of ResNet and a Llama decoder layer, matrix products, convolutions, memory,
+  deployment size and reproducibility, including where homura is slower and why. The programs
+  are in `benches/compare` (outside the workspace and the published packages).
+
 ### Changed
 
 - On ROCm, copies that exchange the last two dimensions (such as `t().contiguous()`, and the

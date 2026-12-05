@@ -17,7 +17,7 @@ links = "homura_rocm"
 members = ["homura-derive", "homura-models"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 rust-version = "1.88"
 
 [workspace.lints.rust]
@@ -32,7 +32,7 @@ workspace = true
 
 [dependencies]
 half = "2.7"
-homura-derive = { version = "=0.5.0", path = "homura-derive" }
+homura-derive = { version = "=0.5.1", path = "homura-derive" }
 memmap2 = "0.9.11"
 
 [features]

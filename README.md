@@ -1,10 +1,11 @@
 # homura
 
-A tensor computing framework written in Rust that aims to feel as close to PyTorch as possible.
-Each hardware backend is built directly on the vendor's latest official development tools, so that
-it can get the best performance out of the hardware. All compute kernels are homura's own: GPU
-backends do not call vendor compute libraries such as hipBLASLt, rocBLAS or MIOpen. Performance work
-is ongoing and gives priority to the tensor shapes that are common in machine learning.
+A Rust-native, PyTorch-style tensor computing framework, built from the ground up in Rust rather
+than wrapping libtorch. Each hardware backend is built directly on the vendor's latest official
+development tools, so that it can get the best performance out of the hardware. All compute kernels
+are homura's own: GPU backends do not call vendor compute libraries such as hipBLASLt, rocBLAS or
+MIOpen. Performance work is ongoing and gives priority to the tensor shapes that are common in
+machine learning.
 
 The first GPU backend targets AMD ROCm (ROCm 10.2 or later, gfx1201 GPUs). Backends for other
 hardware will be added once the ROCm backend is stable.
@@ -31,9 +32,9 @@ hardware will be added once the ROCm backend is stable.
 - **Reproducible across processes.** The same build on the same GPU gave bitwise equal outputs and
   losses across three independent processes in every measured case (PyTorch eager did too with its
   defaults; `torch.compile` and Burn drifted).
-- **PyTorch's API, semantics and file formats.** Tensors, autograd, `nn` modules and optimizers
-  follow PyTorch's, and checkpoints (`.pt`, safetensors, Hugging Face layouts) are read and
-  written as they are.
+- **Rust-native, PyTorch-style API, semantics and file formats.** Written in native Rust without
+  Python or libtorch, while keeping PyTorch's tensor semantics, autograd, `nn` modules and
+  optimizers, and reading and writing `.pt`, safetensors and Hugging Face checkpoints as they are.
 
 | One GPU (Radeon AI PRO R9700, ROCm 10.2) | homura | PyTorch eager | `torch.compile` | Burn |
 | --- | ---: | ---: | ---: | ---: |

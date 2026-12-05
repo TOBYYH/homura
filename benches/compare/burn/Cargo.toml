@@ -1,0 +1,19 @@
+# The Burn program of benches/compare; outside the workspace and the published packages.
+# Build it from this directory: .cargo/config.toml sets what ROCm 10.2 needs.
+[package]
+name = "burn-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+burn = { version = "=0.22.1", features = ["rocm", "autotune"] }
+safetensors = "0.6"
+serde_json = "1"
+
+[features]
+# Without it (`--no-default-features`) the program checks how much Burn's fusion contributes.
+default = ["fusion"]
+fusion = ["burn/fusion"]
+
+[workspace]

@@ -1,0 +1,13 @@
+# The homura program of benches/compare; outside the workspace and the published packages.
+[package]
+name = "homura-compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+homura = { path = "../../..", features = ["rocm"] }
+homura-models = { path = "../../../homura-models", features = ["rocm"] }
+serde_json = "1"
+
+[workspace]

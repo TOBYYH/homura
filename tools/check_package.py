@@ -7,7 +7,8 @@ upload them:
    aren't on crates.io yet.
 2. The packaged homura depends on exactly the workspace version of homura-derive, and the
    packaged homura-models on exactly that of homura (`=0.y.z`, without a path), and no package
-   contains the tests, the tools or the timing program of the ROCm baseline; homura-models
+   contains the tests, the tools, the framework comparison (benches/) or the timing program of
+   the ROCm baseline; homura-models
    contains its ResNet example.
 3. The tests of the unpacked packages pass (homura's unit tests and doctests, homura-derive's
    unit tests, homura-models' doctests and example), each built against the unpacked crates it
@@ -435,7 +436,7 @@ def check_contents(crate, required=()):
         names = [n.split("/", 1)[1] for n in tar.getnames() if "/" in n]
     # The examples are published, except the timing program of the ROCm baseline.
     unexpected = [n for n in names
-                  if n.startswith(("tests/", "tools/", "csrc/tests/", "examples/rocm_baseline"))]
+                  if n.startswith(("tests/", "tools/", "csrc/tests/", "benches/", "examples/rocm_baseline"))]
     if unexpected:
         sys.exit(f"{crate.name} contains {unexpected}")
     missing = [r for r in required if not any(n == r or n.startswith(r) for n in names)]

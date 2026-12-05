@@ -1,0 +1,10 @@
+[env]
+# cubecl-hip-sys 7.14 has no bindings for ROCm 10.2's HIP 7.17: use the newest it has.
+CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE = "60850"
+
+[build]
+# ld.bfd can't link pliron-llvm against ROCm's LLVM; use ROCm's lld.
+rustflags = [
+  "-Clink-arg=-fuse-ld=lld",
+  "-Clink-arg=-B/opt/rocm/core-10.2/lib/llvm/bin",
+]

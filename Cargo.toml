@@ -9,7 +9,7 @@ repository = "https://github.com/TOBYYH/homura"
 readme = "README.md"
 keywords = ["deep-learning", "tensor", "pytorch", "gpu", "rocm"]
 categories = ["science", "mathematics"]
-exclude = ["/tools", "/tests", "/csrc/tests"]
+exclude = ["/tools", "/tests", "/csrc/tests", "/benches/compare"]
 # build.rs passes the ROCm library directory to dependent build scripts as DEP_HOMURA_ROCM_LIB.
 links = "homura_rocm"
 

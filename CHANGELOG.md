@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- An API guide in `docs/` (linked from the README), organized by task: tensors, devices and
+  runtime, automatic differentiation, neural networks, optimizers, checkpoint I/O and
+  pretrained models, with instructions for building the Rustdoc reference.
+
 ## [0.5.1] - 2026-12-05
 
 ### Added

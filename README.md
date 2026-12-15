@@ -13,6 +13,9 @@ hardware will be added once the ROCm backend is stable.
 > This project is in early development. The API is not stable yet and it is not ready for
 > real-world use.
 
+See the [project documentation](docs/README.md) for the Rust API guide, instructions for
+building Rustdoc, and benchmark results.
+
 ## Why homura
 
 - **Starts fast with precompiled kernels.** homura's own kernels are compiled at build time: no

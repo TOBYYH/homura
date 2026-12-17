@@ -329,6 +329,9 @@ use std::marker::PhantomData;
 use crate::Tensor;
 
 mod accumulate;
+/// How many first gradients the leaves' accumulators stored without a copy on this thread.
+#[cfg(all(test, feature = "rocm"))]
+pub(crate) use accumulate::TAKEN_OVER;
 mod engine;
 #[cfg(test)]
 mod engine_tests;

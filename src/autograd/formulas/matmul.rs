@@ -27,12 +27,25 @@ pub(crate) fn matmul(a: &Tensor, b: &Tensor, out: &Tensor) {
     record(&[Some(a), Some(b)], &[out], |builder| MatmulBackward {
         operands: cross_save(builder, 0, a, b),
         shapes: [a.shape(), b.shape()],
+        b_column_major: column_major(b),
     });
 }
 
 /// The last two dimensions swapped.
 fn mt(t: &Tensor) -> Tensor {
     t.transpose(-2, -1)
+}
+
+/// Whether `t` is a matrix stored column by column, the transpose of a contiguous matrix (such
+/// as a linear layer's `weight.t()`): PyTorch's test in `mm_mat2_backward`. The gradient of such
+/// a second factor is then computed as `(gᵀ @ x)ᵀ` instead of `xᵀ @ g`, the same products (on
+/// a GPU the kernel chosen for the transposed shape may order their sums differently, which can
+/// change the last bits), so that it is the transpose of a contiguous matrix too: the
+/// transposition back to the layout of `weight` gives a contiguous gradient without a copy,
+/// which the leaf's accumulator can then take over.
+fn column_major(t: &Tensor) -> bool {
+    let l = t.layout();
+    l.shape.len() == 2 && l.strides[0] == 1 && l.strides[1] == l.shape[0]
 }
 
 /// `Σ_i x_iᵀ @ y_i` over the batch dimensions of `x` (`[batch..., r, p]`) and `y`
@@ -51,6 +64,8 @@ struct MatmulBackward {
     /// `a`, saved when `b` has an edge, and `b`, saved when `a` has one.
     operands: [Option<SavedId>; 2],
     shapes: [Shape; 2],
+    /// Whether `b` was a column-major matrix (see `column_major`).
+    b_column_major: bool,
 }
 
 impl Node for MatmulBackward {
@@ -95,7 +110,12 @@ impl Node for MatmulBackward {
         let grad_b = ctx.needs_input_grad(1).then(|| {
             let a = a.as_ref().expect("saved for b's gradient");
             let a = if da == 1 { a.unsqueeze(0) } else { a.clone() };
-            let grad = if db <= 2 && da > 2 {
+            let grad = if self.b_column_major && da > 2 {
+                // (Σ_i g_iᵀ @ a_i)ᵀ
+                mt(&folded(&g, &a))
+            } else if self.b_column_major && da == 2 {
+                mt(&mt(&g).matmul(&a))
+            } else if db <= 2 && da > 2 {
                 folded(&a, &g)
             } else {
                 let full = mt(&a).matmul(&g);
@@ -145,6 +165,7 @@ pub(crate) fn scaled_product(
             beta,
             alpha,
             input_shape: input.shape(),
+            y_column_major: matches!(product, ScaledProduct::Mm) && column_major(y),
         }
     });
 }
@@ -167,6 +188,8 @@ struct ScaledProductBackward {
     beta: Scalar,
     alpha: Scalar,
     input_shape: Shape,
+    /// Whether `y` was a column-major matrix of `addmm` (see `column_major`).
+    y_column_major: bool,
 }
 
 impl Node for ScaledProductBackward {
@@ -199,6 +222,11 @@ impl Node for ScaledProductBackward {
         });
         let grad_y = ctx.needs_input_grad(2).then(|| {
             let x = x.as_ref().expect("saved for y's gradient");
+            if self.y_column_major {
+                // (alpha * (gᵀ @ x))ᵀ: scaled before the transposition, so that the scaling
+                // keeps the contiguous layout.
+                return mt(&scale(mt(&g).matmul(x), self.alpha));
+            }
             let product = match self.product {
                 Mm | Mv | Bmm | SumBmm => mt(x).matmul(&g),
                 Outer => mt(&g).matmul(x),

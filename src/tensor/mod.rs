@@ -392,6 +392,12 @@ impl Tensor {
         self.0.view.as_ref()
     }
 
+    /// Whether this is the only handle to the tensor: no other `Tensor` and no `WeakTensor`
+    /// refers to it, so nothing else can reach it while the caller holds this handle.
+    pub(crate) fn is_sole_handle(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && Arc::weak_count(&self.0) == 0
+    }
+
     /// A snapshot of the storage, layout and dtype.
     pub(crate) fn data(&self) -> TensorData {
         self.0

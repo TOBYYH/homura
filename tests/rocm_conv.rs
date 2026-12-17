@@ -230,9 +230,11 @@ fn check_gemm(gpu: &Tensor, cpu: &Tensor, abs: &Tensor, k: usize, what: &str) {
 }
 
 /// The bias's gradient, a sum over the batch and the positions: the reduction class of the M4
-/// plan (M4.12), which both sides accumulate in F64 in different orders, then round to F32 for
-/// half precision and to the dtype: `|gpu - cpu| <= 2 * K * eps_f64 * sum |gy| + ulp_out` (twice
-/// `ulp_out` for half precision, rounded twice).
+/// plan (M4.12). The CPU accumulates in F64, the GPU in the computation type (F32 for F16, BF16
+/// and F32, F64 for F64; decision D34), in different orders; both round to F32 for half
+/// precision and then to the dtype: `|gpu - cpu| <= 2 * K * eps_acc * sum |gy| + ulp_out`, with
+/// `eps_acc` the unit roundoff of the GPU's accumulator (twice `ulp_out` for half precision,
+/// rounded twice).
 #[track_caller]
 fn check_sum(gpu: &Tensor, cpu: &Tensor, abs: &Tensor, k: usize, what: &str) {
     assert_eq!(gpu.shape(), cpu.shape(), "{what}");
@@ -253,8 +255,9 @@ fn check_sum(gpu: &Tensor, cpu: &Tensor, abs: &Tensor, k: usize, what: &str) {
             assert_eq!(g[i], c[i], "{what}: element {i}");
             continue;
         }
-        let bound = 2.0 * k as f64 * rocm::pow2(-53) * a[i]
-            + roundings * ulp(dtype, g[i].abs().max(c[i].abs()));
+        let eps_acc = rocm::pow2(if dtype == DType::F64 { -53 } else { -24 });
+        let bound =
+            2.0 * k as f64 * eps_acc * a[i] + roundings * ulp(dtype, g[i].abs().max(c[i].abs()));
         assert!(
             (g[i] - c[i]).abs() <= bound,
             "{what}: element {i}: gpu {} cpu {} bound {bound}",

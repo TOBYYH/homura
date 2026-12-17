@@ -1,7 +1,9 @@
 //! Reductions on ROCm (`csrc/reduce.hip`, plans in `csrc/reduce.hpp`): the counterparts of the
 //! CPU backend's `reduce`, `var`, `arg_reduce`, `softmax` and `exclusive_cumprod`, with the same
-//! arguments. Floating point sums and products are accumulated in f64 as on the CPU, in an order
-//! that depends only on the shape and strides; the other reductions give the CPU's bits.
+//! arguments. Floating point sums, products, variances and softmax are accumulated in the
+//! computation type (f32 for F16, BF16 and F32, f64 for F64; decision D34), where the CPU
+//! accumulates in f64, in an order that depends only on the shape and strides; the other
+//! reductions give the CPU's bits.
 //!
 //! A reduction is described by the kept dimensions (with the source's and the outputs' strides)
 //! and the reduced ones, each merged where they are contiguous with each other. A plan that cuts

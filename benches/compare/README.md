@@ -6,8 +6,11 @@ Burn on an AMD GPU. This directory is outside the Cargo workspace and the publis
 ## Requirements
 
 - Linux with ROCm 10.2 and a gfx1201 GPU (the programs were written for and run on one).
-- PyTorch in its own virtual environment (`~/.venvs/homura-bench-rocm` by default), Python 3.13:
-  `uv pip install --index https://stable.repo.amd.com/rocm/whl-next/
+- PyTorch in a virtual environment, by default `.venv` in the directory that holds the repository
+  (`--python` selects another). It uses the system Python (3.14 on Fedora 44), and Triton needs
+  that Python's headers (`python3-devel`). From that directory:
+  `uv venv --python /usr/bin/python3.14 .venv`, then
+  `uv pip install --python .venv/bin/python --index https://stable.repo.amd.com/rocm/whl-next/
   "torch[device-gfx1201]==2.15.0+rocm10.2.0" "torchvision==0.29.2+rocm10.2.0" safetensors numpy`
 - Rust 1.95 or later for Burn 0.22.1. `burn/.cargo/config.toml` holds the two settings it needs
   on ROCm 10.2: HIP 7.14 bindings on the 7.17 runtime, and ROCm's lld as the linker.

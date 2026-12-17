@@ -101,8 +101,9 @@ pub(crate) fn convolution_backward(
 
 /// The gradient of the bias for the output gradient `grad`: its sum over the batch and the
 /// positions, as the CPU's convolution computes it (the backward pass of adding the bias). The
-/// sums of floats accumulate in F64 and round through F32, so half precision gets the F32 sum
-/// rounded once more, the CPU's steps (decision 6-4). Not recorded: the node of
+/// sums of floats accumulate in F64 on the CPU (in F32, or F64 for F64, on a GPU) and round
+/// through F32, so half precision gets the F32 sum rounded once more, the CPU's steps (decision
+/// 6-4). Not recorded: the node of
 /// [`convolution_backward`] covers it.
 #[track_caller]
 fn bias_gradient(grad: &Tensor) -> Tensor {

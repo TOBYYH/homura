@@ -2,10 +2,12 @@
 //!
 //! - The bitwise class (M4.12): integer and bool sums and products, all, any, max, min and the
 //!   arg reductions (ties and NaNs included).
-//! - The tolerance classes of M4.12 for the float sums, means, products, variances and softmax,
-//!   which both sides accumulate in f64 but in different orders: ordinary finite inputs within
-//!   the bounds, exact cases with the same bits, special values classified alike, and wrong
-//!   results that the judges must reject.
+//! - The tolerance classes of M4.12 for the float sums, means, products, variances and softmax:
+//!   the CPU accumulates in f64, the GPU in the computation type (f32 for F16, BF16 and F32, f64
+//!   for F64; decision D34, M5 step 1), so the bounds use the unit roundoff of the GPU's
+//!   accumulator. Ordinary finite inputs within the bounds, exact cases with the same bits, the
+//!   f32 accumulation itself where it shows, special values classified alike, and wrong results
+//!   that the judges must reject.
 //! - Every plan of `csrc/reduce.hpp` (lanes per output, chunks, rows cut by chunks, the grid's
 //!   rounds), with inputs that reveal a missing, repeated or misplaced element, and repeated
 //!   runs that give the same bits.
@@ -19,9 +21,15 @@ use rocm::{DTYPES, GPU, Words, assert_bitwise, check_within, floats, pow2, ulp, 
 
 const FLOATS: [DType; 4] = [DType::F16, DType::BF16, DType::F32, DType::F64];
 
-/// The unit roundoff of f64, the type both sides accumulate float reductions in.
-fn eps() -> f64 {
-    pow2(-53)
+/// The unit roundoff of the type the GPU accumulates float reductions of `dtype` in: f32 for
+/// F16, BF16 and F32, f64 for F64 (D34). It also bounds the CPU's f64 accumulation, so the
+/// classes below count both sides' errors with it.
+fn eps(dtype: DType) -> f64 {
+    if dtype == DType::F64 {
+        pow2(-53)
+    } else {
+        pow2(-24)
+    }
 }
 
 /// Shapes of rank 0 to 5, with size-1 and empty dimensions.
@@ -155,35 +163,46 @@ fn check_sum(
     mean: bool,
 ) -> Result<(), String> {
     let div = if mean { n.max(1) as f64 } else { 1.0 };
+    let u = eps(cpu.dtype());
     let extra: Vec<f64> = floats(abs_sum)
         .iter()
-        .map(|&s| 2.0 * n as f64 * eps() * s / div)
+        .map(|&s| 2.0 * n as f64 * u * s / div)
         .collect();
     check_within(gpu, cpu, &extra).map(|_| ())
 }
 
 /// The product class: `|gpu - cpu| <= 2 n eps |cpu| + ulp_out`.
 fn check_prod(gpu: &Tensor, cpu: &Tensor, n: usize) -> Result<(), String> {
+    let u = eps(cpu.dtype());
     let extra: Vec<f64> = floats(cpu)
         .iter()
-        .map(|&c| 2.0 * n as f64 * eps() * c.abs())
+        .map(|&c| 2.0 * n as f64 * u * c.abs())
         .collect();
     check_within(gpu, cpu, &extra).map(|_| ())
 }
 
-/// The variance class: `Δ = 4 n eps v`, `v` the CPU's variance in f64 (Σ(x - x̄)² / (n -
-/// correction)); `|gpu - cpu| <= Δ + ulp_out` for var, `min(Δ / √v, √Δ) + ulp_out` for std.
+/// The variance class: `Δ = 4 n eps v + n ((n + 1) eps a)²`, `v` the CPU's variance in f64
+/// (Σ(x - x̄)² / (n - correction)) and `a` the mean of `|x|` in f64; `|gpu - cpu| <= Δ +
+/// ulp_out` for var, `min(Δ / √v, √Δ) + ulp_out` for std. The second term is the GPU's mean,
+/// off the exact one by `e <= (n + 1) eps a` in its accumulator: the deviations from it add `n
+/// e²` to the sum of squares (the first-order terms cancel), which shows where the mean is large
+/// next to the spread (an f64 accumulator holds the mean of narrower values exactly).
 fn check_var(
     gpu: &Tensor,
     cpu: &Tensor,
     var_f64: &Tensor,
+    abs_mean_f64: &Tensor,
     n: usize,
     std: bool,
 ) -> Result<(), String> {
+    let u = eps(cpu.dtype());
+    let nf = n as f64;
     let extra: Vec<f64> = floats(var_f64)
         .iter()
-        .map(|&v| {
-            let delta = 4.0 * n as f64 * eps() * v;
+        .zip(floats(abs_mean_f64))
+        .map(|(&v, a)| {
+            let e = (nf + 1.0) * u * a;
+            let delta = 4.0 * nf * u * v + nf * e * e;
             if !std {
                 delta
             } else if v > 0.0 {
@@ -210,11 +229,16 @@ fn rows(t: &Tensor, dim: i64) -> Vec<Vec<f64>> {
     v.chunks(n).map(<[f64]>::to_vec).collect()
 }
 
-/// The softmax class along `dim` of `x`: for each element `(2 n eps + e_exp) |cpu| + ulp_out`,
-/// `e_exp = 2 eps` (exp computed in f64), and the rows of the GPU's result sum to 1 within
-/// `2 n eps + n e_exp + n ulp_out(1)`. For log-softmax: `2 n eps + 2 eps |log S| + ulp_out` with
-/// `S = Σ exp(x - max)`, and `Σ exp(gpu)` is 1 within `2 n eps + n e_exp + Σ exp(gpu_i)
-/// ulp_out(|gpu_i|)`.
+/// The softmax class along `dim` of `x`, with `u` the unit roundoff of the GPU's accumulator
+/// (`eps`), `e_exp = 2 u` (exp and log within one ulp of it), `d_i = x_i - max` (rounded once
+/// in the accumulator, which `exp` turns into a relative error `u |d_i|`), `S = Σ exp(d_j)` and
+/// `W = Σ exp(d_j) |d_j| / S` (the relative error that the rounded `d_j` give `S`): for each
+/// element `(2 n u + 2 e_exp + u + u |d_i| + u W) |cpu| + ulp_out` (the sum, the exponentials,
+/// the division before the output's rounding), and the rows of the GPU's result sum to 1 within
+/// `2 n u + n e_exp + 2 u W + n ulp_out(1)`. For log-softmax: `2 n u + e_exp + u W + u |d_i| +
+/// 2 u |log S| + u |cpu| + ulp_out`, and `Σ exp(gpu)` is 1 within `2 n u + n e_exp + 2 u W +
+/// 2 u |log S| + Σ exp(gpu_i) ulp_out(|gpu_i|)`. With an f64 accumulator `d_i` is exact for the
+/// narrower dtypes, and the extra terms only loosen the bound slightly.
 fn check_softmax(
     gpu: &Tensor,
     cpu: &Tensor,
@@ -223,29 +247,52 @@ fn check_softmax(
     log: bool,
 ) -> Result<(), String> {
     let dtype = cpu.dtype();
-    let e_exp = 2.0 * eps();
+    let u = eps(dtype);
+    let e_exp = 2.0 * u;
     let n = if x.num_dims() == 0 {
         1
     } else {
         x.shape()[dim.rem_euclid(x.num_dims() as i64) as usize]
     } as f64;
-    let acc = 2.0 * n * eps();
-    // The element bounds, in the transposed (row-major by rows) order, moved back.
+    let acc = 2.0 * n * u;
+    // The element bounds, in the transposed (row-major by rows) order, moved back; and each
+    // row's `W` and `|log S|` for the sums below. Rows with a NaN or +Inf have no finite result
+    // to bound (check_within classifies them), and -Inf elements contribute exact zeros.
     let xr = rows(x, dim);
     let cr = rows(cpu, dim);
     let mut extra_rows: Vec<Vec<f64>> = vec![];
+    let mut row_terms: Vec<(f64, f64)> = vec![];
     for (xs, cs) in xr.iter().zip(&cr) {
         let max = xs
             .iter()
             .fold(f64::NEG_INFINITY, |m, &v| if v > m { v } else { m });
+        let d = |v: f64| {
+            if v.is_finite() && max.is_finite() {
+                (v - max).abs()
+            } else {
+                0.0
+            }
+        };
         let s: f64 = xs.iter().map(|&v| (v - max).exp()).sum();
+        let w: f64 = if s.is_finite() && s > 0.0 {
+            xs.iter().map(|&v| (v - max).exp() * d(v)).sum::<f64>() / s
+        } else {
+            0.0
+        };
+        let log_s = if s.is_finite() && s > 0.0 {
+            s.ln().abs()
+        } else {
+            0.0
+        };
+        row_terms.push((w, log_s));
         extra_rows.push(
             cs.iter()
-                .map(|&c| {
+                .zip(xs)
+                .map(|(&c, &v)| {
                     if log {
-                        acc + 2.0 * eps() * s.ln().abs()
+                        acc + e_exp + u * w + u * d(v) + 2.0 * u * log_s + u * c.abs()
                     } else {
-                        (acc + e_exp) * c.abs()
+                        (acc + 2.0 * e_exp + u + u * d(v) + u * w) * c.abs()
                     }
                 })
                 .collect(),
@@ -269,6 +316,7 @@ fn check_softmax(
         if gs.iter().any(|v| !v.is_finite()) {
             continue;
         }
+        let (w, log_s) = row_terms[r];
         let (sum, slack) = if log {
             let e: Vec<f64> = gs.iter().map(|v| v.exp()).collect();
             let slack: f64 = gs
@@ -280,7 +328,7 @@ fn check_softmax(
         } else {
             (gs.iter().sum::<f64>(), n * ulp(dtype, 1.0))
         };
-        let bound = acc + n * e_exp + slack;
+        let bound = acc + n * e_exp + 2.0 * u * w + if log { 2.0 * u * log_s } else { 0.0 } + slack;
         if (sum - 1.0).abs() > bound {
             return Err(format!("row {r}: sums to {sum:e}, bound {bound:e}"));
         }
@@ -473,6 +521,7 @@ fn variances_are_within_the_variance_class() {
                         let what =
                             format!("{dtype} {} dims {dims:?} correction {correction}", c.name);
                         let v64 = x64.var_dim(d, correction, false);
+                        let a64 = x64.abs().mean_dim(d, false);
                         let cpu = c.cpu.var_dim(d, correction, false);
                         let n = folded(&c.cpu, &cpu);
                         // Too few elements for the correction: the CPU divides by 0, and finite
@@ -481,12 +530,20 @@ fn variances_are_within_the_variance_class() {
                         if n as i64 <= correction {
                             continue;
                         }
-                        check_var(&c.gpu.var_dim(d, correction, false), &cpu, &v64, n, false)
-                            .unwrap_or_else(|e| panic!("var {what}: {e}"));
+                        check_var(
+                            &c.gpu.var_dim(d, correction, false),
+                            &cpu,
+                            &v64,
+                            &a64,
+                            n,
+                            false,
+                        )
+                        .unwrap_or_else(|e| panic!("var {what}: {e}"));
                         check_var(
                             &c.gpu.std_dim(d, correction, false),
                             &c.cpu.std_dim(d, correction, false),
                             &v64,
+                            &a64,
                             n,
                             true,
                         )
@@ -526,8 +583,9 @@ fn softmax_is_within_the_softmax_class() {
 #[test]
 fn exact_cases_and_special_values_match_the_cpu() {
     for dtype in FLOATS {
-        // Small integers in rows of 8 and 32: every partial sum is exact in f64, so are the
-        // means (a power of two divides them) and the partial sums of the squared deviations.
+        // Small integers in rows of 8 and 32: every partial sum is exact in f32 and f64, so are
+        // the means (a power of two divides them) and the partial sums of the squared
+        // deviations.
         let v: Vec<f64> = (0..256).map(|i| ((i * 37) % 17) as f64 - 8.0).collect();
         let x = Tensor::from_slice(&v, [8, 32]).to(dtype);
         let g = x.to(GPU);
@@ -547,18 +605,20 @@ fn exact_cases_and_special_values_match_the_cpu() {
                 &x.var_dim(d, 0, false),
                 &format!("{dtype} var {d}"),
             );
+            // Correction 0: the divisor is a power of two, and the square root of an exact
+            // variance is correctly rounded on both sides (a divisor of 7 or 31 would round the
+            // quotient in f32 first).
             assert_bitwise(
-                &g.std_dim(d, 1, false),
-                &x.std_dim(d, 1, false),
+                &g.std_dim(d, 0, false),
+                &x.std_dim(d, 0, false),
                 &format!("{dtype} std {d}"),
             );
         }
-        // Exact sums that the dtype can't hold: the mean divides the f64 sum, not its rounding
-        // (F16: 4202 rounds to 4200, so 1400 instead of 1401; F32: 50331643 rounds up, so
-        // 16777215 instead of 16777214).
+        // Exact sums that the dtype can't hold but the accumulator can: the mean divides the
+        // accumulated sum, not its rounding to the dtype (F16: 4202 rounds to 4200, so 1400
+        // instead of 1401).
         let m: &[f64] = match dtype {
             DType::F16 => &[1401.0, 1401.0, 1400.0],
-            DType::F32 => &[16777215.0, 16777215.0, 16777213.0],
             _ => &[1.0, 2.0, 2.0],
         };
         let m = Tensor::from_slice(m, [1, 3]).to(dtype);
@@ -567,6 +627,47 @@ fn exact_cases_and_special_values_match_the_cpu() {
             &m.mean_dim(1, false),
             &format!("{dtype} mean of an unrepresentable sum"),
         );
+        // F32 accumulates in f32 (D34): a row of three folds in order, 2^24 + 1 is a tie that
+        // rounds to even (2^24), twice, where the CPU's f64 gives 2^24 + 2.
+        if dtype == DType::F32 {
+            let t = Tensor::from_slice(&[16777216.0f32, 1.0, 1.0], [1, 3]);
+            let g = t.to(GPU);
+            assert_eq!(g.sum_dim(1, false).to_vec::<f32>(), [16777216.0]);
+            assert_eq!(g.mean_dim(1, false).to_vec::<f32>(), [16777216.0f32 / 3.0]);
+            assert_eq!(t.sum_dim(1, false).to_vec::<f32>(), [16777218.0]);
+            assert_eq!(t.mean_dim(1, false).to_vec::<f32>(), [5592406.0]);
+        }
+        // F32 and BF16 accumulate in f32 (D34, R234): an intermediate result beyond its range is
+        // infinite in any order, where the CPU's f64 stays finite. The sum of [3e38, 3e38]
+        // overflows before the mean divides it; the squared deviations of [3e38, -3e38] from
+        // their mean 0 overflow before the square root.
+        if dtype == DType::F32 || dtype == DType::BF16 {
+            let words = |t: &Tensor| t.to(DType::F64).to_vec::<f64>();
+            let big = Tensor::from_slice(&[3e38f32, 3e38], [1, 2]).to(dtype);
+            let spread = Tensor::from_slice(&[3e38f32, -3e38], [1, 2]).to(dtype);
+            for (what, gpu, cpu) in [
+                (
+                    "mean",
+                    big.to(GPU).mean_dim(1, false),
+                    big.mean_dim(1, false),
+                ),
+                (
+                    "std",
+                    spread.to(GPU).std_dim(1, 0, false),
+                    spread.std_dim(1, 0, false),
+                ),
+            ] {
+                let (g, c) = (words(&gpu), words(&cpu));
+                assert!(
+                    g[0].is_infinite() && g[0] > 0.0,
+                    "{dtype} {what}: gpu {g:?}"
+                );
+                assert!(
+                    c[0].is_finite() && c[0] > 2.9e38,
+                    "{dtype} {what}: cpu {c:?}"
+                );
+            }
+        }
         let p = Tensor::from_slice(&[2.0, -0.5, 4.0, 0.25, -1.0, 8.0], [6]).to(dtype);
         assert_bitwise(&p.to(GPU).prod(), &p.prod(), &format!("{dtype} prod"));
         // Too few elements for the correction: n / 0 is Inf for spread values, NaN for equal.
@@ -697,11 +798,13 @@ fn every_plan_folds_each_element_once() {
             check_sum(&g.sum_dim(dims, false), &cpu, &abs, k, false)
                 .unwrap_or_else(|e| panic!("{dtype} sum {what}: {e}"));
             let v64 = x.to(DType::F64).var_dim(dims, 1, false);
+            let a64 = x.to(DType::F64).abs().mean_dim(dims, false);
             if k > 1 {
                 check_var(
                     &g.var_dim(dims, 1, false),
                     &x.var_dim(dims, 1, false),
                     &v64,
+                    &a64,
                     k,
                     false,
                 )
@@ -865,20 +968,32 @@ fn the_judges_reject_wrong_results() {
     // Variance divided by n instead of n - 1, and a zeroed one.
     let x = Tensor::from_slice(&[1.0, 2.0, 4.0, 8.0], [1, 4]).to(DType::F32);
     let v64 = x.to(DType::F64).var_dim(1, 1, false);
+    let a64 = x.to(DType::F64).abs().mean_dim(1, false);
     let cpu = x.var_dim(1, 1, false);
     let biased = x.var_dim(1, 0, false).to(GPU);
-    assert!(check_var(&cpu.to(GPU), &cpu, &v64, 4, false).is_ok());
-    assert!(check_var(&biased, &cpu, &v64, 4, false).is_err());
-    assert!(check_var(&on_gpu(&[0.0], DType::F32), &cpu, &v64, 4, false).is_err());
+    assert!(check_var(&cpu.to(GPU), &cpu, &v64, &a64, 4, false).is_ok());
+    assert!(check_var(&biased, &cpu, &v64, &a64, 4, false).is_err());
+    assert!(check_var(&on_gpu(&[0.0], DType::F32), &cpu, &v64, &a64, 4, false).is_err());
+    // A constant row: the CPU's variance is 0, and the GPU's f32 mean may be off by e, which
+    // adds n e² (here at most 3 (4 eps 0.1)², about 1.7e-15): 1e-15 passes, 1e-12 fails.
+    let c = Tensor::from_slice(&[0.1f32, 0.1, 0.1], [1, 3]);
+    let (vc, ac) = (
+        c.to(DType::F64).var_dim(1, 0, false),
+        c.to(DType::F64).abs().mean_dim(1, false),
+    );
+    let zero = c.var_dim(1, 0, false);
+    assert_eq!(zero.item::<f32>(), 0.0);
+    assert!(check_var(&on_gpu(&[1e-15], DType::F32), &zero, &vc, &ac, 3, false).is_ok());
+    assert!(check_var(&on_gpu(&[1e-12], DType::F32), &zero, &vc, &ac, 3, false).is_err());
     // Near the bound: F64 var of [1, 2, 4, 8] is about 9.58, Δ = 16 eps v is about 1.7e-14;
     // 1e-14 off passes, 1e-13 off fails (the std rule's √Δ would accept 1e-7).
     let y = Tensor::from_slice(&[1.0, 2.0, 4.0, 8.0], [1, 4]);
     let (vy, cy) = (y.var_dim(1, 1, false), y.var_dim(1, 1, false));
     let off = |d: f64| on_gpu(&[cy.item::<f64>() + d], DType::F64);
-    assert!(check_var(&off(1e-14), &cy, &vy, 4, false).is_ok());
-    assert!(check_var(&off(1e-13), &cy, &vy, 4, false).is_err());
+    assert!(check_var(&off(1e-14), &cy, &vy, &a64, 4, false).is_ok());
+    assert!(check_var(&off(1e-13), &cy, &vy, &a64, 4, false).is_err());
     let cpu = x.std_dim(1, 1, false);
-    assert!(check_var(&x.std_dim(1, 0, false).to(GPU), &cpu, &v64, 4, true).is_err());
+    assert!(check_var(&x.std_dim(1, 0, false).to(GPU), &cpu, &v64, &a64, 4, true).is_err());
     // Softmax: uniform probabilities, a zeroed output, a row that doesn't sum to 1.
     let x = Tensor::from_slice(&[0.0, 1.0, 2.0, 3.0], [1, 4]).to(DType::F32);
     let x64 = x.to(DType::F64);

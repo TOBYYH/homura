@@ -251,12 +251,13 @@ fn check_channels(name: &str, t: Option<&Tensor>, channels: usize) {
 /// nodes are those of the operations, not PyTorch's `NativeBatchNormBackwardBackward0`). The
 /// output is computed as `x·α + β` with `α = invstd·weight` and `β = bias − mean·α` in the
 /// input's dtype, or in `F32` for half precision inputs, which may have `F32` parameters and
-/// running statistics. The sums accumulate in `F64`, so results can differ from PyTorch's in
-/// the last bits.
+/// running statistics. On the CPU the sums accumulate in `F64`, so results can differ from
+/// PyTorch's in the last bits.
 ///
 /// On ROCm GPUs dedicated kernels compute the same operations in the same dtypes, with the sums
-/// in the order of the GPU's reductions: the results are those of the operations above on the
-/// GPU, bit for bit, and differ from the CPU's only in the order of the `F64` additions. There
+/// in the order of the GPU's reductions, which accumulate in `F32` (`F64` for `F64` inputs): the
+/// results are those of the operations above on the GPU, bit for bit, and differ from the CPU's
+/// by the rounding of that accumulation. There
 /// the graph also keeps the saved mean and invstd of a training pass, so that a backward pass
 /// without `create_graph` doesn't compute them again.
 ///

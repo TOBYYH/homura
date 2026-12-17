@@ -51,8 +51,9 @@ impl Node for SoftmaxBackward {
 ///
 /// Half precision is converted to `f32` like the reference's kernels: the products and the
 /// final combination are computed there and rounded to the dtype once, while the sums accumulate
-/// in `f64` like every CPU reduction (the reference accumulates in `f32`). Rounding the products
-/// and the sum to the dtype first would move the gradients by many units in the last place.
+/// like every reduction: in `f64` on the CPU, in `f32` on a GPU as in the reference. Rounding
+/// the products and the sum to the dtype first would move the gradients by many units in the
+/// last place.
 ///
 /// When `g` or `y` requires grad (a backward pass with `create_graph`), the result is recorded as
 /// a node of its own whose derivatives follow the reference's formulas and their order of

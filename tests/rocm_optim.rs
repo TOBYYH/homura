@@ -1,7 +1,11 @@
 //! M4 step 3: the optimizers' steps on a ROCm GPU. The multi-step and edge-value cases of M2
 //! step 4a (`tests/golden/m2_optim*.safetensors`, which the CPU matches bit for bit) run with the
-//! parameters, gradients and state on the GPU and must give the same bits; the step counts of
-//! Adam and AdamW stay on the CPU, as in PyTorch without `capturable`.
+//! parameters, gradients and state on the GPU; the step counts of Adam and AdamW stay on the
+//! CPU, as in PyTorch without `capturable`. The `F32` and `F64` cases must give the golden bits.
+//! A GPU step of `F16` or `BF16` tensors computes in `F32` and rounds each tensor it writes once
+//! (decision D34, M5 step 1), where PyTorch's per-tensor kernels and the CPU round after every
+//! operation: those cases must give, bit for bit, the `F32` step of the CPU on the widened
+//! values, rounded to the dtype (`Shadow`).
 #![cfg(feature = "rocm")]
 
 mod common;
@@ -25,7 +29,8 @@ fn values(t: &Tensor) -> Vec<f64> {
 }
 
 /// Asserts that `actual` has the dtype, shape and bits of `expected` (`-0.0` isn't `0.0`, NaNs
-/// must be in the same places): the optimizers compute what PyTorch's vectorized CPU kernels do.
+/// must be in the same places): for `F32` and `F64` the optimizers compute what PyTorch's
+/// vectorized CPU kernels do.
 fn assert_same(actual: &Tensor, expected: &Tensor, what: &str) {
     assert_eq!(actual.dtype(), expected.dtype(), "{what}: dtype");
     assert_eq!(actual.shape(), expected.shape(), "{what}: shape");
@@ -137,6 +142,66 @@ fn build(
     }
 }
 
+/// The reference of one GPU step of `F16` or `BF16` parameters: the same step of an optimizer
+/// of `F32` parameters on the CPU, which gives the golden `F32` bits, loaded with the GPU
+/// optimizer's options and state converted to `F32` and given the gradients converted to
+/// `F32`. The GPU computes exactly that arithmetic on the widened values and rounds each tensor
+/// it writes once, so its results are this step's, rounded to the dtype.
+struct Shadow {
+    params: Vec<Parameter>,
+    opt: Box<dyn CaseOptimizer>,
+    dtype: DType,
+}
+
+impl Shadow {
+    /// Runs the step, before the GPU optimizer `opt` of `params` runs its own; `make` builds an
+    /// optimizer with the case's groups for the given parameters.
+    fn step(
+        params: &[Parameter],
+        opt: &dyn CaseOptimizer,
+        make: impl Fn(&[Parameter]) -> Box<dyn CaseOptimizer>,
+    ) -> Shadow {
+        let f32_cpu = (DType::F32, Device::Cpu);
+        let shadow: Vec<Parameter> = params
+            .iter()
+            .map(|p| Parameter::new(p.to(f32_cpu)))
+            .collect();
+        let mut o = make(&shadow);
+        o.load_state_dict(&opt.state_dict())
+            .expect("the GPU optimizer's state loads into the shadow");
+        for (s, p) in shadow.iter().zip(params) {
+            s.set_grad(p.grad().map(|g| g.to(f32_cpu)));
+        }
+        o.step();
+        Shadow {
+            params: shadow,
+            opt: o,
+            dtype: params[0].dtype(),
+        }
+    }
+
+    /// What the GPU's parameter `k` holds after its step.
+    fn param(&self, k: usize) -> Tensor {
+        self.params[k].to(self.dtype)
+    }
+
+    /// What the GPU's state tensor `name` of parameter `k` holds after its step (Adam's step
+    /// count is the same `F32` count).
+    fn state(&self, k: usize, name: &str) -> Tensor {
+        let (_, t) = self
+            .opt
+            .state(&self.params[k])
+            .into_iter()
+            .find(|(s, _)| *s == name)
+            .expect("the shadow has the same state");
+        if name == "step" { t } else { t.to(self.dtype) }
+    }
+}
+
+fn is_half(p: &Parameter) -> bool {
+    matches!(p.dtype(), DType::F16 | DType::BF16)
+}
+
 /// Asserts where a state tensor lives: the step count on the CPU, the others with the parameter.
 fn check_device(name: &str, s: &str, value: &Tensor) {
     let expected = if s == "step" { Device::Cpu } else { GPU };
@@ -156,8 +221,15 @@ fn multi_step_golden_on_the_gpu() {
             .iter()
             .map(|p| Parameter::new(case.input(&format!("init.{p}")).to(GPU)))
             .collect();
-        let first = vec![params[0].clone(), params[2].clone()];
-        let mut opt = build(kind, &case, first, Some(params[1].clone()));
+        let make = |ps: &[Parameter]| {
+            build(
+                kind,
+                &case,
+                vec![ps[0].clone(), ps[2].clone()],
+                Some(ps[1].clone()),
+            )
+        };
+        let mut opt = make(&params);
         for t in 0..STEPS {
             if t == 2 {
                 opt.set_lr(0, opt.lr(0) * 0.5);
@@ -167,18 +239,25 @@ fn multi_step_golden_on_the_gpu() {
                 let has = golden.names(name).contains(&key);
                 p.set_grad(has.then(|| case.input(&key).to(GPU)));
             }
+            let shadow = is_half(&params[0]).then(|| Shadow::step(&params, &*opt, make));
             opt.step();
-            for (p, n) in params.iter().zip(PARAMS) {
+            for (k, (p, n)) in params.iter().zip(PARAMS).enumerate() {
                 assert_eq!(p.device(), GPU);
-                let compare = |what: String, actual: &Tensor| {
+                // The golden value, or the shadow's for half precision.
+                let compare = |what: String, actual: &Tensor, expected: Option<Tensor>| {
                     case.check_with(&what, actual, |a, e| {
-                        assert_same(a, e, &format!("{name}/{what}"));
+                        assert_same(a, expected.as_ref().unwrap_or(e), &format!("{name}/{what}"));
                     });
                 };
-                compare(format!("after{t}.{n}"), p);
+                compare(
+                    format!("after{t}.{n}"),
+                    p,
+                    shadow.as_ref().map(|s| s.param(k)),
+                );
                 for (s, value) in opt.state(p) {
                     check_device(name, s, &value);
-                    compare(format!("after{t}.{n}.{s}"), &value);
+                    let expected = shadow.as_ref().map(|sh| sh.state(k, s));
+                    compare(format!("after{t}.{n}.{s}"), &value, expected);
                 }
             }
         }
@@ -196,7 +275,8 @@ fn edge_values_golden_on_the_gpu() {
         let (prefix, _) = name.split_once('.').unwrap();
         let (kind, _) = prefix.split_once('_').unwrap();
         let p = Parameter::new(case.input("init.p").to(GPU));
-        let mut opt = build(kind, &case, vec![p.clone()], None);
+        let make = |ps: &[Parameter]| build(kind, &case, vec![ps[0].clone()], None);
+        let mut opt = make(std::slice::from_ref(&p));
         let names = golden.names(name);
         for t in 0.. {
             let key = format!("grad{t}.p");
@@ -204,14 +284,25 @@ fn edge_values_golden_on_the_gpu() {
                 break;
             }
             p.set_grad(Some(case.input(&key).to(GPU)));
+            let shadow = is_half(&p).then(|| Shadow::step(std::slice::from_ref(&p), &*opt, make));
             opt.step();
+            let expected = shadow.as_ref().map(|s| s.param(0));
             case.check_with(&format!("after{t}.p"), &p, |a, e| {
-                assert_same(a, e, &format!("{name}/after{t}.p"))
+                assert_same(
+                    a,
+                    expected.as_ref().unwrap_or(e),
+                    &format!("{name}/after{t}.p"),
+                )
             });
             for (s, value) in opt.state(&p) {
                 check_device(name, s, &value);
+                let expected = shadow.as_ref().map(|sh| sh.state(0, s));
                 case.check_with(&format!("after{t}.p.{s}"), &value, |a, e| {
-                    assert_same(a, e, &format!("{name}/after{t}.p.{s}"))
+                    assert_same(
+                        a,
+                        expected.as_ref().unwrap_or(e),
+                        &format!("{name}/after{t}.p.{s}"),
+                    )
                 });
             }
         }
@@ -245,6 +336,100 @@ fn aliased_momentum_and_strided_parameters_use_ordered_steps() {
             &expected,
             "SGD aliased gradient and momentum buffer",
         );
+    }
+}
+
+/// The fused steps load and store 16 bytes per lane where every tensor starts at the same
+/// offset from a 16-byte boundary, and one element per lane before the first boundary, after the
+/// last whole vector and everywhere when the offsets differ. Every element computes the same
+/// thing on each path: parameters and gradients that start one or more elements into their
+/// buffers, with lengths that leave tails, step bit for bit like fresh contiguous tensors.
+#[test]
+fn misaligned_and_odd_length_tensors_step_like_aligned_ones() {
+    fn run(dtype: DType, n: usize, offsets: Option<(i64, i64)>, adam: bool) -> Vec<Tensor> {
+        let make = |seed: usize, offset: Option<i64>| {
+            let pad = offset.unwrap_or(0);
+            // Element i of the view has the value of element i of the aligned tensor.
+            let values: Vec<f32> = (0..n + pad as usize)
+                .map(|i| i.wrapping_sub(pad as usize))
+                .map(|i| ((i.wrapping_mul(37) + seed * 11) % 23) as f32 / 8.0 - 1.375)
+                .collect();
+            let t = Tensor::from_slice(&values, [values.len()]).to((dtype, GPU));
+            match offset {
+                Some(o) => t.narrow(0, o, n),
+                None => t,
+            }
+        };
+        let p = Parameter::new(make(1, offsets.map(|o| o.0)));
+        let mut out = Vec::new();
+        if adam {
+            let mut opt = AdamW::new([p.clone()], 0.01)
+                .weight_decay(0.1)
+                .amsgrad(true);
+            for step in 0..2 {
+                p.set_grad(Some(make(2 + step, offsets.map(|o| o.1))));
+                opt.step();
+            }
+            out.extend(
+                adam_tensors(AdamW::state(&opt, &p))
+                    .into_iter()
+                    .map(|(_, t)| t),
+            );
+        } else {
+            let mut opt = Sgd::new([p.clone()], 0.25).momentum(0.5).weight_decay(0.1);
+            for step in 0..2 {
+                p.set_grad(Some(make(2 + step, offsets.map(|o| o.1))));
+                opt.step();
+            }
+            out.push(Sgd::state(&opt, &p).unwrap().momentum_buffer().clone());
+        }
+        out.push(p.as_tensor().clone());
+        out
+    }
+    for dtype in [DType::F32, DType::F16, DType::BF16, DType::F64] {
+        let width = 16 / dtype.size_in_bytes() as i64;
+        for n in [1usize, 5, 37, 1029] {
+            for adam in [false, true] {
+                let expected = run(dtype, n, None, adam);
+                // The same offsets (a scalar head, then vectors), different ones (all scalar).
+                for offsets in [(1, 1), (width - 1, width - 1), (1, 0), (0, 2)] {
+                    let actual = run(dtype, n, Some(offsets), adam);
+                    for (a, e) in actual.iter().zip(&expected) {
+                        let what = format!("{dtype:?} n {n} adam {adam} offsets {offsets:?}");
+                        assert_same(a, e, &what);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// AMSGrad keeps a NaN of `max_exp_avg_sq` (PyTorch's `maximum` propagates it) even where the
+/// new second moment is a number, on the GPU as on the CPU.
+#[test]
+fn amsgrad_keeps_a_nan_maximum() {
+    let run = |device| {
+        let p = Parameter::new(homura::tensor([1.0f32, 2.0, 3.0]).to(device));
+        let mut opt = AdamW::new([p.clone()], 0.1).amsgrad(true);
+        p.set_grad(Some(homura::ones_with([3], device)));
+        opt.step();
+        let max = AdamW::state(&opt, &p)
+            .unwrap()
+            .max_exp_avg_sq()
+            .unwrap()
+            .clone();
+        let mask = homura::tensor([true, false, false]).to(device);
+        max.masked_fill_(&mask, f64::NAN);
+        opt.step();
+        let mut out = adam_tensors(AdamW::state(&opt, &p));
+        out.push(("param", p.as_tensor().clone()));
+        out
+    };
+    for ((name, actual), (_, expected)) in run(GPU).iter().zip(run(Device::Cpu)) {
+        if matches!(*name, "max_exp_avg_sq" | "param") {
+            assert!(values(actual)[0].is_nan(), "{name}: the NaN is kept");
+        }
+        assert_same(actual, &expected, &format!("AMSGrad NaN maximum: {name}"));
     }
 }
 

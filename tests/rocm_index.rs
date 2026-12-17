@@ -585,7 +585,10 @@ fn embedding_and_nll_check_on_the_device() {
             drop(F::embedding(&bad.to(GPU), &weight.to(GPU), None))
         });
     }
-    let logits = homura::randn([4, 5]);
+    // Small integers, so that the sum is exact in the GPU's f32 accumulator as in the CPU's
+    // f64 one (D34) and both give the same bits.
+    let v: Vec<f32> = (0..20).map(|i| ((i * 7) % 11) as f32 - 5.0).collect();
+    let logits = Tensor::from_slice(&v, [4, 5]);
     let target = ints(&[1, -100, 4, 0]);
     let c = F::nll_loss(&logits, &target, None, -100, F::Reduction::Sum);
     let g = F::nll_loss(

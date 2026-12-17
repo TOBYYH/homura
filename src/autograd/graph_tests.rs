@@ -662,3 +662,160 @@ fn a_leaf_moved_into_the_graph_is_rejected_by_its_accumulator() {
     );
     assert!(meta::grad(&x).is_none());
 }
+
+/// A leaf that requires grad, with `shape`.
+fn leaf_of(values: &[f32], shape: &[usize]) -> Tensor {
+    let x = Tensor::from_slice(values, shape);
+    meta::set_requires_grad(&x, true);
+    x
+}
+
+/// Hands `g` to the accumulator of `w` (which has no `.grad`) and tells whether `.grad` then
+/// uses `g`'s storage: taken over rather than copied. The `.grad` is contiguous either way.
+fn takes_over(w: &Tensor, g: Tensor) -> bool {
+    let weak = Arc::downgrade(&g.data().storage);
+    gradient_edge(w).unwrap().node.call(vec![Some(g)]);
+    let grad = meta::grad(w).expect("a .grad");
+    assert!(grad.is_contiguous());
+    weak.upgrade()
+        .is_some_and(|s| Arc::ptr_eq(&grad.data().storage, &s))
+}
+
+#[test]
+fn a_first_gradient_that_nothing_else_sees_is_taken_over() {
+    let _no_grad = crate::no_grad();
+    // A contiguous tensor with no other handle: its storage becomes the `.grad`, a plain
+    // tensor without autograd state.
+    let w = leaf(&[1., 2., 3.]);
+    assert!(takes_over(&w, t(&[4., 5., 6.])));
+    let grad = meta::grad(&w).unwrap();
+    assert!(grad.view_info().is_none() && grad.autograd_meta().is_none());
+    assert_eq!(vals(&grad), [4., 5., 6.]);
+    // A later gradient is still added in place.
+    gradient_edge(&w)
+        .unwrap()
+        .node
+        .call(vec![Some(t(&[1., 1., 1.]))]);
+    assert!(meta::grad(&w).unwrap().is_same(&grad));
+    assert_eq!(vals(&grad), [5., 6., 7.]);
+    // A view of all of its base that only the view holds, as the transposition back of the
+    // transposed product that a linear layer's weight gets: the base dies with the view, and
+    // the `.grad` is a plain tensor over the base's storage.
+    let w = leaf_of(&[0.; 6], &[3, 2]);
+    let base = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], [3, 2]);
+    let back = base.transpose(0, 1).transpose(0, 1);
+    drop(base);
+    assert!(back.view_info().is_some());
+    assert!(takes_over(&w, back));
+    let grad = meta::grad(&w).unwrap();
+    assert!(grad.view_info().is_none());
+    assert_eq!(grad.to_vec::<f32>(), [1., 2., 3., 4., 5., 6.]);
+}
+
+#[test]
+fn a_first_gradient_that_something_else_may_see_is_copied() {
+    let _no_grad = crate::no_grad();
+    // The caller still holds it (a gradient passed to `backward` and kept, one that
+    // `autograd::grad` captures, or one that a hook kept).
+    let g = t(&[1., 2., 3.]);
+    let kept = g.clone();
+    assert!(!takes_over(&leaf(&[0.; 3]), g));
+    drop(kept);
+    // A weak handle could reach it later.
+    let g = t(&[1., 2., 3.]);
+    let weak = g.downgrade();
+    assert!(!takes_over(&leaf(&[0.; 3]), g));
+    drop(weak);
+    // Another tensor shares its storage: its base, or another view of a base that only views
+    // hold.
+    let base = t(&[1., 2., 3.]);
+    assert!(!takes_over(&leaf(&[0.; 3]), view(&base)));
+    let base = t(&[1., 2., 3.]);
+    let (g, other) = (view(&base), view(&base));
+    drop(base);
+    assert!(!takes_over(&leaf(&[0.; 3]), g));
+    drop(other);
+    // Part of its storage, not contiguous (the copy is), or expanded.
+    let part = t(&[1., 2., 3., 4.]).narrow(0, 1, 3);
+    assert!(!takes_over(&leaf(&[0.; 3]), part));
+    let prefix = t(&[1., 2., 3., 4.]).narrow(0, 0, 3);
+    assert!(!takes_over(&leaf(&[0.; 3]), prefix));
+    // Another tensor shares its storage without being a view (`detach`).
+    let g = t(&[1., 2., 3.]);
+    let alias = g.detach();
+    assert!(!takes_over(&leaf(&[0.; 3]), g));
+    drop(alias);
+    let w = leaf_of(&[0.; 6], &[2, 3]);
+    let transposed = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], [3, 2]).transpose(0, 1);
+    assert!(!transposed.is_contiguous());
+    assert!(!takes_over(&w, transposed));
+    assert_eq!(
+        meta::grad(&w).unwrap().to_vec::<f32>(),
+        [1., 3., 5., 2., 4., 6.]
+    );
+    assert!(!takes_over(&leaf(&[0.; 3]), t(&[1.]).expand([3i64])));
+    // It has autograd state.
+    assert!(!takes_over(&leaf(&[0.; 3]), leaf(&[1., 2., 3.])));
+    drop(_no_grad);
+    // With create_graph (grad mode on during the backward pass), the copy is recorded.
+    assert!(!takes_over(&leaf(&[0.; 3]), t(&[1., 2., 3.])));
+}
+
+/// A linear layer's weight `[out, in]` enters the product as `weight.t()`, a column-major
+/// matrix: its gradient is computed as `(gᵀ @ x)ᵀ` (PyTorch's `mm_mat2_backward`), so the
+/// transposition back to the weight's layout is contiguous and the accumulator takes it over
+/// instead of copying a transposed tensor, on every path of `linear`: `addmm`, the flattened
+/// `addmm` of inputs with batch dimensions, and `matmul` without a bias, 2-D and folded.
+#[test]
+fn linear_weight_gradients_are_taken_over_without_a_copy() {
+    use super::accumulate::TAKEN_OVER;
+    use crate::nn::functional as F;
+    for (shape, bias) in [
+        (&[5usize, 4][..], true),
+        (&[2, 5, 4][..], true),
+        (&[5, 4][..], false),
+        (&[2, 5, 4][..], false),
+    ] {
+        let n: usize = shape.iter().product();
+        let xs: Vec<f32> = (0..n).map(|i| (i % 7) as f32 - 3.0).collect();
+        let x = Tensor::from_slice(&xs, shape);
+        let ws: Vec<f32> = (0..12).map(|i| (i % 5) as f32 - 2.0).collect();
+        let w = leaf_of(&ws, &[3, 4]);
+        let b = bias.then(|| leaf(&[0.5, -1., 2.]));
+        let before = TAKEN_OVER.get();
+        let y = F::linear(&x, &w, b.as_ref());
+        y.mul(&y).sum().backward();
+        // The weight's and the bias's: none copied.
+        assert_eq!(
+            TAKEN_OVER.get() - before,
+            1 + usize::from(bias),
+            "{shape:?} bias {bias}"
+        );
+        let gw = meta::grad(&w).unwrap();
+        assert!(gw.is_contiguous() && gw.view_info().is_none());
+        // Small integers: the sums are exact, and equal to gᵀ @ x over the rows.
+        let g = y.detach().mul(2.0).flatten(0, -2);
+        let expected = g.transpose(0, 1).matmul(&x.flatten(0, -2));
+        assert_eq!(gw.to_vec::<f32>(), expected.to_vec::<f32>(), "{shape:?}");
+    }
+}
+
+/// `addmm` with a column-major `mat2` scales `gᵀ @ mat1` by `alpha` before the transposition.
+#[test]
+fn addmm_scales_a_column_major_weight_gradient() {
+    use super::accumulate::TAKEN_OVER;
+    let xs: Vec<f32> = (0..20).map(|i| (i % 7) as f32 - 3.0).collect();
+    let x = Tensor::from_slice(&xs, [5, 4]);
+    let w = leaf_of(&[1.0; 12], &[3, 4]);
+    let input = Tensor::from_slice(&[0.5f32; 15], [5, 3]);
+    let before = TAKEN_OVER.get();
+    let y = input.addmm(&x, &w.transpose(0, 1), 0.5, 2.0);
+    let g: Vec<f32> = (0..15).map(|i| (i % 4) as f32 - 1.0).collect();
+    let g = Tensor::from_slice(&g, [5, 3]);
+    y.backward_with(&g);
+    assert_eq!(TAKEN_OVER.get() - before, 1);
+    let gw = meta::grad(&w).unwrap();
+    assert!(gw.is_contiguous());
+    let expected = g.transpose(0, 1).matmul(&x).mul(2.0);
+    assert_eq!(gw.to_vec::<f32>(), expected.to_vec::<f32>());
+}

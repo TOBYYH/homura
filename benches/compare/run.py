@@ -33,7 +33,7 @@ BINARIES = {
     "homura": WORK / "homura" / "release" / "homura-compare",
     "burn": WORK / "burn" / "release" / "burn-compare",
 }
-DEFAULT_PYTHON = Path.home() / ".venvs" / "homura-bench-rocm" / "bin" / "python"
+DEFAULT_PYTHON = ROOT.parent / ".venv" / "bin" / "python"
 SUITES = ["inference", "training", "newshape", "gemm", "conv", "startup"]
 
 

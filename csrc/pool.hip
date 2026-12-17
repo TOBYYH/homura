@@ -20,11 +20,13 @@ using hmr::guarded;
 namespace hmr {
 namespace {
 
-// Pool2d::window: the input positions [first, end) (every `dilation`) of output position `o`.
-__device__ inline void pool_window(int64_t o, int64_t kernel, int64_t stride, int64_t padding,
-                                   int64_t dilation, int64_t n, int64_t &first, int64_t &end) {
-    int64_t start = o * stride - padding;
-    int64_t e = start + (kernel - 1) * dilation + 1;
+// Pool2d::window: the input positions [first, end) (every `dilation`) of output position `o`,
+// in the coordinate type I.
+template <class I>
+__device__ inline void pool_window(I o, I kernel, I stride, I padding, I dilation, I n, I &first,
+                                   I &end) {
+    I start = o * stride - padding;
+    I e = start + (kernel - 1) * dilation + 1;
     if (e > n) e = n;
     first = start < 0 ? start + (-start + dilation - 1) / dilation * dilation : start;
     end = e > first ? e : first;
@@ -74,42 +76,6 @@ struct MaxOf<DT, kInt> {
     __device__ static T lowest() { return std::numeric_limits<T>::min(); }
     __device__ static bool replaces(T v, T best) { return v > best; }
 };
-
-// Over the elements of out (operand 0), whose last two dimensions are the output's height and
-// width; operand 1 is the indices, operand 2 walks the input's planes.
-template <int DT>
-__global__ void max_pool_kernel(Operands<3> ops, int64_t n, Geometry g, int64_t height,
-                                int64_t width, int64_t sh, int64_t sw) {
-    using T = typename Elem<DT>::T;
-    using M = MaxOf<DT>;
-    const hmr_tensor_desc &od = ops.d[0];
-    int64_t out_w = od.sizes[od.ndim - 1], out_h = od.sizes[od.ndim - 2];
-    T *out = static_cast<T *>(od.data);
-    int64_t *indices = static_cast<int64_t *>(ops.d[1].data);
-    const T *x = static_cast<const T *>(ops.d[2].data);
-    for (int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; e < n;
-         e += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t o[3];
-        offsets_n(ops, e, o);
-        int64_t c = e % out_w, r = (e / out_w) % out_h;
-        int64_t h0, h1, w0, w1;
-        pool_window(r, g.kernel[0], g.stride[0], g.padding[0], g.dilation[0], height, h0, h1);
-        pool_window(c, g.kernel[1], g.stride[1], g.padding[1], g.dilation[1], width, w0, w1);
-        T best = M::lowest();
-        int64_t index = h0 * width + w0;
-        for (int64_t ih = h0; ih < h1; ih += g.dilation[0]) {
-            for (int64_t iw = w0; iw < w1; iw += g.dilation[1]) {
-                T v = x[o[2] + ih * sh + iw * sw];
-                if (M::replaces(v, best)) {
-                    best = v;
-                    index = ih * width + iw;
-                }
-            }
-        }
-        out[o[0]] = best;
-        indices[o[1]] = index;
-    }
-}
 
 constexpr uint64_t kNoPosition = ~uint64_t{0};
 
@@ -385,6 +351,55 @@ __global__ void max_pool_gather_kernel(Operands<2> planes, typename Elem<DT>::T 
     }
 }
 
+// max_pool2d into the contiguous `out` and `indices` (count planes of out_h x out_w), on the
+// tiles of the kernels over planes x rows x columns: operand 0 of `planes` walks the input's
+// planes (strides sh and sw within a plane). Each output scans its window (Pool2d::window) in
+// row-major order, and a value replaces the candidate if greater or NaN, as the CPU's; the
+// index is its position in the plane. The coordinates come from the thread's position, without
+// divisions per element (M5 step 1: the former kernel over all elements spent most of its time
+// on 64-bit divisions and offsets).
+template <int DT, class I>
+__global__ void __launch_bounds__(kTileW *kTileH)
+    max_pool_tile_kernel(Operands<1> planes, typename Elem<DT>::T *out, int64_t *indices,
+                         int64_t count, GeometryOf<I> g, I height, I width, I out_h, I out_w,
+                         I sh, I sw) {
+    using T = typename Elem<DT>::T;
+    using M = MaxOf<DT>;
+    const int64_t per_plane = static_cast<int64_t>(out_h) * out_w;
+    for (int64_t p = blockIdx.z; p < count; p += gridDim.z) {
+        int64_t o[1];
+        offsets_n(planes, p, o);
+        const T *x = static_cast<const T *>(planes.d[0].data) + o[0];
+        T *plane = out + p * per_plane;
+        int64_t *plane_indices = indices + p * per_plane;
+        for (I r = static_cast<I>(blockIdx.y) * kTileH + static_cast<I>(threadIdx.y); r < out_h;
+             r += static_cast<I>(gridDim.y) * kTileH) {
+            I h0, h1;
+            pool_window(r, g.kernel[0], g.stride[0], g.padding[0], g.dilation[0], height, h0, h1);
+            for (I c = static_cast<I>(blockIdx.x) * kTileW + static_cast<I>(threadIdx.x);
+                 c < out_w; c += static_cast<I>(gridDim.x) * kTileW) {
+                I w0, w1;
+                pool_window(c, g.kernel[1], g.stride[1], g.padding[1], g.dilation[1], width, w0,
+                            w1);
+                T best = M::lowest();
+                I index = h0 * width + w0;
+                for (I ih = h0; ih < h1; ih += g.dilation[0]) {
+                    for (I iw = w0; iw < w1; iw += g.dilation[1]) {
+                        T v = x[ih * sh + iw * sw];
+                        if (M::replaces(v, best)) {
+                            best = v;
+                            index = ih * width + iw;
+                        }
+                    }
+                }
+                I at = r * out_w + c;
+                plane[at] = best;
+                plane_indices[at] = index;
+            }
+        }
+    }
+}
+
 // Over the elements of out (operand 0); operand 1 walks the input's planes.
 template <int DT>
 __global__ void adaptive_avg_kernel(Operands<2> ops, int64_t n, int64_t height, int64_t width,
@@ -502,6 +517,16 @@ hmr_tensor_desc planes_walk(const hmr_tensor_desc &sizes, const hmr_tensor_desc 
     return w;
 }
 
+// Whether element e of `d` is at d.offset + e (row-major strides; size-1 dimensions may have any).
+bool contiguous(const hmr_tensor_desc &d) {
+    int64_t expected = 1;
+    for (int k = d.ndim - 1; k >= 0; --k) {
+        if (d.sizes[k] != 1 && d.strides[k] != expected) return false;
+        expected *= d.sizes[k];
+    }
+    return true;
+}
+
 bool same_planes(const hmr_tensor_desc &a, const hmr_tensor_desc &b) {
     if (a.ndim != b.ndim || a.ndim < 2) return false;
     for (int k = 0; k < a.ndim - 2; ++k) {
@@ -523,21 +548,48 @@ hmr_status hmr_max_pool2d(hmr_context_t ctx, const hmr_tensor_desc *out,
         int64_t n = 0, nx = 0;
         if (hmr_status s = hmr::check_operands(oi, n)) return s;
         if (hmr_status s = hmr::check_desc(*input, nx)) return s;
+        // The results are new tensors: contiguous.
         if (!hmr::same_planes(*out, *input) || indices->dtype != HMR_I64 ||
-            out->dtype != input->dtype) {
+            out->dtype != input->dtype || !hmr::contiguous(*out) || !hmr::contiguous(*indices)) {
             return hmr::fail(HMR_INVALID, "invalid max_pool2d");
         }
         hmr::Geometry g;
         if (hmr_status s = hmr::read_geometry(geometry, g)) return s;
-        if (n == 0) return HMR_OK;
         int nd = input->ndim;
-        hmr::Operands<3> ops{{*out, *indices, hmr::planes_walk(*out, *input)}};
+        int64_t in[2] = {input->sizes[nd - 2], input->sizes[nd - 1]};
+        int64_t outs[2] = {out->sizes[nd - 2], out->sizes[nd - 1]};
+        if (!hmr::fits_in(INT64_MAX / 2, g, in, outs) ||
+            hmr::plane_span(*input) > INT64_MAX / 2) {
+            return hmr::fail(HMR_INVALID, "max_pool2d geometry too large");
+        }
+        if (n == 0) return HMR_OK;
+        // int32_t coordinates where every coordinate and offset inside a plane fits half their
+        // range (the tile loops step past the end), as the backward's gather.
+        bool narrow = !hmr::wide_pool && hmr::fits_in(INT32_MAX / 2, g, in, outs) &&
+                      hmr::plane_span(*input) <= INT32_MAX / 2;
+        hmr::Operands<1> planes{{hmr::plane_desc(*out, *input)}};
+        int64_t count = n / (outs[0] * outs[1]);
         return hmr::launch_on(ctx, "max_pool2d", [&](hipStream_t s) {
             auto body = [&](auto t) {
                 constexpr int DT = decltype(t)::v;
-                hmr::launch(hmr::max_pool_kernel<DT>, hmr::blocks_for(n), dim3(hmr::kThreads), 0,
-                            s, ops, n, g, input->sizes[nd - 2], input->sizes[nd - 1],
-                            input->strides[nd - 2], input->strides[nd - 1]);
+                using T = typename hmr::Elem<DT>::T;
+                auto tile = [&](auto i) {
+                    using I = decltype(i);
+                    hmr::launch(hmr::max_pool_tile_kernel<DT, I>,
+                                hmr::tile_blocks(count, outs[0], outs[1]),
+                                dim3(hmr::kTileW, hmr::kTileH), 0, s, planes,
+                                static_cast<T *>(out->data) + out->offset,
+                                static_cast<int64_t *>(indices->data) + indices->offset, count,
+                                hmr::geometry_of<I>(g), static_cast<I>(in[0]),
+                                static_cast<I>(in[1]), static_cast<I>(outs[0]),
+                                static_cast<I>(outs[1]), static_cast<I>(input->strides[nd - 2]),
+                                static_cast<I>(input->strides[nd - 1]));
+                };
+                if (narrow) {
+                    tile(int32_t{});
+                } else {
+                    tile(int64_t{});
+                }
                 return true;
             };
             return hmr::select(out->dtype, hmr::FloatDtypes{}, body) ||

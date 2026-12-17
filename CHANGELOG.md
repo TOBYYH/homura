@@ -12,6 +12,35 @@ All notable changes to this project are documented in this file. The format is b
   runtime, automatic differentiation, neural networks, optimizers, checkpoint I/O and
   pretrained models, with instructions for building the Rustdoc reference.
 
+### Changed
+
+- **Numeric contract (ROCm):** GPU reductions of F32, F16 and BF16 tensors accumulate in `f32`
+  instead of `f64`, like PyTorch: `sum`, `mean`, `prod`, `var`, `std`, `logsumexp`,
+  `softmax` / `log_softmax` (now with `expf` / `logf`), `nll_loss` / `cross_entropy`, and the
+  batch-norm statistics and gradient sums. F64 tensors still accumulate in `f64`, and the CPU
+  backend is unchanged. Results stay deterministic (fixed reduction plans) but may differ from
+  0.5.x in the last bits, and intermediate sums, products and squared deviations beyond the
+  `f32` range now overflow to infinity (the F32 mean of `[3e38, 3e38]` is `inf`); the fused
+  batch-norm kernels still match the composite form bit for bit.
+- **Numeric contract (ROCm):** the fused SGD, Adam and AdamW steps compute each element in `f32`
+  (`f64` for F64) and round every written value (parameter, moments, momentum buffer) to the
+  dtype once, like PyTorch's `fused=True`. F32 and F64 results keep their bits; F16 and BF16
+  parameters and states are now exactly the F32 step rounded once, instead of being rounded
+  after each operation.
+- On ROCm, the optimizer steps load and store 16 bytes per lane when the parameter, gradient
+  and state buffers share their alignment.
+- On ROCm, `max_pool2d` uses a tiled kernel with 32-bit index arithmetic when the geometry
+  allows (64-bit otherwise), instead of per-element 64-bit division: about 1.8x faster on the
+  first pooling layer of ResNet-50.
+- The first gradient that reaches a leaf is stored without a copy when nothing else can see
+  it (no grad mode, sole owner of a dense buffer), like PyTorch's `AccumulateGrad`. Retained
+  gradients of non-leaf tensors are still copied.
+- The weight gradient of a matrix product whose second factor is a transposed (column-major)
+  matrix, such as a linear layer's weight, is computed as `(gᵀ @ x)ᵀ`, so it arrives in the
+  weight's own layout and is stored without a transposition. On ROCm the kernel chosen for the
+  transposed product may order the sums differently, so these gradients can differ from 0.5.x
+  in the last bits.
+
 ## [0.5.1] - 2026-12-05
 
 ### Added

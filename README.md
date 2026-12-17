@@ -93,11 +93,13 @@ Implemented so far:
   device memory from a caching allocator (`memory_stats`, `reset_peak_memory_stats`,
   `empty_cache`, which the CPU reports too). Tensors move to and from a ROCm GPU with `to`
   (`try_to` reports running out of memory), are created, copied, filled, converted between
-  dtypes (with exactly the CPU's results) and read back there. Elementwise operations, the
-  optimizers' steps and random sampling run on the GPU with the CPU's results (bit for bit, apart
-  from the last place of transcendental functions), and so do reductions and softmax
-  (accumulated in f64 like the CPU's, in another order, with the GPU's exp and log in softmax),
-  and indexing, embedding, `nll_loss` and pooling (bit for bit, positions checked on the GPU).
+  dtypes (with exactly the CPU's results) and read back there. Elementwise operations and random
+  sampling run on the GPU with the CPU's results (bit for bit, apart from the last place of
+  transcendental functions), and so do indexing, embedding and pooling (bit for bit, positions
+  checked on the GPU). Reductions, softmax and `nll_loss` run there too, accumulated in f32
+  (f64 for `F64`) like PyTorch's GPU kernels where the CPU accumulates in f64, and the
+  optimizers' steps round each tensor they write once, like PyTorch's fused steps (`F32` and
+  `F64` keep the CPU's bits).
   Matrix products run there with homura's own kernels, WMMA instructions for `F16` and `BF16`
   (integers bit for bit, floats accumulated in f32, or f64 for `F64`), and so do 2-D
   convolutions and their gradients of every order, recorded as PyTorch's

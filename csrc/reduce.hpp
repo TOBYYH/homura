@@ -33,12 +33,14 @@
 //   void put(int64_t o, Acc a, int64_t count) const;   count = nred
 // Integer sums and products wrap, and max / min / the arg reductions carry the element's index,
 // so these results don't depend on the order of the combinations at all; floating point sums and
-// products are accumulated in f64, and only those depend on the plan.
+// products are accumulated in their computation type (Comp<DT>::C: f32 for F16, BF16 and F32,
+// f64 for F64; decision D34), and only those depend on the plan.
 #pragma once
 
 #include <algorithm>
 #include <type_traits>
 
+#include "elem.hpp"
 #include "kernel.hpp"
 
 namespace hmr {
@@ -287,23 +289,39 @@ __device__ inline double widen(typename Elem<DT>::T x) {
     }
 }
 
-// The value an element compares by: f64 for floats (exact), the element itself otherwise.
+// The value an element compares by: its computation type for floats (exact), the element itself
+// otherwise.
 template <int DT>
 __device__ inline auto key(typename Elem<DT>::T x) {
     if constexpr (Elem<DT>::kind == kFloat) {
-        return widen<DT>(x);
+        return up<DT>(x);
     } else {
         return x;
     }
 }
 
-// Sum (or product) in f64 of float elements, as the CPU's fold.
+// The mean of a float fold's sum `a` of `count` elements, divided in the accumulator's type.
+template <class A>
+__device__ inline A mean_of_sum(A a, int64_t count) {
+    return a / static_cast<A>(count);
+}
+
+// The accumulator's exp, log and square root: the correctly rounded-to-within-1-ulp library
+// functions of its precision (expf and logf for f32, never the fast approximations).
+__device__ inline float acc_exp(float x) { return expf(x); }
+__device__ inline double acc_exp(double x) { return exp(x); }
+__device__ inline float acc_log(float x) { return logf(x); }
+__device__ inline double acc_log(double x) { return log(x); }
+__device__ inline float acc_sqrt(float x) { return sqrtf(x); }
+__device__ inline double acc_sqrt(double x) { return sqrt(x); }
+
+// Sum (or product) of float elements in their computation type (D34; the CPU folds in f64).
 template <int DT, bool PROD>
 struct FloatFold {
     using T = typename Elem<DT>::T;
-    using Acc = double;
-    __device__ Acc init() const { return PROD ? 1.0 : 0.0; }
-    __device__ Acc load(T x, int64_t, int64_t) const { return widen<DT>(x); }
+    using Acc = typename Comp<DT>::C;
+    __device__ Acc init() const { return PROD ? Acc(1) : Acc(0); }
+    __device__ Acc load(T x, int64_t, int64_t) const { return up<DT>(x); }
     __device__ Acc combine(Acc a, Acc b) const { return PROD ? a * b : a + b; }
 };
 
@@ -351,7 +369,7 @@ struct Extreme {
     using Acc = Best<DT>;
     __device__ static bool is_nan(T x) {
         if constexpr (Elem<DT>::kind == kFloat) {
-            double k = widen<DT>(x);
+            auto k = up<DT>(x);
             return k != k;
         } else {
             return false;
@@ -371,26 +389,25 @@ struct Extreme {
     }
 };
 
-// The mean of each output in f64 (its sum divided by the count), into `means`: the first pass
-// of var.
+// The mean of each output in the accumulator's type (its sum divided by the count), into
+// `means`: the first pass of var.
+template <class A>
 struct MeanSink {
-    double *means;
-    __device__ void put(int64_t o, double a, int64_t count) const {
-        means[o] = a / static_cast<double>(count);
-    }
+    A *means;
+    __device__ void put(int64_t o, A a, int64_t count) const { means[o] = mean_of_sum(a, count); }
 };
 
 // The squared deviations of the elements from the mean of their output, `means[o]`, or `mean`
-// when `means` is null: (x - mean)^2 in f64, as the CPU computes them.
+// when `means` is null: (x - mean)^2 in the computation type.
 template <int DT>
 struct SquaredDeviations {
     using T = typename Elem<DT>::T;
-    using Acc = double;
-    const double *means;
-    double mean;
-    __device__ Acc init() const { return 0.0; }
+    using Acc = typename Comp<DT>::C;
+    const Acc *means;
+    Acc mean;
+    __device__ Acc init() const { return Acc(0); }
     __device__ Acc load(T x, int64_t o, int64_t) const {
-        double d = widen<DT>(x) - (means != nullptr ? means[o] : mean);
+        Acc d = up<DT>(x) - (means != nullptr ? means[o] : mean);
         return d * d;
     }
     __device__ Acc combine(Acc a, Acc b) const { return a + b; }
@@ -407,24 +424,27 @@ __global__ void __launch_bounds__(kThreads) deviations_kernel(ReduceArgs a, Sink
     const ReducePlan &p = a.plan;
     int lane = threadIdx.x % G;
     int slot = threadIdx.x / G;
+    using Acc = typename Comp<DT>::C;
     FloatFold<DT, false> fold;
     for (int64_t tile = blockIdx.x; tile * P < p.nout; tile += gridDim.x) {
         int64_t o = tile * P + slot;
         bool valid = o < p.nout;
         int64_t base = valid ? kept_offset(a.kept, o) : 0;
-        double sum = valid ? fold_range<G>(fold, a, o, base, 0, p.nred, lane) : fold.init();
+        Acc sum = valid ? fold_range<G>(fold, a, o, base, 0, p.nred, lane) : fold.init();
         sum = group_combine<G>(fold, sum);
-        SquaredDeviations<DT> dev{nullptr, sum / static_cast<double>(p.nred)};
-        double sq = valid ? fold_range<G>(dev, a, o, base, 0, p.nred, lane) : dev.init();
+        SquaredDeviations<DT> dev{nullptr, mean_of_sum(sum, p.nred)};
+        Acc sq = valid ? fold_range<G>(dev, a, o, base, 0, p.nred, lane) : dev.init();
         sq = group_combine<G>(dev, sq);
         if (lane == 0 && valid) sink.put(o, sq, p.nred);
     }
 }
 
-// The sum of squared deviations of each output from its mean (var), into `sink`: one kernel without chunks, else the means into `means` (nout
-// doubles of device memory) and then the deviations, as two reductions.
+// The sum of squared deviations of each output from its mean (var), into `sink`: one kernel
+// without chunks, else the means into `means` (nout values of the computation type in device
+// memory) and then the deviations, as two reductions.
 template <int DT, class Sink>
-void launch_deviations(const ReduceArgs &a, const Sink &sink, double *means, hipStream_t s) {
+void launch_deviations(const ReduceArgs &a, const Sink &sink, typename Comp<DT>::C *means,
+                       hipStream_t s) {
     const ReducePlan &p = a.plan;
     if (p.nout == 0) return;
     if (p.splits == 1) {
@@ -433,8 +453,8 @@ void launch_deviations(const ReduceArgs &a, const Sink &sink, double *means, hip
             launch(deviations_kernel<G, DT, Sink>, plan_grid(p, G), dim3(kThreads), 0, s, a, sink);
         });
     } else {
-        launch_reduce(a, FloatFold<DT, false>{}, MeanSink{means}, s);
-        launch_reduce(a, SquaredDeviations<DT>{means, 0.0}, sink, s);
+        launch_reduce(a, FloatFold<DT, false>{}, MeanSink<typename Comp<DT>::C>{means}, s);
+        launch_reduce(a, SquaredDeviations<DT>{means, 0}, sink, s);
     }
 }
 

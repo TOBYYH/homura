@@ -1,6 +1,8 @@
 //! Accumulating gradients into leaves, and storing those of non-leaves that called
 //! `retain_grad`.
 
+use std::sync::Arc;
+
 use super::is_grad_enabled;
 use super::meta::{self, AutogradMeta};
 use super::node::{ApplyContext, InputMeta, Node, NodeBuilder, NodeRef, WeakNodeRef};
@@ -91,9 +93,10 @@ impl Node for AccumulateGrad {
                 );
             }
             let new = match old {
-                // Never store the incoming gradient itself: it may be an expanded view, which
-                // can't be updated in place, or a tensor that the caller still holds.
-                None => grad.deep_clone(),
+                // Store the incoming gradient's memory itself only when nothing else can see it
+                // (see `take_over`); otherwise a copy: it may be an expanded view, which can't
+                // be updated in place, or a tensor that the caller still holds.
+                None => take_over(&grad).unwrap_or_else(|| grad.deep_clone()),
                 // With `create_graph`, keep the result connected to the higher-order graph.
                 Some(old) if is_grad_enabled() => old.add(&grad),
                 Some(old) => {
@@ -105,6 +108,49 @@ impl Node for AccumulateGrad {
         });
         vec![]
     }
+}
+
+/// The first gradient of a leaf as its `.grad` without a copy, when no one else can see or
+/// change that memory: a new tensor (not a view, without autograd state) over `grad`'s storage,
+/// as PyTorch's `AccumulateGrad` steals the incoming gradient. It does so only when
+/// - no graph is recorded: with `create_graph` the `.grad` stays a copy connected to the graph;
+/// - `grad` is the only handle to its tensor (a gradient that the caller of `backward` passed
+///   and still holds, or that `autograd::grad` captures or a hook kept, has another one) and has
+///   no autograd state;
+/// - no other tensor shares its storage: none but `grad`, and its root base if `grad` is a view
+///   whose base only `grad` holds (the base dies with `grad`);
+/// - it is contiguous and covers its whole storage, the layout of the copy, so that `.grad` has
+///   the same layout and values either way and an optimizer can update it in place.
+///
+/// The gradients of retained non-leaves are always copied (`store_retained`): the engine passes
+/// the same gradient on to the node's own backward formula afterwards.
+fn take_over(grad: &Tensor) -> Option<Tensor> {
+    if is_grad_enabled() || !grad.is_sole_handle() || grad.autograd_meta().is_some() {
+        return None;
+    }
+    // Handles of the storage besides `grad`'s own data and the snapshot below.
+    let base_handles = match grad.view_info() {
+        None => 0,
+        Some(v) if v.base.is_sole_handle() => 1,
+        Some(_) => return None,
+    };
+    let data = grad.data();
+    let dense = data.layout.is_contiguous()
+        && data.layout.offset == 0
+        && data.layout.num_elements() * data.dtype.size_in_bytes() == data.storage.nbytes();
+    let unshared = Arc::strong_count(&data.storage) == 2 + base_handles;
+    if !(dense && unshared) {
+        return None;
+    }
+    #[cfg(test)]
+    TAKEN_OVER.set(TAKEN_OVER.get() + 1);
+    Some(Tensor::from_data(data))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many gradients `take_over` stored without a copy on this thread.
+    pub(crate) static TAKEN_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Stores `grad`, the gradient that a backward pass computed for the non-leaf `t`, which called

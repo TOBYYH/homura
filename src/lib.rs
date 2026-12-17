@@ -49,9 +49,14 @@
 //!
 //! A GPU computes what homura's CPU backend computes, not what PyTorch's CUDA backend does:
 //!
-//! - Sums, means, products, variances, softmax and the statistics of batch normalization
-//!   accumulate in `F64` for every float dtype, as on the CPU, in another order, so their
-//!   results can differ from the CPU's in the last bits.
+//! - Sums, means, products, variances, softmax and log-softmax, and the statistics of batch
+//!   normalization accumulate in the computation type, `F32` for `F16`, `BF16` and `F32` and
+//!   `F64` for `F64`, as PyTorch's CUDA backend does (the CPU accumulates every float dtype in
+//!   `F64`), and softmax uses the device's `expf` and `logf` for them. Their results differ from
+//!   the CPU's by the rounding of that accumulation, which grows with the number of elements
+//!   reduced, and an intermediate sum, product or squared deviation beyond the range of `F32`
+//!   becomes infinite where the CPU's stays finite (the `F32` mean of `[3e38, 3e38]` is
+//!   infinite); the order of the operations is fixed by the shapes and layouts.
 //! - `index_add`, `scatter_add`, `index_put` with `accumulate` and the gradients of indexing
 //!   and `embedding` add repeated positions in the CPU's order, so their results don't depend
 //!   on timing (PyTorch's CUDA kernels use atomics).
@@ -62,10 +67,13 @@
 //! - Transcendental functions (`exp`, `log`, `sin`, `tanh`, `erf` and the operations built
 //!   from them, such as `gelu`, `silu` and the normal distribution) use the device's math
 //!   library and may differ from the CPU's in the last place.
-//! - Data movement, casts, comparisons, arithmetic, indexing, pooling and the optimizers'
-//!   steps give the CPU's bits, and so do random numbers, which come from the same generator
-//!   ([`manual_seed`]), so that a GPU draws the CPU's uniform numbers, dropout masks and
-//!   integers.
+//! - The optimizers' steps compute each element in the computation type and round each tensor
+//!   they write once, as PyTorch's fused steps (`fused=True`) do: `F32` and `F64` parameters
+//!   get the CPU's bits, `F16` and `BF16` ones the results of the `F32` step on their widened
+//!   values, rounded to the dtype, where the CPU rounds after every operation.
+//! - Data movement, casts, comparisons, arithmetic, indexing and pooling give the CPU's bits,
+//!   and so do random numbers, which come from the same generator ([`manual_seed`]), so that a
+//!   GPU draws the CPU's uniform numbers, dropout masks and integers.
 //! - Kernels are chosen by fixed rules from the shapes, dtypes and layouts, never by timing.
 //!   With the same build, inputs and seed on the same GPU architecture, matrix products,
 //!   convolutions and batch normalization give the same bits in every run and process.

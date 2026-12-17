@@ -1555,7 +1555,8 @@ fn max_pool2d_check_kernel_in_dispatch_window() {
 /// The backward of max_pool2d takes the gather path for the indices of the forward pass, and the
 /// sort path for indices inside the plane but outside their windows, which only
 /// internal callers can give; forced on the same input, both paths give the CPU's bits (step
-/// 4c). The check and the gather are run with both their coordinate types.
+/// 4c). The check and the gather, and the forward tile kernel, are run with both their
+/// coordinate types.
 #[test]
 fn max_pool2d_backward_chooses_its_path() {
     for wide in [false, true] {
@@ -1596,6 +1597,14 @@ fn pool_paths() {
             let x = crate::randint_with(0, 3, [2, 3, 11, 13], gpu).to(dtype);
             let g = pool_geometry(&x, kernel, stride, padding, dilation);
             let (y, indices) = crate::ops::max_pool2d_with_indices(&x, g);
+            // The forward tile kernel, with this coordinate type, picks the CPU's maxima.
+            let (y_cpu, indices_cpu) = crate::ops::max_pool2d_with_indices(&x.to(Device::Cpu), g);
+            assert_eq!(bits(&y), bits(&y_cpu), "{what}: forward");
+            assert_eq!(
+                indices.to(Device::Cpu).to_vec::<i64>(),
+                indices_cpu.to_vec::<i64>(),
+                "{what}: forward indices"
+            );
             let grad = crate::randn_with(y.shape(), gpu).to(dtype);
             let cpu = crate::ops::max_pool2d_backward(
                 &grad.to(Device::Cpu),
@@ -4957,4 +4966,59 @@ fn module_try_to_returns_a_real_refusal_of_the_driver() {
     // The device still works: the small parameter alone moves.
     vec![small.clone()].try_to(gpu).unwrap();
     assert_eq!(small.to_vec::<f32>(), [1.0, 2.0]);
+}
+
+/// Linear weight gradients on the GPU arrive in the weight's layout and are taken over by the
+/// leaf's accumulator without a copy, on the `addmm` path (2-D input with a bias) and the folded
+/// `matmul` path (3-D input without one), in F32 and F16 (R236). Small integers keep every sum
+/// exact, so the gradients equal `gᵀ @ x` computed on the CPU. M5 step 2's lazy queue must keep
+/// these counts: pending work that holds the gradient's storage would silently turn the
+/// takeover back into a copy.
+#[test]
+fn linear_weight_gradients_are_taken_over_on_the_gpu() {
+    use crate::autograd::TAKEN_OVER;
+    use crate::nn::functional as F;
+    use crate::{DType, Device, Tensor};
+    // Its allocations would move the statistics of the memory tests.
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    for dtype in [DType::F32, DType::F16] {
+        for (shape, bias) in [(&[10usize, 4][..], true), (&[2, 5, 4][..], false)] {
+            let what = format!("{dtype} {shape:?} bias {bias}");
+            let n: usize = shape.iter().product();
+            let xs: Vec<f32> = (0..n).map(|i| (i % 7) as f32 - 3.0).collect();
+            let x = Tensor::from_slice(&xs, shape).to(dtype);
+            let ws: Vec<f32> = (0..12).map(|i| (i % 5) as f32 - 2.0).collect();
+            let w = Tensor::from_slice(&ws, [3, 4]).to(dtype).to(gpu);
+            w.requires_grad_(true);
+            let b = bias.then(|| {
+                let b = Tensor::from_slice(&[0.5f32, -1.0, 2.0], [3])
+                    .to(dtype)
+                    .to(gpu);
+                b.requires_grad_(true);
+                b
+            });
+            let before = TAKEN_OVER.get();
+            let y = F::linear(&x.to(gpu), &w, b.as_ref());
+            y.mul(&y).sum().backward();
+            assert_eq!(TAKEN_OVER.get() - before, 1 + usize::from(bias), "{what}");
+            let gw = w.grad().expect("a .grad");
+            assert!(gw.is_contiguous() && gw.view_info().is_none(), "{what}");
+            let g = y
+                .detach()
+                .to(Device::Cpu)
+                .to(DType::F32)
+                .mul(2.0)
+                .flatten(0, -2);
+            let expected = g
+                .transpose(0, 1)
+                .matmul(&x.to(DType::F32).flatten(0, -2))
+                .to(dtype);
+            assert_eq!(
+                gw.to(Device::Cpu).to(DType::F32).to_vec::<f32>(),
+                expected.to(DType::F32).to_vec::<f32>(),
+                "{what}"
+            );
+        }
+    }
 }

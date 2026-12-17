@@ -5,7 +5,8 @@
 // dtypes, one rounding per operation and no contraction into fused multiply-adds
 // (-ffp-contract=off), and the sums use the plans of csrc/reduce.hpp on the layouts the
 // composite implementation reduces, so the results have its bits on the same GPU (review/M4.md,
-// step 7, decision 7-2); they differ from the CPU's only in the order of the f64 additions.
+// step 7, decision 7-2). The sums accumulate in opmath (f32, or f64 for F64 inputs; decision
+// D34) where the CPU accumulates in f64, so the results differ from the CPU's within rounding.
 //
 // Training: one reduction for the mean of each channel and one for the sum of the squared
 // deviations from it (a single kernel when the plan has no chunks), whose sink computes the
@@ -95,46 +96,38 @@ __device__ inline int64_t logical_offset(const hmr_tensor_desc &d, int64_t o) {
     return off;
 }
 
-// The sum of a channel's inputs in opmath, as `mean_dim` sums the opmath copy of the input.
+// The sum of a channel's inputs in opmath, as `mean_dim` sums the opmath copy of the input
+// (reduce.hpp's FloatFold of the opmath dtype, whose accumulator is opmath).
 template <int DT>
 struct InputFold {
     using T = Val<DT>;
-    using Acc = double;
-    __device__ Acc init() const { return 0.0; }
-    __device__ Acc load(T x, int64_t, int64_t) const {
-        return static_cast<double>(load_op<DT>(x));
-    }
+    using Acc = Val<kOpmath<DT>>;
+    __device__ Acc init() const { return Acc(0); }
+    __device__ Acc load(T x, int64_t, int64_t) const { return load_op<DT>(x); }
     __device__ Acc combine(Acc a, Acc b) const { return a + b; }
 };
-
-// `mean_dim`'s result: the f64 sum divided by the count, rounded to opmath.
-template <int DT>
-__device__ inline Val<kOpmath<DT>> mean_of(double sum, int64_t count) {
-    return from_f64<kOpmath<DT>>(sum / static_cast<double>(count));
-}
 
 template <int DT>
 struct MeanInto {
     Val<kOpmath<DT>> *means;
-    __device__ void put(int64_t o, double a, int64_t count) const {
-        means[o] = mean_of<DT>(a, count);
+    __device__ void put(int64_t o, Val<kOpmath<DT>> a, int64_t count) const {
+        means[o] = mean_of_sum(a, count);
     }
 };
 
 // The squared deviations as the composite implementation computes them: x - mean and its square
-// in opmath (the mean is opmath's), then summed in f64.
+// in opmath (the mean is opmath's), then summed in opmath.
 template <int DT>
 struct Deviations {
     using T = Val<DT>;
     using O = Val<kOpmath<DT>>;
-    using Acc = double;
+    using Acc = O;
     const O *means;
     O mean;
-    __device__ Acc init() const { return 0.0; }
+    __device__ Acc init() const { return Acc(0); }
     __device__ Acc load(T x, int64_t o, int64_t) const {
         O d = load_op<DT>(x) - (means != nullptr ? means[o] : mean);
-        O sq = d * d;
-        return static_cast<double>(sq);
+        return d * d;
     }
     __device__ Acc combine(Acc a, Acc b) const { return a + b; }
 };
@@ -158,9 +151,8 @@ struct Finish {
     double momentum;
     bool update;
 
-    __device__ void finish(int64_t o, O mean, double sq, int64_t count) const {
+    __device__ void finish(int64_t o, O mean, O var_sum, int64_t count) const {
         constexpr int A = kAcc<DT>;
-        O var_sum = from_f64<OP>(sq);
         // invstd = 1 / sqrt(var_sum / n + eps), divided in opmath, the rest in A.
         O var = var_sum / scalar<OP>(static_cast<double>(count));
         Val<A> v = convert<A, OP>(var) + scalar<A>(eps);
@@ -212,7 +204,7 @@ template <int DT, int PD>
 struct FinishSink {
     Finish<DT, PD> f;
     const Val<kOpmath<DT>> *means;
-    __device__ void put(int64_t o, double sq, int64_t count) const {
+    __device__ void put(int64_t o, Val<kOpmath<DT>> sq, int64_t count) const {
         f.finish(o, means[o], sq, count);
     }
 };
@@ -227,15 +219,16 @@ __global__ void __launch_bounds__(kThreads) stats_kernel(ReduceArgs a, Finish<DT
     const ReducePlan &p = a.plan;
     int lane = threadIdx.x % G;
     int slot = threadIdx.x / G;
+    using O = Val<kOpmath<DT>>;
     InputFold<DT> fold;
     for (int64_t tile = blockIdx.x; tile * P < p.nout; tile += gridDim.x) {
         int64_t o = tile * P + slot;
         bool valid = o < p.nout;
         int64_t base = valid ? kept_offset(a.kept, o) : 0;
-        double sum = valid ? fold_range<G>(fold, a, o, base, 0, p.nred, lane) : fold.init();
+        O sum = valid ? fold_range<G>(fold, a, o, base, 0, p.nred, lane) : fold.init();
         sum = group_combine<G>(fold, sum);
-        Deviations<DT> dev{nullptr, mean_of<DT>(sum, p.nred)};
-        double sq = valid ? fold_range<G>(dev, a, o, base, 0, p.nred, lane) : dev.init();
+        Deviations<DT> dev{nullptr, mean_of_sum(sum, p.nred)};
+        O sq = valid ? fold_range<G>(dev, a, o, base, 0, p.nred, lane) : dev.init();
         sq = group_combine<G>(dev, sq);
         if (lane == 0 && valid) f.finish(o, dev.mean, sq, p.nred);
     }
@@ -408,30 +401,29 @@ __global__ void __launch_bounds__(kThreads)
 // The two sums of the backward pass, sum = Σ g and dotp = Σ (x - mean) * g (each term in
 // opmath), over the source x and the contiguous gradient g (whose first element aligns with
 // x[x_offset]).
+// Both summed in opmath, each as its own FloatFold would.
+template <class O>
 struct SumPair {
-    double sum;
-    double dotp;
+    O sum;
+    O dotp;
 };
 
 template <int DT>
 struct GradSums {
     using T = Val<DT>;
     using O = Val<kOpmath<DT>>;
-    using Acc = SumPair;
+    using Acc = SumPair<O>;
     const T *x;
     const T *g;
     int64_t x_offset;
     const O *mean;
-    __device__ Acc init() const { return SumPair{0.0, 0.0}; }
+    __device__ Acc init() const { return Acc{O(0), O(0)}; }
     __device__ Acc load_at(int64_t at, int64_t o, int64_t) const {
         O go = load_op<DT>(g[at - x_offset]);
         O centered = load_op<DT>(x[at]) - mean[o];
-        O term = centered * go;
-        return SumPair{static_cast<double>(go), static_cast<double>(term)};
+        return Acc{go, centered * go};
     }
-    __device__ Acc combine(Acc a, Acc b) const {
-        return SumPair{a.sum + b.sum, a.dotp + b.dotp};
-    }
+    __device__ Acc combine(Acc a, Acc b) const { return Acc{a.sum + b.sum, a.dotp + b.dotp}; }
 };
 
 // The per-channel results of the backward sums: the parameters' gradients and, in training,
@@ -447,9 +439,9 @@ struct GradSink {
     O *grad_mean;
     P *grad_weight;
     P *grad_bias;
-    __device__ void put(int64_t o, SumPair a, int64_t count) const {
-        O sum = given_sum != nullptr ? given_sum[o] : from_f64<OP>(a.sum);
-        O dotp = from_f64<OP>(a.dotp);
+    __device__ void put(int64_t o, SumPair<O> a, int64_t count) const {
+        O sum = given_sum != nullptr ? given_sum[o] : a.sum;
+        O dotp = a.dotp;
         O inv = invstd[o];
         if (grad_bias != nullptr) grad_bias[o] = convert<PD, OP>(sum);
         if (grad_weight != nullptr) grad_weight[o] = convert<PD, OP>(dotp * inv);

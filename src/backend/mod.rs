@@ -203,6 +203,32 @@ pub(crate) fn copy(dst: &TensorData, src: &TensorData) {
     }
 }
 
+/// Writes `parts` one after another along `dim` into `out`, which has their shape except along
+/// `dim`, where it has their total. No part is empty.
+#[track_caller]
+pub(crate) fn concat(out: &TensorData, parts: &[&TensorData], dim: usize) {
+    match out.device() {
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => {
+            if let Err(f) = rocm_result(rocm::try_concat(out, parts, dim), out) {
+                f.raise()
+            }
+        }
+        _ => {
+            let mut start = 0;
+            for t in parts {
+                let n = t.layout.shape[dim];
+                // The part of the output along `dim` that `t` fills, as `narrow` would select it.
+                let mut dst = out.clone();
+                dst.layout.offset = dst.layout.offset_at(dim, start);
+                dst.layout.shape[dim] = n;
+                copy(&dst, t);
+                start += n;
+            }
+        }
+    }
+}
+
 /// [`copy`], returning the device's lack of memory instead of panicking for it.
 #[track_caller]
 pub(crate) fn try_copy(dst: &TensorData, src: &TensorData) -> Result<(), AllocError> {

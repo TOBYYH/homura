@@ -22,6 +22,16 @@ All notable changes to this project are documented in this file. The format is b
   0.5.x in the last bits, and intermediate sums, products and squared deviations beyond the
   `f32` range now overflow to infinity (the F32 mean of `[3e38, 3e38]` is `inf`); the fused
   batch-norm kernels still match the composite form bit for bit.
+- **Numeric contract (ROCm):** elementwise operations that a thread records one after another
+  on the same elements (arithmetic, comparisons, `where`, casts and `concat`) run as one
+  kernel, compiled at run time with hipRTC and cached on disk (the first run of a program
+  compiles its kernels, a fraction of a second each); `HOMURA_JIT=0` turns this off. F32, F64,
+  integer and Bool results keep their bits. F16 and BF16 values stay in `f32` inside such a
+  kernel and are rounded only where they are written to memory and where a cast reads them,
+  so results may differ from 0.5.x and from the CPU in the last bits. The grouping follows
+  from the program alone, so results stay the same in every run, provided no thread reads a
+  tensor whose computation another thread recorded and hasn't waited for, and
+  `Device::synchronize` isn't called while other threads record.
 - **Numeric contract (ROCm):** the fused SGD, Adam and AdamW steps compute each element in `f32`
   (`f64` for F64) and round every written value (parameter, moments, momentum buffer) to the
   dtype once, like PyTorch's `fused=True`. F32 and F64 results keep their bits; F16 and BF16

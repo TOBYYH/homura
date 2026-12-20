@@ -73,7 +73,20 @@
 //!   values, rounded to the dtype, where the CPU rounds after every operation.
 //! - Data movement, casts, comparisons, arithmetic, indexing and pooling give the CPU's bits,
 //!   and so do random numbers, which come from the same generator ([`manual_seed`]), so that a
-//!   GPU draws the CPU's uniform numbers, dropout masks and integers.
+//!   GPU draws the CPU's uniform numbers, dropout masks and integers. The exception is a chain
+//!   of `F16` or `BF16` elementwise operations fused into one kernel (next item).
+//! - Elementwise operations (arithmetic, comparisons, `where`, casts and `concat`) that one
+//!   thread records one after another on the same elements run as one kernel, compiled at run
+//!   time with hipRTC and cached on disk, so the first run of a program spends some time
+//!   compiling. Inside such a kernel `F16` and `BF16` values stay in `F32` and are rounded
+//!   only where they are written to memory and where a cast reads them; the CPU rounds after
+//!   every operation. `F32`, `F64`, integer and `Bool` results keep the CPU's bits. Which
+//!   operations share a kernel follows from the program alone (the operations, shapes, dtypes,
+//!   layouts and a per-thread limit of open chains), so the results are the same in every run
+//!   and process. With several threads this holds as long as no thread reads a tensor whose
+//!   computation another thread recorded and hasn't waited for, and [`Device::synchronize`]
+//!   isn't called while other threads record: both end another thread's chains at a moment
+//!   that depends on timing. The environment variable `HOMURA_JIT=0` turns fusion off.
 //! - Kernels are chosen by fixed rules from the shapes, dtypes and layouts, never by timing.
 //!   With the same build, inputs and seed on the same GPU architecture, matrix products,
 //!   convolutions and batch normalization give the same bits in every run and process.

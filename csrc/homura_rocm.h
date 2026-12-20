@@ -16,8 +16,10 @@
 #ifndef HOMURA_ROCM_H
 #define HOMURA_ROCM_H
 
+#ifndef __HIPCC_RTC__
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

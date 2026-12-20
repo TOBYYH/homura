@@ -11,12 +11,14 @@
 // crate's software conversions, which equal its hardware ones on every f32 input.
 #pragma once
 
+#ifndef __HIPCC_RTC__
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <type_traits>
 
 #include "homura_rocm.h"
+#endif
 
 namespace hmr {
 namespace {

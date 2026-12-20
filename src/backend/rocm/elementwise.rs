@@ -8,6 +8,7 @@
 //! and `flip` run as opaque nodes (`queue::run_opaque`).
 
 use super::copy::{MAX_DIMS, descs, descs_with_dims, device_index, merge_dims, scalar_bits};
+use super::fusion::PwInfo;
 use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
 use super::queue::{record_fusible, run_opaque};
 use super::{Failure, call, expect, ffi};
@@ -103,7 +104,13 @@ fn record_one_out(
     writes.push(BufferAccess::from_tensor(kernel, out));
     let mut outputs = InlineVec::new();
     outputs.push(OutputSlot::from_tensor(kernel, out));
-    record_fusible(device_index(out), op, reads, writes, outputs, &[])
+    // Triangles index by row and column, which a fused kernel doesn't do (§21.3).
+    let pw = if matches!(op, FusibleOp::Triangle { .. }) {
+        None
+    } else {
+        PwInfo::new(kernel, out, inputs)
+    };
+    record_fusible(device_index(out), op, reads, writes, outputs, pw, &[])
 }
 
 /// `out = op(src)`, as `cpu::unary`.

@@ -67,17 +67,7 @@ pub fn concat<T: Borrow<Tensor>>(tensors: &[T], dim: i64) -> Tensor {
     }
     let out = Tensor::uninit_on(shape, dtype, device);
     if device != Device::Meta {
-        let out_data = out.data();
-        let mut start = 0;
-        for t in parts {
-            let n = t.layout.shape[dim];
-            // The part of the output along `dim` that `t` fills, as `narrow` would select it.
-            let mut dst = out_data.clone();
-            dst.layout.offset = dst.layout.offset_at(dim, start);
-            dst.layout.shape[dim] = n;
-            backend::copy(&dst, t);
-            start += n;
-        }
+        backend::concat(&out.data(), &parts, dim);
     }
     let lengths = all
         .iter()

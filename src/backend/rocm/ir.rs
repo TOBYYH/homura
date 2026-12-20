@@ -12,6 +12,7 @@ use std::thread::ThreadId;
 use super::context::Context;
 use super::copy::{MAX_DIMS, buffer_arc};
 use super::ffi;
+use super::fusion::{Domain, Plan, PwInfo, PwLayout};
 use super::memory::{BufferId, DeviceBuffer};
 use crate::backend::Fused;
 use crate::ops::{BinaryOp, ReduceOp, UnaryOp};
@@ -261,6 +262,15 @@ impl CompactDesc {
     }
 }
 
+/// One part of a `concat` node submitted alone: the copy into the output's slice, or a device
+/// memcpy (`(to, from, bytes)`) when both are flat and of one dtype, as `copy` decides it.
+#[derive(Debug)]
+pub(crate) struct ConcatPart {
+    pub(crate) dst: CompactDesc,
+    pub(crate) src: CompactDesc,
+    pub(crate) memcpy: Option<(usize, usize, usize)>,
+}
+
 /// Fusible primitive operations (step 2 submits precompiled kernels; steps 3–5 fuse them).
 #[derive(Debug)]
 #[allow(dead_code)] // Semantic `op` tags are consumed by step 3's fused kernel codegen.
@@ -331,6 +341,12 @@ pub(crate) enum FusibleOp {
     CopyCast {
         dst: CompactDesc,
         src: CompactDesc,
+    },
+    /// `concat` of up to four parts (§21.5); alone, one copy per part as before. Boxed: the
+    /// parts are five times the size of any other variant, and every node is moved several
+    /// times on the recording path.
+    Concat {
+        parts: Box<InlineVec<ConcatPart, 4>>,
     },
     Reduce {
         op: ReduceOp,
@@ -409,12 +425,16 @@ pub(crate) enum NodePayload {
 /// One recorded node in a device queue's open/sealed group.
 #[derive(Debug)]
 pub(crate) struct IrNode {
-    #[allow(dead_code)] // Used by step 3's fusion planner and dump diagnostics.
     pub(crate) id: NodeId,
     pub(crate) payload: NodePayload,
     pub(crate) reads: InlineVec<BufferAccess, 4>,
     pub(crate) writes: InlineVec<BufferAccess, 2>,
     pub(crate) outputs: InlineVec<OutputSlot, 2>,
+    /// Logical layouts of a P1 elementwise node, `None` for every other node and with fusion
+    /// off (M5 step 3, §21.3): `reads[k]` is the access of input `k`, `writes[0]` of the output.
+    pub(crate) pw: Option<PwInfo>,
+    /// The part of its group's concat this node computes (absorbed with its group, §21.5).
+    pub(crate) place: Option<u8>,
 }
 
 impl IrNode {
@@ -439,6 +459,15 @@ pub(crate) enum GroupState {
     Compiling(u64),
 }
 
+/// What a group can hold (M5 step 3, §21.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GroupKind {
+    /// One node that no other node joins (reductions, opaque-like fusible nodes, fusion off).
+    Single,
+    /// P1 elementwise nodes over one domain, submitted as one fused kernel.
+    Pointwise(Domain),
+}
+
 /// A group of nodes recorded by one thread (`owner`). Groups of different threads never merge
 /// (R216).
 #[derive(Debug)]
@@ -446,7 +475,14 @@ pub(crate) struct Group {
     pub(crate) id: GroupId,
     pub(crate) owner: ThreadId,
     pub(crate) state: GroupState,
+    pub(crate) kind: GroupKind,
     pub(crate) nodes: Vec<IrNode>,
+    /// The group's external inputs (pointwise groups; §21.3 rule 6): distinct `(layout, concat
+    /// part reading it)` pairs that no earlier node of the same part wrote, keyed as the plan
+    /// keys its input slots, so a plan never has more of them than its group (R244).
+    pub(crate) ext: Vec<(PwLayout, Option<u8>)>,
+    /// The submission plan, made when the group is sealed for submission (§21.4).
+    pub(crate) plan: Option<Plan>,
     /// Union of read byte ranges of nodes in this group (no `Arc` clones; `IrNode` owns buffers).
     pub(crate) reads: Vec<AccessRange>,
     /// Union of write byte ranges of nodes in this group (no `Arc` clones; `IrNode` owns buffers).
@@ -454,12 +490,16 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    pub(crate) fn new(id: GroupId, owner: ThreadId, first: IrNode) -> Self {
+    #[inline(always)]
+    pub(crate) fn new(id: GroupId, owner: ThreadId, kind: GroupKind, first: IrNode) -> Self {
         let mut g = Group {
             id,
             owner,
             state: GroupState::Open,
+            kind,
             nodes: Vec::with_capacity(4),
+            ext: Vec::new(),
+            plan: None,
             reads: Vec::with_capacity(4),
             writes: Vec::with_capacity(2),
         };
@@ -468,16 +508,27 @@ impl Group {
     }
 
     /// Re-initializes a recycled `Group`, keeping its `Vec` heap capacities intact.
-    pub(crate) fn reset_with(&mut self, id: GroupId, owner: ThreadId, first: IrNode) {
+    #[inline(always)]
+    pub(crate) fn reset_with(
+        &mut self,
+        id: GroupId,
+        owner: ThreadId,
+        kind: GroupKind,
+        first: IrNode,
+    ) {
         self.id = id;
         self.owner = owner;
         self.state = GroupState::Open;
+        self.kind = kind;
         self.nodes.clear();
+        self.ext.clear();
+        self.plan = None;
         self.reads.clear();
         self.writes.clear();
         self.push(first);
     }
 
+    #[inline(always)]
     pub(crate) fn push(&mut self, node: IrNode) {
         for r in node.reads.iter() {
             self.reads.push(r.range());
@@ -485,7 +536,46 @@ impl Group {
         for w in node.writes.iter() {
             self.writes.push(w.range());
         }
+        if let (GroupKind::Pointwise(_), Some(pw)) = (self.kind, &node.pw) {
+            let concat = pw.concat.is_some();
+            for k in 0..super::fusion::MAX_PW_INPUTS {
+                let Some(l) = pw.input(k) else { continue };
+                // A concat reads input `k` in part `k`'s elements (as `fusion::plan_group`).
+                let key = (*l, if concat { Some(k as u8) } else { node.place });
+                let written = self
+                    .nodes
+                    .iter()
+                    .any(|n| n.place == key.1 && n.pw.as_ref().is_some_and(|p| p.out == *l));
+                if !written && !self.ext.contains(&key) {
+                    self.ext.push(key);
+                }
+            }
+        }
         self.nodes.push(node);
+    }
+
+    /// Whether a node of the group is a concat (a group has one at most, §21.5).
+    pub(crate) fn has_concat(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.pw.as_ref().is_some_and(|p| p.concat.is_some()))
+    }
+
+    /// Appends the nodes of `other` (another open pointwise group of the same thread and domain,
+    /// conflict-free with `self`), keeping program order (§21.3, merging groups).
+    pub(crate) fn absorb(&mut self, mut other: Group) {
+        debug_assert_eq!(self.kind, other.kind);
+        debug_assert!(!(self.has_concat() && other.has_concat()));
+        debug_assert_eq!(self.owner, other.owner);
+        self.reads.append(&mut other.reads);
+        self.writes.append(&mut other.writes);
+        for l in other.ext.drain(..) {
+            if !self.ext.contains(&l) {
+                self.ext.push(l);
+            }
+        }
+        self.nodes.append(&mut other.nodes);
+        self.nodes.sort_by_key(|n| n.id);
     }
 
     /// Whether `self` has a read-after-write, write-after-read, or write-after-write hazard with
@@ -630,6 +720,19 @@ pub(super) fn submit_fusible(ctx: &Context, op: &FusibleOp) -> Result<(), super:
             let s = src.to_ffi();
             // SAFETY: see above.
             unsafe { ffi::hmr_copy(raw, &d, &s) }
+        }
+        FusibleOp::Concat { parts } => {
+            for part in parts.iter() {
+                if let Some((to, from, n)) = part.memcpy {
+                    ctx.copy_device(to as *mut u8, from as *const u8, n)?;
+                    continue;
+                }
+                let d = part.dst.to_ffi();
+                let s = part.src.to_ffi();
+                // SAFETY: see above.
+                super::call(unsafe { ffi::hmr_copy(raw, &d, &s) })?;
+            }
+            ffi::HMR_OK
         }
         FusibleOp::Reduce {
             op_code,

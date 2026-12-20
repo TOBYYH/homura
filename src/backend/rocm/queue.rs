@@ -8,19 +8,21 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 use super::context::{Context, context_ref, holds_exec, lock_queue, touch_tls, try_context_ref};
+use super::fusion::{ConcatInfo, MAX_FUSED_INPUTS, Plan, PwInfo, is_pointwise, plan_group};
 use super::ir::{
-    BufferAccess, FusibleOp, Group, GroupId, GroupState, InlineVec, IrNode, NodeId, NodePayload,
-    OutputSlot, submit_fusible,
+    BufferAccess, FusibleOp, Group, GroupId, GroupKind, GroupState, InlineVec, IrNode, NodeId,
+    NodePayload, OutputSlot, submit_fusible,
 };
-use super::jit::{fusion_log_enabled, jit_enabled};
+use super::jit::{
+    JitKernel, KernelCache, KernelSpec, default_cache_dir, fusion_log_enabled, hiprtc_version,
+    jit_enabled,
+};
 use super::{Failure, ffi};
 use crate::backend::locks;
 use crate::storage::Storage;
 
 #[cfg(test)]
 use super::ir::TestJitNode;
-#[cfg(test)]
-use super::jit::JitKernel;
 
 /// Maximum nodes in a single open group (rule 3, R216).
 pub(crate) const MAX_GROUP_NODES: usize = 32;
@@ -70,6 +72,18 @@ pub(crate) struct QueueStats {
     pub(crate) live_outputs_closed: u64,
     pub(crate) dead_outputs_closed: u64,
     pub(crate) capacity_closures: u64,
+    /// Groups submitted as one fused kernel (M5 step 3).
+    pub(crate) fused_launches: u64,
+    /// Nodes of pointwise groups that were neither stored nor read by a stored node.
+    pub(crate) dead_nodes: u64,
+    /// Pointwise groups submitted node by node (outside the fused kernel's limits).
+    pub(crate) fallback_groups: u64,
+    /// Open groups merged into another one by a node that consumed both.
+    pub(crate) groups_merged: u64,
+    /// Producer groups of concat parts absorbed into the concat's group (§21.5).
+    pub(crate) concat_parts_absorbed: u64,
+    /// Fused kernels the queue had to compile or load (signature misses).
+    pub(crate) signature_misses: u64,
 }
 
 /// Stack-backed mark set for groups in `DeviceQueue` (zero heap allocation for ≤ 64 groups).
@@ -141,13 +155,6 @@ impl<'a> AccessView<'a> {
         })
     }
 
-    fn group_has_write_hazard(writes: AccessView<'_>, g: &Group) -> bool {
-        writes.any(|w| {
-            let wr = w.range();
-            g.reads.iter().any(|r| r.overlaps(wr)) || g.writes.iter().any(|gw| gw.overlaps(wr))
-        })
-    }
-
     fn group_produces_for(&self, g: &Group) -> bool {
         self.any(|r| {
             let rr = r.range();
@@ -165,12 +172,14 @@ pub(crate) struct DeviceQueue {
     free_groups: Vec<Group>,
     next_node_id: u64,
     next_group_id: u64,
-    /// Monotonic batch id for off-lock compile batches (`TestJit` and step 3).
-    #[allow(dead_code)]
+    /// Monotonic batch id for off-lock compile batches (fused kernels and `TestJit`).
     next_batch_id: u64,
     /// Active off-lock compilation batches: presence means the batch has not been revoked or
     /// finished yet.
     active_batches: HashMap<u64, Arc<WaitTicket>>,
+    /// Loaded fused kernels by plan signature (§21.4): found under `RocmExec` without generating
+    /// a source or hashing it.
+    fused_kernels: HashMap<Box<[u8]>, Arc<JitKernel>>,
     stats: QueueStats,
 }
 
@@ -183,21 +192,31 @@ impl DeviceQueue {
             next_group_id: 1,
             next_batch_id: 1,
             active_batches: HashMap::new(),
+            fused_kernels: HashMap::new(),
             stats: QueueStats::default(),
         }
     }
 
-    fn make_group(&mut self, id: GroupId, owner: ThreadId, first: IrNode) -> Group {
+    #[inline(always)]
+    fn make_group(
+        &mut self,
+        id: GroupId,
+        owner: ThreadId,
+        kind: GroupKind,
+        first: IrNode,
+    ) -> Group {
         if let Some(mut g) = self.free_groups.pop() {
-            g.reset_with(id, owner, first);
+            g.reset_with(id, owner, kind, first);
             g
         } else {
-            Group::new(id, owner, first)
+            Group::new(id, owner, kind, first)
         }
     }
 
     fn recycle_group(&mut self, mut g: Group) {
         g.nodes.clear();
+        g.ext.clear();
+        g.plan = None;
         g.reads.clear();
         g.writes.clear();
         if self.free_groups.len() < 16 {
@@ -217,7 +236,6 @@ impl DeviceQueue {
         id
     }
 
-    #[cfg(test)]
     fn alloc_batch_id(&mut self) -> u64 {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
@@ -374,9 +392,9 @@ impl DeviceQueue {
         let mut dead = 0usize;
         for node in &group.nodes {
             for out in node.outputs.iter() {
-                // Step 2 keeps pending groups pairwise conflict-free (`debug_assert_isolated`), so
-                // no other queued group can read `out`; if step 3+ allows dependent pending groups
-                // to coexist in `self.groups`, their `reads` must also be checked here.
+                // Pending groups stay pairwise conflict-free (`debug_assert_isolated`; step 3
+                // merges groups instead of keeping dependent ones pending, §21.1 item 3), so no
+                // other queued group can read `out`: only the closing request can.
                 let consumed_outside = external_reads.any(|r| out.overlaps_access(r));
                 if out.is_externally_live() || consumed_outside {
                     live += 1;
@@ -388,64 +406,137 @@ impl DeviceQueue {
         self.stats.groups_closed += 1;
         self.stats.live_outputs_closed += live as u64;
         self.stats.dead_outputs_closed += dead as u64;
+        let fused = matches!(group.kind, GroupKind::Pointwise(_)) && group.nodes.len() >= 2;
+        let plan = if fused {
+            Some(
+                group
+                    .plan
+                    .take()
+                    .unwrap_or_else(|| plan_group(&group, |n| stored_outside(n, external_reads))),
+            )
+        } else {
+            None
+        };
         if fusion_log_enabled() {
+            let how = match &plan {
+                None => "precompiled".to_string(),
+                Some(Plan::Empty) => "all dead".to_string(),
+                Some(Plan::Single(i)) => format!("single node {i}"),
+                Some(Plan::PerNode) => "node by node".to_string(),
+                Some(Plan::Fused(p)) => format!("fused {}", p.describe()),
+            };
             eprintln!(
-                "homura: queue close device=rocm:{} group={} nodes={} live_out={} dead_out={}",
+                "homura: queue close device=rocm:{} group={} nodes={} live_out={} dead_out={} {}",
                 ctx.index(),
                 group.id.0,
                 group.nodes.len(),
                 live,
-                dead
+                dead,
+                how
             );
         }
-        let mut result = Ok(());
-        for node in group.nodes.drain(..) {
-            let step = match node.payload {
-                NodePayload::Fusible(ref op) => submit_fusible(ctx, op),
-                #[cfg(test)]
-                NodePayload::TestJit(mut tj) => {
-                    let kernel = tj.compiled.take().flatten();
-                    (tj.submit)(ctx, kernel.as_deref())
+        let result = match plan {
+            None | Some(Plan::PerNode) => {
+                if plan.is_some() {
+                    self.stats.fallback_groups += 1;
                 }
-            };
-            // Dropping `node` here releases its `Arc<DeviceBuffer>` handles after the kernel has
-            // been queued on the HIP stream (R215).
-            if let Err(err) = step {
-                result = Err(err);
-                break;
+                let mut result = Ok(());
+                for node in group.nodes.iter_mut() {
+                    let step = submit_node(ctx, node);
+                    if let Err(err) = step {
+                        result = Err(err);
+                        break;
+                    }
+                }
+                result
             }
-        }
+            Some(Plan::Empty) => {
+                self.stats.dead_nodes += group.nodes.len() as u64;
+                Ok(())
+            }
+            Some(Plan::Single(i)) => {
+                self.stats.dead_nodes += group.nodes.len() as u64 - 1;
+                submit_node(ctx, &mut group.nodes[i])
+            }
+            Some(Plan::Fused(p)) => match self.fused_kernels.get(&p.signature) {
+                Some(kernel) => {
+                    self.stats.fused_launches += 1;
+                    self.stats.dead_nodes += (group.nodes.len() - p.node_count()) as u64;
+                    p.launch(ctx, kernel)
+                }
+                None => {
+                    // Every flush plans and compiles its groups first (`begin_compile_batch`).
+                    debug_assert!(false, "internal error: fused kernel missing at submission");
+                    let mut result = Ok(());
+                    for node in group.nodes.iter_mut() {
+                        if let Err(err) = submit_node(ctx, node) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    result
+                }
+            },
+        };
+        // Dropping the nodes releases their `Arc<DeviceBuffer>` handles after the kernels have
+        // been queued on the HIP stream (R215).
+        group.nodes.clear();
         self.recycle_group(group);
         result
     }
 
-    /// Starts an off-lock compilation batch for the marked groups that need compilation (step 2
-    /// tests). Returns `(batch_id, ticket, jobs)`.
-    #[cfg(test)]
+    /// Plans the marked pointwise groups (§21.4) and starts an off-lock compilation batch when a
+    /// fused kernel is missing (or, in tests, a `TestJit` node needs compiling). Returns
+    /// `(batch_id, ticket, jobs)`; `None` when every marked group can be submitted now, with the
+    /// plans kept in the groups for `submit_group`.
     fn begin_compile_batch(
         &mut self,
         marked: &[bool],
+        external_reads: AccessView<'_>,
     ) -> Option<(u64, Arc<WaitTicket>, Vec<CompileJob>)> {
-        let mut jobs = Vec::new();
+        let mut jobs: Vec<CompileJob> = Vec::new();
+        let kernels = &self.fused_kernels;
         for (idx, &m) in marked.iter().enumerate() {
-            if !m || !self.groups[idx].needs_compile() {
+            if !m {
                 continue;
             }
-            for (n_idx, node) in self.groups[idx].nodes.iter().enumerate() {
-                if let NodePayload::TestJit(tj) = &node.payload
-                    && tj.compiled.is_none()
+            let group = &mut self.groups[idx];
+            #[cfg(test)]
+            if group.needs_compile() {
+                for (n_idx, node) in group.nodes.iter().enumerate() {
+                    if let NodePayload::TestJit(tj) = &node.payload
+                        && tj.compiled.is_none()
+                    {
+                        jobs.push(CompileJob::Test {
+                            group_id: group.id,
+                            node_index: n_idx,
+                            compile: Arc::clone(&tj.compile),
+                        });
+                    }
+                }
+            }
+            if matches!(group.kind, GroupKind::Pointwise(_))
+                && group.nodes.len() >= 2
+                && group.plan.is_none()
+            {
+                let plan = plan_group(group, |n| stored_outside(n, external_reads));
+                if let Plan::Fused(p) = &plan
+                    && !kernels.contains_key(&p.signature)
+                    && !jobs.iter().any(|j| j.signature() == Some(&*p.signature))
                 {
-                    jobs.push(CompileJob {
-                        group_id: self.groups[idx].id,
-                        node_index: n_idx,
-                        compile: Arc::clone(&tj.compile),
+                    jobs.push(CompileJob::Fused {
+                        signature: p.signature.clone(),
+                        source: p.source(),
                     });
                 }
+                group.plan = Some(plan);
             }
         }
         if jobs.is_empty() {
             return None;
         }
+        self.stats.signature_misses +=
+            jobs.iter().filter(|j| j.signature().is_some()).count() as u64;
         let batch_id = self.alloc_batch_id();
         let ticket = WaitTicket::new();
         for (idx, &m) in marked.iter().enumerate() {
@@ -459,13 +550,12 @@ impl DeviceQueue {
     }
 
     /// Finishes an off-lock compilation batch after re-acquiring `RocmExec` (R224/R231).
-    #[cfg(test)]
     fn finish_compile_batch(
         &mut self,
         ctx: &Context,
         batch_id: u64,
         ticket: &Arc<WaitTicket>,
-        outcome: Result<Vec<CompiledNode>, Failure>,
+        outcome: Result<Vec<Compiled>, Failure>,
         external_reads: AccessView<'_>,
     ) -> Result<(), Failure> {
         // Check permanent failure or batch revocation first: never submit revoked nodes (R224/R231).
@@ -489,12 +579,20 @@ impl DeviceQueue {
             Err(err) => return Err(self.fail_device(ctx, err)),
         };
 
-        for (gid, n_idx, kernel) in compiled {
-            if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid)
-                && let Some(node) = g.nodes.get_mut(n_idx)
-                && let NodePayload::TestJit(tj) = &mut node.payload
-            {
-                tj.compiled = Some(kernel);
+        for item in compiled {
+            match item {
+                Compiled::Fused(signature, kernel) => {
+                    self.fused_kernels.insert(signature, kernel);
+                }
+                #[cfg(test)]
+                Compiled::Test(gid, n_idx, kernel) => {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid)
+                        && let Some(node) = g.nodes.get_mut(n_idx)
+                        && let NodePayload::TestJit(tj) = &mut node.payload
+                    {
+                        tj.compiled = Some(kernel);
+                    }
+                }
             }
         }
 
@@ -521,6 +619,82 @@ impl DeviceQueue {
         Ok(())
     }
 
+    /// Merges the open groups `targets` (which include `first`, the oldest) into `first` and
+    /// appends `node` (§21.3): the node consumes each of them and may join each one.
+    fn merge_into(&mut self, first: GroupId, targets: &[GroupId], node: IrNode) {
+        if targets.len() > 1 {
+            let mut others = Vec::with_capacity(targets.len() - 1);
+            let mut i = 0;
+            while i < self.groups.len() {
+                let id = self.groups[i].id;
+                if id != first && targets.contains(&id) {
+                    others.push(self.groups.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            self.stats.groups_merged += others.len() as u64;
+            let base = self
+                .groups
+                .iter_mut()
+                .find(|g| g.id == first)
+                .expect("merge target");
+            for other in others {
+                base.absorb(other);
+            }
+        }
+        let base = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == first)
+            .expect("merge target");
+        base.push(node);
+    }
+
+    /// Records concat node `node` with the groups producing its parts (`(group, part)`,
+    /// [`concat_sources`]): their nodes move to the concat's domain, computing in their part's
+    /// elements only, and join the concat in group `first` (§21.5).
+    fn absorb_parts(
+        &mut self,
+        first: GroupId,
+        sources: &InlineVec<(GroupId, u8), 4>,
+        node: IrNode,
+    ) {
+        let c = node
+            .pw
+            .as_ref()
+            .and_then(|p| p.concat.clone())
+            .expect("concat node");
+        let kind = GroupKind::Pointwise(c.domain);
+        let mut parts = Vec::with_capacity(c.parts as usize);
+        let mut i = 0;
+        while i < self.groups.len() {
+            let id = self.groups[i].id;
+            match sources.iter().find(|&&(g, _)| g == id) {
+                Some(&(_, j)) if id != first => {
+                    parts.push((self.groups.remove(i), j));
+                }
+                Some(&(_, j)) => {
+                    place_group(&mut self.groups[i], &c, j, kind);
+                    i += 1;
+                }
+                None => i += 1,
+            }
+        }
+        self.stats.groups_merged += parts.len() as u64;
+        self.stats.concat_parts_absorbed += sources.iter().count() as u64;
+        let base = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == first)
+            .expect("merge target");
+        for (mut g, j) in parts {
+            place_group(&mut g, &c, j, kind);
+            base.absorb(g);
+        }
+        base.push(node);
+    }
+
     pub(crate) fn has_groups_for(&self, tid: ThreadId) -> bool {
         self.groups.iter().any(|g| g.owner == tid)
     }
@@ -544,36 +718,114 @@ impl DeviceQueue {
     }
 }
 
-#[cfg(test)]
-type CompiledNode = (GroupId, usize, Option<Arc<JitKernel>>);
-
-#[cfg(test)]
-struct CompileJob {
-    group_id: GroupId,
-    node_index: usize,
-    compile: super::ir::TestJitCompileFn,
+/// Whether `node`'s output is needed after its group: held by user code or autograd, or read by
+/// the request that closes the group (R215).
+fn stored_outside(node: &IrNode, external_reads: AccessView<'_>) -> bool {
+    node.outputs
+        .iter()
+        .any(|o| o.is_externally_live() || external_reads.any(|r| o.overlaps_access(r)))
 }
 
-#[cfg(test)]
-fn run_compile_jobs(jobs: Vec<CompileJob>) -> Result<Vec<CompiledNode>, Failure> {
+/// Submits one node through its precompiled kernel (or, in tests, its `TestJit` closure).
+/// Borrowed, not moved: a node is over a kilobyte, and the group drops its nodes (and their
+/// buffer handles, R215) after all of them have been queued.
+fn submit_node(ctx: &Context, node: &mut IrNode) -> Result<(), Failure> {
+    match &mut node.payload {
+        NodePayload::Fusible(op) => submit_fusible(ctx, op),
+        #[cfg(test)]
+        NodePayload::TestJit(tj) => {
+            let kernel = tj.compiled.take().flatten();
+            let submit = std::mem::replace(&mut tj.submit, Box::new(|_, _| Ok(())));
+            submit(ctx, kernel.as_deref())
+        }
+    }
+}
+
+/// Work for the off-lock compiler.
+enum CompileJob {
+    /// A fused kernel: its plan signature and generated source (§21.4).
+    Fused {
+        signature: Box<[u8]>,
+        source: String,
+    },
+    #[cfg(test)]
+    Test {
+        group_id: GroupId,
+        node_index: usize,
+        compile: super::ir::TestJitCompileFn,
+    },
+}
+
+impl CompileJob {
+    fn signature(&self) -> Option<&[u8]> {
+        match self {
+            CompileJob::Fused { signature, .. } => Some(signature),
+            #[cfg(test)]
+            CompileJob::Test { .. } => None,
+        }
+    }
+}
+
+enum Compiled {
+    Fused(Box<[u8]>, Arc<JitKernel>),
+    #[cfg(test)]
+    Test(GroupId, usize, Option<Arc<JitKernel>>),
+}
+
+/// Compiles (or loads from the disk cache) one fused kernel for `device`, off `RocmExec`.
+fn compile_fused(device: u32, source: String) -> Result<Arc<JitKernel>, Failure> {
+    let arch = super::try_properties(device)?.arch;
+    let spec = KernelSpec {
+        arch,
+        source,
+        kernel_name: "homura_fused_pointwise".to_string(),
+        name_expr: None,
+        options: Vec::new(),
+    };
+    let key = spec.key(hiprtc_version()?);
+    KernelCache::global()
+        .get_or_compile(device, &spec, key, default_cache_dir())
+        .map(|(kernel, _)| kernel)
+}
+
+fn run_compile_job(device: u32, job: CompileJob) -> Result<Compiled, Failure> {
+    match job {
+        CompileJob::Fused { signature, source } => {
+            compile_fused(device, source).map(|k| Compiled::Fused(signature, k))
+        }
+        #[cfg(test)]
+        CompileJob::Test {
+            group_id,
+            node_index,
+            compile,
+        } => compile().map(|k| Compiled::Test(group_id, node_index, k)),
+    }
+}
+
+fn compiler_panicked() -> Failure {
+    Failure {
+        status: ffi::HMR_INTERNAL_ERROR,
+        message: "JIT compiler thread panicked".to_string(),
+        deferred: true,
+    }
+}
+
+/// Runs a batch of compile jobs, in parallel when there are several (§5.3).
+fn run_compile_jobs(device: u32, jobs: Vec<CompileJob>) -> Result<Vec<Compiled>, Failure> {
     if jobs.len() == 1 {
         let job = jobs.into_iter().next().unwrap();
-        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.compile)())) {
-            Ok(Ok(k)) => Ok(vec![(job.group_id, job.node_index, k)]),
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_compile_job(device, job)
+        })) {
+            Ok(Ok(c)) => Ok(vec![c]),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(Failure {
-                status: ffi::HMR_INTERNAL_ERROR,
-                message: "JIT compiler thread panicked".to_string(),
-                deferred: true,
-            }),
+            Err(_) => Err(compiler_panicked()),
         };
     }
     std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
-            .map(|job| {
-                scope.spawn(move || (job.compile)().map(|k| (job.group_id, job.node_index, k)))
-            })
+            .map(|job| scope.spawn(move || run_compile_job(device, job)))
             .collect();
         let mut out = Vec::with_capacity(handles.len());
         let mut first_err: Option<Failure> = None;
@@ -587,11 +839,7 @@ fn run_compile_jobs(jobs: Vec<CompileJob>) -> Result<Vec<CompiledNode>, Failure>
                 }
                 Err(_) => {
                     if first_err.is_none() {
-                        first_err = Some(Failure {
-                            status: ffi::HMR_INTERNAL_ERROR,
-                            message: "JIT compiler thread panicked".to_string(),
-                            deferred: true,
-                        });
+                        first_err = Some(compiler_panicked());
                     }
                 }
             }
@@ -606,7 +854,6 @@ fn run_compile_jobs(jobs: Vec<CompileJob>) -> Result<Vec<CompiledNode>, Failure>
 
 enum StepAction {
     Wait(Arc<WaitTicket>),
-    #[cfg(test)]
     Compile(u64, Arc<WaitTicket>, Vec<CompileJob>),
     Done,
 }
@@ -856,6 +1103,7 @@ pub(crate) fn record_fusible(
     reads: InlineVec<BufferAccess, 4>,
     writes: InlineVec<BufferAccess, 2>,
     outputs: InlineVec<OutputSlot, 2>,
+    pw: Option<PwInfo>,
     bumps: &[(&Storage, usize)],
 ) -> Result<(), Failure> {
     record_node(
@@ -864,6 +1112,7 @@ pub(crate) fn record_fusible(
         reads,
         writes,
         outputs,
+        pw,
         bumps,
     )
 }
@@ -886,8 +1135,184 @@ pub(crate) fn record_test_jit(
         reads,
         writes,
         outputs,
+        None,
         bumps,
     )
+}
+
+/// Whether the pointwise node `n` may join the open pointwise group `g` (§21.3, rules 3–5): same
+/// domain; every read of something `g` wrote has the exact layout of each such write (the
+/// value comes from a register of the same thread); every write overlapping an access of `g`
+/// has that access's exact layout (in place, element by element).
+fn can_join(g: &Group, n: &IrNode) -> bool {
+    let GroupKind::Pointwise(domain) = g.kind else {
+        return false;
+    };
+    let Some(pw) = n.pw.as_ref() else {
+        return false;
+    };
+    // A concat joins only by absorbing the groups of its parts (`concat_sources`).
+    if pw.domain != domain || pw.concat.is_some() {
+        return false;
+    }
+    // A node absorbed into a concat's group computes only in its part's elements, so nothing
+    // else may take its value from a register or overwrite what it reads (§21.5).
+    for gn in g.nodes.iter().filter(|gn| gn.place.is_some()) {
+        let hit_read = n
+            .reads
+            .iter()
+            .any(|r| gn.writes.iter().any(|w| w.range().overlaps(r.range())));
+        let hit_write = n.writes.iter().any(|w| {
+            gn.reads
+                .iter()
+                .chain(gn.writes.iter())
+                .any(|x| x.range().overlaps(w.range()))
+        });
+        if hit_read || hit_write {
+            return false;
+        }
+    }
+    for (k, r) in n.reads.iter().enumerate() {
+        let rr = r.range();
+        if !g.writes.iter().any(|w| w.overlaps(rr)) {
+            continue;
+        }
+        let Some(layout) = pw.input(k) else {
+            return false;
+        };
+        for gn in &g.nodes {
+            let Some(gp) = gn.pw.as_ref() else {
+                return false;
+            };
+            if gn.writes.iter().any(|w| w.range().overlaps(rr)) && gp.out != *layout {
+                return false;
+            }
+        }
+    }
+    for w in n.writes.iter() {
+        let wr = w.range();
+        if !g.reads.iter().any(|r| r.overlaps(wr)) && !g.writes.iter().any(|x| x.overlaps(wr)) {
+            continue;
+        }
+        for gn in &g.nodes {
+            let Some(gp) = gn.pw.as_ref() else {
+                return false;
+            };
+            for (k, r) in gn.reads.iter().enumerate() {
+                if r.range().overlaps(wr) && gp.input(k) != Some(&pw.out) {
+                    return false;
+                }
+            }
+            if gn.writes.iter().any(|x| x.range().overlaps(wr)) && gp.out != pw.out {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The distinct inputs of pointwise node `n` that would be new external inputs of the group
+/// made of the groups `chosen` and `extra` and `n` (§21.3 rule 6, R244): written by none of
+/// their nodes over the whole domain and read by none of them from outside. `n` is not a
+/// concat, so it reads every input in every element (no part).
+fn new_inputs(n: &IrNode, groups: &[Group], chosen: &[GroupId], extra: GroupId) -> usize {
+    let Some(pw) = n.pw.as_ref() else {
+        return 0;
+    };
+    let members = || {
+        groups
+            .iter()
+            .filter(move |g| g.id == extra || chosen.contains(&g.id))
+    };
+    (0..super::fusion::MAX_PW_INPUTS)
+        .filter(|&k| {
+            let Some(l) = pw.input(k) else {
+                return false;
+            };
+            (0..k).all(|e| pw.input(e) != Some(l))
+                && !members().any(|g| {
+                    g.ext.contains(&(*l, None))
+                        || g.nodes.iter().any(|gn| {
+                            gn.place.is_none() && gn.pw.as_ref().is_some_and(|p| p.out == *l)
+                        })
+                })
+        })
+        .count()
+}
+
+/// Up to this many open groups merge into one at a node that consumes all of them.
+const MAX_MERGE_TARGETS: usize = MAX_OPEN_GROUPS_PER_THREAD;
+
+/// Moves the nodes of `g` (the producer of part `j` of concat `c`) into the concat's domain.
+fn place_group(g: &mut Group, c: &ConcatInfo, j: u8, kind: GroupKind) {
+    for n in &mut g.nodes {
+        let pw = n.pw.as_ref().expect("pointwise node without layouts");
+        n.pw = Some(pw.placed(c, j as usize));
+        n.place = Some(j);
+    }
+    for (l, at) in &mut g.ext {
+        debug_assert!(at.is_none());
+        *l = c.place_layout(j as usize, l);
+        *at = Some(j);
+    }
+    g.kind = kind;
+}
+
+/// The open pointwise groups of thread `tid` a concat node `n` absorbs (§21.5): for part `j`,
+/// the group whose domain is the part's and whose last writer of the part has exactly the
+/// part's layout, which has no concat or absorbed nodes itself, serves no other part, and
+/// touches neither the other parts nor the output. Returns `(group, part)` pairs.
+fn concat_sources(groups: &[Group], tid: ThreadId, n: &IrNode) -> InlineVec<(GroupId, u8), 4> {
+    let mut out = InlineVec::new();
+    let Some(pw) = n.pw.as_ref() else {
+        return out;
+    };
+    let Some(c) = pw.concat.as_deref() else {
+        return out;
+    };
+    let mut nodes_total = 1usize;
+    // An upper bound of the merged group's external inputs: every part, plus each absorbed
+    // group's own (placed, they stay distinct), so it never exceeds the limit (R244).
+    let mut ext_total = c.parts as usize;
+    for j in 0..c.parts as usize {
+        let (Some(read), Some(layout)) = (n.reads.iter().nth(j), pw.input(j)) else {
+            continue;
+        };
+        let r = read.range();
+        let found = groups.iter().rev().find(|g| {
+            g.owner == tid
+                && g.state == GroupState::Open
+                && g.kind == GroupKind::Pointwise(c.part_domains[j])
+                && g.writes.iter().any(|w| w.overlaps(r))
+                && !out.iter().any(|&(id, _)| id == g.id)
+                && g.nodes.iter().all(|gn| {
+                    gn.place.is_none()
+                        && gn.pw.as_ref().is_some_and(|p| {
+                            p.concat.is_none()
+                                && (!gn.writes.iter().any(|w| w.range().overlaps(r))
+                                    || c.place_layout(j, &p.out) == *layout)
+                        })
+                })
+                && n.reads
+                    .iter()
+                    .enumerate()
+                    .all(|(i, other)| i == j || !g.writes.iter().any(|w| w.overlaps(other.range())))
+                && n.writes.iter().all(|w| {
+                    !g.reads
+                        .iter()
+                        .chain(g.writes.iter())
+                        .any(|x| x.overlaps(w.range()))
+                })
+                && nodes_total + g.nodes.len() <= MAX_GROUP_NODES
+                && ext_total + g.ext.len() <= MAX_FUSED_INPUTS
+        });
+        if let Some(g) = found {
+            nodes_total += g.nodes.len();
+            ext_total += g.ext.len();
+            out.push((g.id, j as u8));
+        }
+    }
+    out
 }
 
 #[track_caller]
@@ -897,6 +1322,7 @@ fn record_node(
     reads: InlineVec<BufferAccess, 4>,
     writes: InlineVec<BufferAccess, 2>,
     outputs: InlineVec<OutputSlot, 2>,
+    pw: Option<PwInfo>,
     bumps: &[(&Storage, usize)],
 ) -> Result<(), Failure> {
     debug_assert!(
@@ -908,10 +1334,20 @@ fn record_node(
     let tid = current_tid();
     let jit_on = jit_enabled();
 
-    let mut payload = Some(payload);
-    let mut reads = Some(reads);
-    let mut writes = Some(writes);
-    let mut outputs = Some(outputs);
+    let mut node = Some(IrNode {
+        id: NodeId(0),
+        payload,
+        reads,
+        writes,
+        outputs,
+        pw,
+        place: None,
+    });
+    // A P1 node with layouts joins or starts a pointwise group; every other node is single.
+    let pointwise = jit_on
+        && node
+            .as_ref()
+            .is_some_and(|n| n.pw.is_some() && is_pointwise(n));
 
     loop {
         let action: Result<StepAction, Failure> = {
@@ -921,32 +1357,65 @@ fn record_node(
                 return Err(err);
             }
 
-            let r_view = AccessView::Inline4(reads.as_ref().unwrap());
-            let w_view = AccessView::Inline2(writes.as_ref().unwrap());
+            let n = node.as_ref().unwrap();
+            let r_view = AccessView::Inline4(&n.reads);
+            let w_view = AccessView::Inline2(&n.writes);
 
-            // Pick a merge target only when JIT is enabled and this node is a pure consumer of
-            // one open group owned by `tid` with no write hazard.
-            let merge_target = if jit_on {
-                q.groups
-                    .iter()
-                    .rev()
-                    .find(|g| {
-                        g.owner == tid
-                            && g.state == GroupState::Open
-                            && g.nodes.len() < MAX_GROUP_NODES
-                            && !AccessView::group_has_write_hazard(w_view, g)
-                            && r_view.group_produces_for(g)
-                    })
-                    .map(|g| g.id)
+            // Merge targets (§21.3): this thread's open pointwise groups the node consumes and
+            // may join, newest first, as many as fit in one group together.
+            let mut targets = [GroupId(0); MAX_MERGE_TARGETS];
+            let mut n_targets = 0usize;
+            let is_concat = n.pw.as_ref().is_some_and(|p| p.concat.is_some());
+            let sources = if pointwise && is_concat {
+                concat_sources(&q.groups, tid, n)
             } else {
-                None
+                InlineVec::new()
             };
+            for &(id, _) in sources.iter() {
+                targets[n_targets] = id;
+                n_targets += 1;
+            }
+            if pointwise && !is_concat {
+                let mut nodes_total = 1usize;
+                // External inputs of the merged group, bounded from above: the targets' own plus
+                // the node's new ones, so a group never has more than `MAX_FUSED_INPUTS` and its
+                // plan never falls back to node-by-node submission because of which outputs are
+                // still alive (R244). Counting the new ones exactly is needed only near the limit.
+                let mut ext_total = 0usize;
+                let n_inputs = n.pw.as_ref().map_or(0, |p| p.input_count());
+                // A group has one concat at most (its parts decide where nodes compute).
+                let mut has_concat = false;
+                for g in q.groups.iter().rev() {
+                    if n_targets == MAX_MERGE_TARGETS {
+                        break;
+                    }
+                    if g.owner == tid
+                        && g.state == GroupState::Open
+                        && r_view.group_produces_for(g)
+                        && can_join(g, n)
+                        && nodes_total + g.nodes.len() <= MAX_GROUP_NODES
+                        && !(has_concat && g.has_concat())
+                        && (ext_total + g.ext.len() + n_inputs <= MAX_FUSED_INPUTS
+                            || ext_total
+                                + g.ext.len()
+                                + new_inputs(n, &q.groups, &targets[..n_targets], g.id)
+                                <= MAX_FUSED_INPUTS)
+                    {
+                        targets[n_targets] = g.id;
+                        n_targets += 1;
+                        nodes_total += g.nodes.len();
+                        ext_total += g.ext.len();
+                        has_concat |= g.has_concat();
+                    }
+                }
+            }
+            let targets = &targets[..n_targets];
 
             let mut marked = MarkSet::new(q.groups.len());
             {
                 let ms = marked.as_mut_slice();
                 for (idx, g) in q.groups.iter().enumerate() {
-                    if Some(g.id) == merge_target {
+                    if targets.contains(&g.id) {
                         continue;
                     }
                     if r_view.group_conflicts(w_view, g) {
@@ -956,7 +1425,7 @@ fn record_node(
             }
 
             // Rule 3 (R225/R230): per-thread open-group cap when starting a new open group.
-            if jit_on && merge_target.is_none() {
+            if jit_on && targets.is_empty() {
                 let open_count = q
                     .groups
                     .iter()
@@ -994,85 +1463,53 @@ fn record_node(
 
             if let Some(ticket) = q.first_compiling_ticket(marked.as_slice()) {
                 Ok(StepAction::Wait(ticket))
+            } else if let Some((batch_id, ticket, jobs)) =
+                q.begin_compile_batch(marked.as_slice(), r_view)
+            {
+                Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
-                #[cfg(test)]
-                if let Some((batch_id, ticket, jobs)) = q.begin_compile_batch(marked.as_slice()) {
-                    Ok(StepAction::Compile(batch_id, ticket, jobs))
+                q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
+                let mut n = node.take().unwrap();
+                if !jit_on && let NodePayload::Fusible(ref op) = n.payload {
+                    if let Err(err) = submit_fusible(ctx, op) {
+                        return Err(q.fail_device(ctx, err));
+                    }
+                    apply_bumps(bumps);
+                    take_and_apply_pending_bump();
+                    #[cfg(debug_assertions)]
+                    q.debug_assert_isolated(None);
                 } else {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let p = payload.take().unwrap();
-                    if !jit_on && let NodePayload::Fusible(ref op) = p {
-                        if let Err(err) = submit_fusible(ctx, op) {
+                    n.id = q.alloc_node_id();
+                    apply_bumps(bumps);
+                    take_and_apply_pending_bump();
+                    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+                    let touched = if !jit_on {
+                        let gid = q.alloc_group_id();
+                        let g = q.make_group(gid, tid, GroupKind::Single, n);
+                        if let Err(err) = q.submit_group(ctx, g, AccessView::Slice(&[])) {
                             return Err(q.fail_device(ctx, err));
                         }
-                        apply_bumps(bumps);
-                        take_and_apply_pending_bump();
+                        None
+                    } else if is_concat && let Some(&first) = targets.iter().min() {
+                        q.absorb_parts(first, &sources, n);
+                        Some(first)
+                    } else if let Some(&first) = targets.iter().min() {
+                        q.merge_into(first, targets, n);
+                        Some(first)
                     } else {
-                        let id = q.alloc_node_id();
-                        let node = IrNode {
-                            id,
-                            payload: p,
-                            reads: reads.take().unwrap(),
-                            writes: writes.take().unwrap(),
-                            outputs: outputs.take().unwrap(),
+                        let kind = match (&n.pw, pointwise) {
+                            (Some(pw), true) => GroupKind::Pointwise(pw.domain),
+                            _ => GroupKind::Single,
                         };
-                        apply_bumps(bumps);
-                        take_and_apply_pending_bump();
-                        if !jit_on {
-                            let gid = q.alloc_group_id();
-                            let g = q.make_group(gid, tid, node);
-                            if let Err(err) = q.submit_group(ctx, g, AccessView::Slice(&[])) {
-                                return Err(q.fail_device(ctx, err));
-                            }
-                        } else if let Some(target_id) = merge_target
-                            && let Some(g) = q.groups.iter_mut().find(|g| g.id == target_id)
-                        {
-                            g.push(node);
-                        } else {
-                            let gid = q.alloc_group_id();
-                            let g = q.make_group(gid, tid, node);
-                            q.groups.push(g);
-                        }
-                    }
+                        let gid = q.alloc_group_id();
+                        let g = q.make_group(gid, tid, kind, n);
+                        q.groups.push(g);
+                        None
+                    };
                     #[cfg(debug_assertions)]
-                    q.debug_assert_isolated(merge_target);
-                    Ok(StepAction::Done)
+                    q.debug_assert_isolated(touched);
                 }
-                #[cfg(not(test))]
-                {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let p = payload.take().unwrap();
-                    if !jit_on && let NodePayload::Fusible(ref op) = p {
-                        if let Err(err) = submit_fusible(ctx, op) {
-                            return Err(q.fail_device(ctx, err));
-                        }
-                        apply_bumps(bumps);
-                        take_and_apply_pending_bump();
-                    } else {
-                        let id = q.alloc_node_id();
-                        let node = IrNode {
-                            id,
-                            payload: p,
-                            reads: reads.take().unwrap(),
-                            writes: writes.take().unwrap(),
-                            outputs: outputs.take().unwrap(),
-                        };
-                        apply_bumps(bumps);
-                        take_and_apply_pending_bump();
-                        if let Some(target_id) = merge_target
-                            && let Some(g) = q.groups.iter_mut().find(|g| g.id == target_id)
-                        {
-                            g.push(node);
-                        } else {
-                            let gid = q.alloc_group_id();
-                            let g = q.make_group(gid, tid, node);
-                            q.groups.push(g);
-                        }
-                    }
-                    #[cfg(debug_assertions)]
-                    q.debug_assert_isolated(merge_target);
-                    Ok(StepAction::Done)
-                }
+                Ok(StepAction::Done)
             }
         };
 
@@ -1081,10 +1518,9 @@ fn record_node(
                 ticket.wait();
                 continue;
             }
-            #[cfg(test)]
             StepAction::Compile(batch_id, ticket, jobs) => {
-                let outcome = run_compile_jobs(jobs);
-                let r_view = AccessView::Inline4(reads.as_ref().unwrap());
+                let outcome = run_compile_jobs(device, jobs);
+                let r_view = AccessView::Inline4(&node.as_ref().unwrap().reads);
                 let mut guard = lock_queue(ctx);
                 guard
                     .queue_mut()
@@ -1141,36 +1577,21 @@ pub(crate) fn run_opaque<R>(
 
             if let Some(ticket) = q.first_compiling_ticket(marked.as_slice()) {
                 Ok(StepAction::Wait(ticket))
+            } else if let Some((batch_id, ticket, jobs)) =
+                q.begin_compile_batch(marked.as_slice(), r_view)
+            {
+                Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
-                #[cfg(test)]
-                if let Some((batch_id, ticket, jobs)) = q.begin_compile_batch(marked.as_slice()) {
-                    Ok(StepAction::Compile(batch_id, ticket, jobs))
-                } else {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let f = submit.take().unwrap();
-                    match f(ctx) {
-                        Ok(val) => {
-                            apply_bumps(bumps);
-                            take_and_apply_pending_bump();
-                            out = Some(val);
-                            Ok(StepAction::Done)
-                        }
-                        Err(err) => Err(q.fail_device(ctx, err)),
+                q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
+                let f = submit.take().unwrap();
+                match f(ctx) {
+                    Ok(val) => {
+                        apply_bumps(bumps);
+                        take_and_apply_pending_bump();
+                        out = Some(val);
+                        Ok(StepAction::Done)
                     }
-                }
-                #[cfg(not(test))]
-                {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let f = submit.take().unwrap();
-                    match f(ctx) {
-                        Ok(val) => {
-                            apply_bumps(bumps);
-                            take_and_apply_pending_bump();
-                            out = Some(val);
-                            Ok(StepAction::Done)
-                        }
-                        Err(err) => Err(q.fail_device(ctx, err)),
-                    }
+                    Err(err) => Err(q.fail_device(ctx, err)),
                 }
             }
         };
@@ -1180,9 +1601,8 @@ pub(crate) fn run_opaque<R>(
                 ticket.wait();
                 continue;
             }
-            #[cfg(test)]
             StepAction::Compile(batch_id, ticket, jobs) => {
-                let outcome = run_compile_jobs(jobs);
+                let outcome = run_compile_jobs(device, jobs);
                 let mut guard = lock_queue(ctx);
                 guard
                     .queue_mut()
@@ -1239,23 +1659,15 @@ pub(crate) fn run_immediate<R>(
 
             if let Some(ticket) = q.first_compiling_ticket(marked.as_slice()) {
                 Ok(StepAction::Wait(ticket))
+            } else if let Some((batch_id, ticket, jobs)) =
+                q.begin_compile_batch(marked.as_slice(), r_view)
+            {
+                Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
-                #[cfg(test)]
-                if let Some((batch_id, ticket, jobs)) = q.begin_compile_batch(marked.as_slice()) {
-                    Ok(StepAction::Compile(batch_id, ticket, jobs))
-                } else {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let f = op.take().unwrap();
-                    out = Some(f(ctx)?);
-                    Ok(StepAction::Done)
-                }
-                #[cfg(not(test))]
-                {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                    let f = op.take().unwrap();
-                    out = Some(f(ctx)?);
-                    Ok(StepAction::Done)
-                }
+                q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
+                let f = op.take().unwrap();
+                out = Some(f(ctx)?);
+                Ok(StepAction::Done)
             }
         };
 
@@ -1264,9 +1676,8 @@ pub(crate) fn run_immediate<R>(
                 ticket.wait();
                 continue;
             }
-            #[cfg(test)]
             StepAction::Compile(batch_id, ticket, jobs) => {
-                let outcome = run_compile_jobs(jobs);
+                let outcome = run_compile_jobs(device, jobs);
                 let mut guard = lock_queue(ctx);
                 guard
                     .queue_mut()
@@ -1299,19 +1710,13 @@ pub(crate) fn synchronize_device(device: u32) -> Result<(), Failure> {
 
             if let Some(ticket) = q.first_compiling_ticket(marked.as_slice()) {
                 Ok(StepAction::Wait(ticket))
+            } else if let Some((batch_id, ticket, jobs)) =
+                q.begin_compile_batch(marked.as_slice(), AccessView::Slice(&[]))
+            {
+                Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
-                #[cfg(test)]
-                if let Some((batch_id, ticket, jobs)) = q.begin_compile_batch(marked.as_slice()) {
-                    Ok(StepAction::Compile(batch_id, ticket, jobs))
-                } else {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
-                        .map(|()| StepAction::Done)
-                }
-                #[cfg(not(test))]
-                {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
-                        .map(|()| StepAction::Done)
-                }
+                q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
+                    .map(|()| StepAction::Done)
             }
         };
 
@@ -1320,9 +1725,8 @@ pub(crate) fn synchronize_device(device: u32) -> Result<(), Failure> {
                 ticket.wait();
                 continue;
             }
-            #[cfg(test)]
             StepAction::Compile(batch_id, ticket, jobs) => {
-                let outcome = run_compile_jobs(jobs);
+                let outcome = run_compile_jobs(device, jobs);
                 let mut guard = lock_queue(ctx);
                 guard.queue_mut().finish_compile_batch(
                     ctx,
@@ -1376,19 +1780,13 @@ fn flush_thread_no_panic(device: u32, tid: ThreadId) {
 
             if let Some(ticket) = q.first_compiling_ticket(marked.as_slice()) {
                 Ok(StepAction::Wait(ticket))
+            } else if let Some((batch_id, ticket, jobs)) =
+                q.begin_compile_batch(marked.as_slice(), AccessView::Slice(&[]))
+            {
+                Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
-                #[cfg(test)]
-                if let Some((batch_id, ticket, jobs)) = q.begin_compile_batch(marked.as_slice()) {
-                    Ok(StepAction::Compile(batch_id, ticket, jobs))
-                } else {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
-                        .map(|()| StepAction::Done)
-                }
-                #[cfg(not(test))]
-                {
-                    q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
-                        .map(|()| StepAction::Done)
-                }
+                q.submit_marked_precompiled(ctx, marked.as_slice(), AccessView::Slice(&[]))
+                    .map(|()| StepAction::Done)
             }
         };
 
@@ -1397,9 +1795,8 @@ fn flush_thread_no_panic(device: u32, tid: ThreadId) {
                 ticket.wait();
                 continue;
             }
-            #[cfg(test)]
             Ok(StepAction::Compile(batch_id, ticket, jobs)) => {
-                let outcome = run_compile_jobs(jobs);
+                let outcome = run_compile_jobs(device, jobs);
                 let mut guard = lock_queue(ctx);
                 if guard
                     .queue_mut()
@@ -1444,7 +1841,10 @@ mod tests {
             id: GroupId(id),
             owner: std::thread::current().id(),
             state: GroupState::Open,
+            kind: GroupKind::Single,
             nodes: Vec::new(),
+            ext: Vec::new(),
+            plan: None,
             reads: reads.to_vec(),
             writes: writes.to_vec(),
         }
@@ -1509,9 +1909,16 @@ mod tests {
             reads: InlineVec::new(),
             writes: InlineVec::new(),
             outputs: InlineVec::new(),
+            pw: None,
+            place: None,
         };
         let mut q = DeviceQueue::new();
-        let mut g = Group::new(GroupId(1), std::thread::current().id(), node);
+        let mut g = Group::new(
+            GroupId(1),
+            std::thread::current().id(),
+            GroupKind::Single,
+            node,
+        );
         g.state = GroupState::Compiling(7);
         q.groups.push(g);
         let ticket = WaitTicket::new();
@@ -1564,6 +1971,8 @@ mod tests {
             reads: InlineVec::new(),
             writes: InlineVec::new(),
             outputs: InlineVec::new(),
+            pw: None,
+            place: None,
         };
         // G2 needs off-lock compilation (`compiled: None`).
         let n2 = IrNode {
@@ -1579,12 +1988,24 @@ mod tests {
             reads: InlineVec::new(),
             writes: InlineVec::new(),
             outputs: InlineVec::new(),
+            pw: None,
+            place: None,
         };
         let r1 = range(&t1);
         let r2 = range(&t2);
-        let mut g1 = Group::new(GroupId(1), std::thread::current().id(), n1);
+        let mut g1 = Group::new(
+            GroupId(1),
+            std::thread::current().id(),
+            GroupKind::Single,
+            n1,
+        );
         g1.writes.push(r1);
-        let mut g2 = Group::new(GroupId(2), std::thread::current().id(), n2);
+        let mut g2 = Group::new(
+            GroupId(2),
+            std::thread::current().id(),
+            GroupKind::Single,
+            n2,
+        );
         g2.writes.push(r2);
 
         let mut q = DeviceQueue::new();
@@ -1595,13 +2016,15 @@ mod tests {
         assert!(q.groups[0].needs_compile());
 
         let marked = [true, true];
-        let (batch_id, ticket, jobs) = q.begin_compile_batch(&marked).expect("batch started");
+        let (batch_id, ticket, jobs) = q
+            .begin_compile_batch(&marked, AccessView::Slice(&[]))
+            .expect("batch started");
         assert_eq!(jobs.len(), 1);
         assert_eq!(q.open_group_count(), 0);
         // Waiters touching only G1 (index 1) must still see the batch's WaitTicket.
         assert!(q.first_compiling_ticket(&[false, true]).is_some());
 
-        let compiled = run_compile_jobs(jobs);
+        let compiled = run_compile_jobs(0, jobs);
         q.finish_compile_batch(ctx, batch_id, &ticket, compiled, AccessView::Slice(&[]))
             .unwrap();
         assert_eq!(*order.lock().unwrap(), vec![1, 2]);

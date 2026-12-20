@@ -23,10 +23,11 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
 
 /// The kernels that the ROCm backend implements: with the `rocm` feature they reach the
 /// placeholder storage and panic there.
-const IMPLEMENTED: [&str; 47] = [
+const IMPLEMENTED: [&str; 48] = [
     "write_host",
     "read_host",
     "copy",
+    "concat",
     "fill",
     "upload",
     "download",
@@ -108,7 +109,7 @@ fn creation_and_copies() {
         drop(crate::tensor_with([1.0f32, 2.0], GPU))
     });
     reaches("copy", || gpu(&[2, 3]).transpose(0, 1).contiguous());
-    reaches("copy", || crate::concat(&[gpu(&[2]), gpu(&[3])], 0));
+    reaches("concat", || crate::concat(&[gpu(&[2]), gpu(&[3])], 0));
     reaches("copy", || F::pad(&gpu(&[2, 2]), &[1, 1], 0.0));
     reaches("fill", || {
         gpu(&[2]).fill_(3.0);

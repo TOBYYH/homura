@@ -727,7 +727,19 @@ fn in_place_ops_are_bitwise() {
                 continue; // in-place writes into a broadcast view are refused on both devices
             }
             p.cpu.add_(&q.cpu).mul_(&p.cpu).sub_(1);
-            p.gpu.add_(&q.gpu).mul_(&p.gpu).sub_(1);
+            // A fused F16 chain rounds once, at its store (review/M5.md §21.2); synchronizing
+            // after each op runs it op by op, as the CPU computes it. Other dtypes fuse to the
+            // same bits.
+            let step = || {
+                if dtype == DType::F16 {
+                    GPU.synchronize();
+                }
+            };
+            p.gpu.add_(&q.gpu);
+            step();
+            p.gpu.mul_(&p.gpu);
+            step();
+            p.gpu.sub_(1);
             assert_bitwise(&p.gpu, &p.cpu, &format!("in place {dtype} {}", p.name));
             p.cpu.clamp_(-1, 1);
             p.gpu.clamp_(-1, 1);

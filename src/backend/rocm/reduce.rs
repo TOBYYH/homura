@@ -161,6 +161,7 @@ pub(crate) fn reduce(op: ReduceOp, out: &TensorData, src: &TensorData, mask: &[b
         reads,
         writes,
         outputs,
+        None,
         &[],
     ));
 }
@@ -199,6 +200,7 @@ pub(crate) fn var(
         reads,
         writes,
         outputs,
+        None,
         &[],
     ));
 }
@@ -250,6 +252,7 @@ pub(crate) fn arg_reduce(
         reads,
         writes,
         outputs,
+        None,
         &[],
     ));
 }
@@ -334,6 +337,7 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
         reads,
         writes,
         outputs,
+        None,
         &[],
     ));
 }

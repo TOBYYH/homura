@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
+use super::fusion::PwInfo;
+use super::ir::{BufferAccess, CompactDesc, ConcatPart, FusibleOp, InlineVec, OutputSlot};
 use super::memory::DeviceBuffer;
 use super::queue::{record_fusible, run_immediate, run_opaque};
 use super::{Failure, expect, ffi};
@@ -296,9 +297,91 @@ pub(crate) fn try_copy_with_bump(
             reads,
             writes,
             outputs,
+            PwInfo::new("copy", dst, &[&src]),
             bumps,
         )
     }
+}
+
+/// Writes `parts` one after another along `dim` into `out` (which has their shape except along
+/// `dim`, where it has their total; no part is empty), or returns why the device didn't queue
+/// it. With fusion on, up to [`MAX_CONCAT_PARTS`](super::fusion::MAX_CONCAT_PARTS) parts of
+/// `out`'s dtype are one node, which may absorb the producers of its parts (§21.5); alone it
+/// queues the copies [`try_copy`] would.
+#[track_caller]
+pub(crate) fn try_concat(
+    out: &TensorData,
+    parts: &[&TensorData],
+    dim: usize,
+) -> Result<(), Failure> {
+    let slice = |start: usize, n: usize| {
+        let mut d = out.clone();
+        d.layout.offset = d.layout.offset_at(dim, start);
+        d.layout.shape[dim] = n;
+        d
+    };
+    // The entry is `concat` whichever path follows (the dispatch tests' fake storage stops here).
+    let all = || std::iter::once(out).chain(parts.iter().copied());
+    for t in all().filter(|t| t.layout.num_elements() > 0) {
+        buffer("concat", t);
+    }
+    // An empty part (or output) takes the copies, which skip it.
+    let pw = if parts.iter().all(|p| p.dtype == out.dtype)
+        && all().all(|t| t.layout.num_elements() > 0)
+    {
+        PwInfo::new_concat(out, parts, dim)
+    } else {
+        None
+    };
+    let Some(pw) = pw else {
+        let mut start = 0;
+        for p in parts {
+            let n = p.layout.shape[dim];
+            try_copy(&slice(start, n), p)?;
+            start += n;
+        }
+        return Ok(());
+    };
+    let flat = |x: &ffi::hmr_tensor_desc| x.ndim == 0 || (x.ndim == 1 && x.strides[0] == 1);
+    let size = out.dtype.size_in_bytes();
+    let mut copies = InlineVec::new();
+    let mut reads = InlineVec::new();
+    let mut start = 0;
+    for p in parts {
+        let n = p.layout.shape[dim];
+        let dst = slice(start, n);
+        let [d, s] = descs("concat", [&dst, p])?.expect("concat of an empty part");
+        let memcpy = (flat(&d) && flat(&s)).then(|| {
+            let bytes = dst.layout.num_elements() * size;
+            (
+                d.data as usize + d.offset as usize * size,
+                s.data as usize + s.offset as usize * size,
+                bytes,
+            )
+        });
+        copies.push(ConcatPart {
+            dst: CompactDesc::from_ffi(&d),
+            src: CompactDesc::from_ffi(&s),
+            memcpy,
+        });
+        reads.push(BufferAccess::from_tensor("concat", p));
+        start += n;
+    }
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("concat", out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("concat", out));
+    record_fusible(
+        device_index(out),
+        FusibleOp::Concat {
+            parts: Box::new(copies),
+        },
+        reads,
+        writes,
+        outputs,
+        Some(pw),
+        &[],
+    )
 }
 
 /// `value` converted to `dtype` as the CPU's `fill` converts it, its bytes in the low bytes of
@@ -357,6 +440,7 @@ pub(crate) fn try_fill_with_bump(
         reads,
         writes,
         outputs,
+        PwInfo::new("fill", dst, &[]),
         bumps,
     )
 }

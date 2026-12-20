@@ -1,10 +1,12 @@
 //! One ROCm launch for a parameter and its optimizer state.
 
-use super::context::exec;
 use super::copy::{buffer, device_index, dtype_code};
+use super::ir::BufferAccess;
+use super::queue::run_opaque;
 use super::{call, ffi};
 use crate::Device;
 use crate::backend::{DeviceFailure, rocm_result};
+use crate::storage::Storage;
 use crate::tensor::TensorData;
 use std::ffi::c_void;
 
@@ -47,31 +49,36 @@ fn ptr(d: &TensorData) -> *mut c_void {
     unsafe { buffer("optimizer step", d).ptr().add(offset).cast() }
 }
 
-/// A successful launch commits the same version increments as the individual tensor writes.
+/// A successful launch commits the same version increments as the individual tensor writes,
+/// atomically inside the coordinator's `RocmExec` critical section.
 #[track_caller]
 fn submit(
     kernel: &str,
     p: &TensorData,
+    g: &TensorData,
     written: &[(Option<&TensorData>, usize)],
     launch: impl FnOnce(ffi::hmr_context_t, i32, i64) -> ffi::hmr_status,
 ) -> Result<bool, DeviceFailure> {
-    let ctx = buffer(kernel, p).context();
-    exec(device_index(p), || {
-        let status = launch(
-            ctx.raw(),
-            dtype_code(p.dtype),
-            p.layout.num_elements() as i64,
-        );
-        rocm_result(call(status), p)?;
-        for &(data, count) in written {
-            if let Some(d) = data {
-                for _ in 0..count {
-                    d.storage.bump_version();
-                }
+    let mut reads = Vec::with_capacity(written.len() + 1);
+    let mut writes = Vec::with_capacity(written.len());
+    let mut bumps: Vec<(&Storage, usize)> = Vec::with_capacity(written.len());
+    reads.push(BufferAccess::from_tensor(kernel, g));
+    for &(data, count) in written {
+        if let Some(d) = data {
+            reads.push(BufferAccess::from_tensor(kernel, d));
+            writes.push(BufferAccess::from_tensor(kernel, d));
+            if count > 0 {
+                bumps.push((d.storage.as_ref(), count));
             }
         }
-        Ok(true)
-    })
+    }
+    let dt = dtype_code(p.dtype);
+    let n = p.layout.num_elements() as i64;
+    let res = run_opaque(device_index(p), &reads, &writes, &bumps, |ctx| {
+        call(launch(ctx.raw(), dt, n))
+    });
+    rocm_result(res, p)?;
+    Ok(true)
 }
 
 /// Whether `sgd_step` can take these operands directly (checked before allocating a new momentum
@@ -95,6 +102,7 @@ pub(crate) fn sgd_step(
     submit(
         "sgd_step",
         p,
+        g,
         &[(Some(p), 1), (buf, if o.initialize == 0 { 2 } else { 0 })],
         |ctx, dt, n| {
             // SAFETY: all operands are disjoint contiguous ranges of n elements of dtype dt
@@ -131,6 +139,7 @@ pub(crate) fn adam_step(
     submit(
         "adam_step",
         p,
+        g,
         &[
             (Some(p), param_writes),
             (Some(avg), 1),

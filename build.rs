@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=homura_rocm");
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=amdhip64");
+    println!("cargo:rustc-link-lib=dylib=hiprtc");
     println!("cargo:rustc-link-lib=dylib=stdc++");
     // Only for homura's own tests, examples and binaries: cargo doesn't pass link arguments to
     // dependent crates, whose programs need the ROCm library directory on the dynamic linker's

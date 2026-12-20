@@ -298,6 +298,12 @@ pub struct hmr_abi_info {
     pub adam_options_size: u32,
     pub adam_options_align: u32,
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct hmr_kernel {
+    _unused: [u8; 0],
+}
+pub type hmr_kernel_t = *mut hmr_kernel;
 unsafe extern "C" {
     pub fn hmr_last_error() -> *const ::core::ffi::c_char;
     pub fn hmr_device_count(count: *mut i32) -> hmr_status;
@@ -718,6 +724,40 @@ unsafe extern "C" {
     pub fn hmr_batch_norm_composite_forced() -> i32;
     pub fn hmr_built_archs() -> *const ::core::ffi::c_char;
     pub fn hmr_abi_check(out: *mut hmr_abi_info);
+    pub fn hmr_jit_version(
+        major: *mut i32,
+        minor: *mut i32,
+        runtime_version: *mut i32,
+    ) -> hmr_status;
+    pub fn hmr_jit_compile(
+        arch: *const ::core::ffi::c_char,
+        source: *const ::core::ffi::c_char,
+        name_expr: *const ::core::ffi::c_char,
+        options: *const *const ::core::ffi::c_char,
+        n_options: i32,
+        code_out: *mut *mut u8,
+        code_len_out: *mut usize,
+        lowered_out: *mut ::core::ffi::c_char,
+        lowered_cap: usize,
+    ) -> hmr_status;
+    pub fn hmr_jit_free_code(code: *mut u8);
+    pub fn hmr_jit_load(
+        device: i32,
+        code: *const u8,
+        code_len: usize,
+        kernel_name: *const ::core::ffi::c_char,
+        out: *mut hmr_kernel_t,
+    ) -> hmr_status;
+    pub fn hmr_jit_unload(kernel: hmr_kernel_t) -> hmr_status;
+    pub fn hmr_jit_launch(
+        ctx: hmr_context_t,
+        kernel: hmr_kernel_t,
+        grid: *const u32,
+        block: *const u32,
+        shared_mem: u32,
+        args: *mut *mut ::core::ffi::c_void,
+        n_args: i32,
+    ) -> hmr_status;
     pub fn hmr_test_fail_stream_create(n: i32);
     pub fn hmr_test_fail_after_probe(n: i32);
     pub fn hmr_test_fail_properties(n: i32);

@@ -156,7 +156,9 @@ impl DeviceFailure {
     pub(crate) fn into_alloc_error(self) -> AllocError {
         #[cfg(feature = "rocm")]
         {
-            if self.failure.status == rocm::OUT_OF_MEMORY {
+            // Deferred compilation/submission failures (even HMR_OUT_OF_MEMORY) are permanent
+            // device failures under D34 / R228 and never convert to recoverable AllocError.
+            if !self.failure.deferred && self.failure.status == rocm::OUT_OF_MEMORY {
                 return AllocError::OutOfMemory {
                     device: self.device,
                     requested: self.requested,
@@ -227,6 +229,30 @@ pub(crate) fn copy_unreported(dst: &TensorData, src: &TensorData) -> Result<(), 
     }
 }
 
+/// Like [`copy_unreported`], atomically incrementing `dst`'s version on success (without taking
+/// an outer reentrant ROCm lock; R224).
+#[track_caller]
+pub(crate) fn copy_unreported_in_place(
+    dst: &TensorData,
+    src: &TensorData,
+) -> Result<(), DeviceFailure> {
+    match dst.device() {
+        Device::Cpu => exec(dst, Some(src), || {
+            cpu::copy(dst, src);
+            dst.storage.bump_version();
+            Ok(())
+        }),
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => rocm_result(
+            rocm::try_copy_with_bump(dst, src, &[(dst.storage.as_ref(), 1)]),
+            dst,
+        ),
+        #[cfg(not(feature = "rocm"))]
+        Device::Rocm(i) => rocm_todo("copy", i),
+        Device::Meta => meta("copy"),
+    }
+}
+
 /// Sets every element of `dst` to `value`.
 ///
 /// # Panics
@@ -258,6 +284,30 @@ pub(crate) fn fill_unreported(dst: &TensorData, value: Scalar) -> Result<(), Dev
         }
         #[cfg(feature = "rocm")]
         Device::Rocm(_) => rocm_result(rocm::try_fill(dst, value), dst),
+        #[cfg(not(feature = "rocm"))]
+        Device::Rocm(i) => rocm_todo("fill", i),
+        Device::Meta => meta("fill"),
+    }
+}
+
+/// Like [`fill_unreported`], atomically incrementing `dst`'s version on success (without taking
+/// an outer reentrant ROCm lock; R224).
+#[track_caller]
+pub(crate) fn fill_unreported_in_place(
+    dst: &TensorData,
+    value: Scalar,
+) -> Result<(), DeviceFailure> {
+    match dst.device() {
+        Device::Cpu => exec(dst, None, || {
+            cpu::fill(dst, value);
+            dst.storage.bump_version();
+            Ok(())
+        }),
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => rocm_result(
+            rocm::try_fill_with_bump(dst, value, &[(dst.storage.as_ref(), 1)]),
+            dst,
+        ),
         #[cfg(not(feature = "rocm"))]
         Device::Rocm(i) => rocm_todo("fill", i),
         Device::Meta => meta("fill"),

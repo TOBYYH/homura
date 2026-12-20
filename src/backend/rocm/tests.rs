@@ -280,8 +280,20 @@ fn taking_the_cpu_lock_inside_a_rocm_lock_is_a_lock_order_violation() {
 /// effect on the statistics and the cache.
 static MEMORY: Mutex<()> = Mutex::new(());
 
-fn memory_lock() -> std::sync::MutexGuard<'static, ()> {
-    MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) struct MemoryGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for MemoryGuard {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = super::queue::synchronize_device(0);
+        }
+    }
+}
+
+pub(super) fn memory_lock() -> MemoryGuard {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = super::queue::synchronize_device(0);
+    MemoryGuard(guard)
 }
 
 fn rocm_storage(nbytes: usize) -> crate::storage::Storage {
@@ -375,6 +387,8 @@ fn zeros_are_zero_on_blocks_that_held_data() {
     for dtype in [DType::F32, DType::F16, DType::I64, DType::U8, DType::Bool] {
         let dirty = crate::full_with([1024], 1, (dtype, gpu));
         let ptr = dirty.data().storage.rocm_buffer().ptr();
+        // Flush the lazy fill so `dirty`'s block returns to the allocator on drop.
+        gpu.synchronize();
         drop(dirty);
         let z = crate::zeros_with([1024], (dtype, gpu));
         assert_eq!(z.data().storage.rocm_buffer().ptr(), ptr, "{dtype}");
@@ -410,6 +424,8 @@ fn nonzero_creation_overwrites_every_element_of_a_reused_block() {
     ] {
         let dirty = crate::full_with([1000], 7, (dtype, gpu));
         let ptr = dirty.data().storage.rocm_buffer().ptr();
+        // Flush the lazy fill so `dirty`'s block returns to the allocator on drop.
+        gpu.synchronize();
         drop(dirty);
         let t = crate::full_with([1000], 3, (dtype, gpu));
         assert_eq!(t.data().storage.rocm_buffer().ptr(), ptr, "{dtype}");
@@ -716,31 +732,99 @@ fn panic_message(f: impl FnOnce()) -> String {
     }
 }
 
-/// The `try_` functions return the device's lack of memory when the fill or the copy after
-/// their allocation fails, not only when the allocation does; nothing leaks, the source stays as
-/// it was, and the retry succeeds (review round 124, R148).
+/// Runs a unit test in an isolated child process with `HOMURA_ROCM_TEST_CASE=case` so tests
+/// that trigger permanent device failure under D34 / R228 / R231 cannot affect other tests.
+fn run_isolated_test(test_name: &str, case: &str, extra_env: &[(&str, &str)]) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env("HOMURA_ROCM_TEST_CASE", case);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "isolated test `{test_name}` (case `{case}`) failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// `TestJit` nodes model off-lock compilation, which `HOMURA_JIT=0` never performs: there a
+/// `TestJit` node is submitted when it is recorded, without calling its compile closure, so a
+/// test that waits inside that closure would hang. Under `HOMURA_JIT=0` this runs `test` again in
+/// a child process with `HOMURA_JIT=1` and returns `false`; the caller then returns.
+fn runs_with_jit(test: &str) -> bool {
+    if super::jit::jit_enabled() {
+        return true;
+    }
+    run_isolated_test(test, "jit_on", &[("HOMURA_JIT", "1")]);
+    false
+}
+
+/// The `try_` functions return `Error::OutOfMemory` when allocation or immediate host-device
+/// transfer staging runs out of memory (D22 / D34); deferred submission failures (even OOM)
+/// panic at flush and permanently fail the device (R228, verified in a child process).
 #[test]
 fn try_functions_return_a_kernel_that_runs_out_of_memory() {
     use crate::{DType, Device};
+    if let Ok(case) = std::env::var("HOMURA_ROCM_TEST_CASE") {
+        let gpu = Device::Rocm(0);
+        let src = crate::arange_with(6, (DType::F32, gpu));
+        let strided = src.reshape([2, 3]).transpose(0, 1);
+        match case.as_str() {
+            "deferred_try_ones_oom" => {
+                fail_data(1, true);
+                let msg = panic_message(|| {
+                    let t = crate::try_ones_with([5], (DType::F32, gpu)).unwrap();
+                    drop(t.to_vec::<f32>());
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed"),
+                    "{msg}"
+                );
+                assert!(msg.contains("out of memory"), "{msg}");
+                assert!(
+                    panic_message(|| drop(src.to_vec::<f32>()))
+                        .contains("an earlier asynchronous operation failed")
+                );
+            }
+            "deferred_try_to_f64_oom" => {
+                fail_data(1, true);
+                let msg = panic_message(|| {
+                    let t = src.try_to(DType::F64).unwrap();
+                    drop(t.to_vec::<f64>());
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed"),
+                    "{msg}"
+                );
+                assert!(msg.contains("out of memory"), "{msg}");
+            }
+            "deferred_strided_try_to_cpu_oom" => {
+                // `strided.try_to(Cpu)` records a fusible copy then flushes it on download:
+                // the deferred copy failure panics instead of returning `Err(OutOfMemory)` (R228).
+                fail_data(1, true);
+                let msg = panic_message(|| drop(strided.try_to(Device::Cpu)));
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed"),
+                    "{msg}"
+                );
+                assert!(msg.contains("out of memory"), "{msg}");
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
     let _lock = memory_lock();
     let gpu = Device::Rocm(0);
     let src = crate::arange_with(6, (DType::F32, gpu));
-    let strided = src.reshape([2, 3]).transpose(0, 1);
     let before = memory_stats(0).allocated;
-    // The fill of a new tensor.
-    fail_data(1, true);
-    assert_out_of_memory_for(crate::try_ones_with([5], (DType::F32, gpu)), 20);
-    fail_data(1, true);
-    assert_out_of_memory_for(crate::try_full_with([5], 3.0, (DType::F16, gpu)), 10);
-    // A conversion on the GPU.
-    fail_data(1, true);
-    assert_out_of_memory_for(src.try_to(DType::F64), 48);
-    fail_data(1, true);
-    assert_out_of_memory_for(strided.try_to(DType::I8), 6);
-    // The contiguous copy of a strided GPU tensor on its way to the CPU.
-    fail_data(1, true);
-    assert_out_of_memory_for(strided.try_to(Device::Cpu), 24);
-    // The transfers themselves (HIP's staging).
+    // Allocation-stage OOM (malloc / memset) is recoverable without poisoning the device.
+    super::memory::inject_memset_failures(1);
+    assert_out_of_memory_for(crate::try_zeros_with([5], (DType::F32, gpu)), 20);
+    // Immediate H2D / D2H transfers (HIP staging OOM) are recoverable without poisoning.
     fail_data(1, true);
     assert_out_of_memory_for(src.try_to(Device::Cpu), 24);
     fail_data(1, true);
@@ -755,70 +839,126 @@ fn try_functions_return_a_kernel_that_runs_out_of_memory() {
     assert_eq!(full.to_vec::<f32>(), [3.0; 5]);
     let wide = src.try_to(DType::F64).unwrap();
     assert_eq!(wide.to_vec::<f64>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-    let host = strided.try_to(Device::Cpu).unwrap();
+    let host = src
+        .reshape([2, 3])
+        .transpose(0, 1)
+        .try_to(Device::Cpu)
+        .unwrap();
     assert_eq!(host.to_vec::<f32>(), [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+
+    for case in [
+        "deferred_try_ones_oom",
+        "deferred_try_to_f64_oom",
+        "deferred_strided_try_to_cpu_oom",
+    ] {
+        run_isolated_test(
+            "backend::rocm::tests::try_functions_return_a_kernel_that_runs_out_of_memory",
+            case,
+            &[],
+        );
+    }
 }
 
-/// The entry points that can't return a failure panic for it: running out of memory like a
-/// refused allocation, other failures with HIP's message. A failed in-place write changes
-/// neither the data nor the version (review round 124, R148 and R149).
+/// Immediate data failures panic without poisoning the device; deferred submission failures
+/// (fill, copy, in-place writes) panic on flush with `"an earlier asynchronous operation failed"`
+/// and poison the device (verified in isolated child processes; D34 / R214 / R228).
 #[test]
 fn failed_data_operations_panic_and_in_place_writes_keep_their_version() {
     use crate::{DType, Device};
+    if let Ok(case) = std::env::var("HOMURA_ROCM_TEST_CASE") {
+        let gpu = Device::Rocm(0);
+        let t = crate::arange_with(4, (DType::F32, gpu));
+        let other = crate::full_with([4], 9.0, (DType::F32, gpu));
+        gpu.synchronize();
+        let (oom, text) = if case.ends_with("_oom") {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        let base = case.trim_end_matches("_oom");
+        match base {
+            "ones_flush" => {
+                fail_data(1, oom);
+                let msg = panic_message(|| {
+                    let out = crate::ones_with([3], gpu);
+                    drop(out.to_vec::<f32>());
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+                    "{msg}"
+                );
+                assert!(panic_message(|| drop(t.to_vec::<f32>())).contains(text));
+            }
+            "to_f64_flush" => {
+                fail_data(1, oom);
+                let msg = panic_message(|| {
+                    let out = t.to(DType::F64);
+                    drop(out.to_vec::<f64>());
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+                    "{msg}"
+                );
+            }
+            "fill_in_place_flush" => {
+                fail_data(1, oom);
+                let msg = panic_message(|| {
+                    t.fill_(5.0);
+                    drop(t.to_vec::<f32>());
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+                    "{msg}"
+                );
+            }
+            "copy_in_place_opaque" => {
+                let v0 = t.data().storage.version();
+                fail_data(1, oom);
+                let msg = panic_message(|| {
+                    t.copy_(&other);
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+                    "{msg}"
+                );
+                // Opaque copy failed before version commit.
+                assert_eq!(t.data().storage.version(), v0);
+                assert!(panic_message(|| drop(t.to_vec::<f32>())).contains(text));
+            }
+            "recorded_copy_opaque" => {
+                let x = crate::ones([4]);
+                x.requires_grad_(true);
+                let y = x.to(gpu);
+                fail_data(1, oom);
+                let msg = panic_message(|| {
+                    y.copy_(&other);
+                });
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+                    "{msg}"
+                );
+                assert_eq!(y.grad_fn().unwrap().name(), "ToCopyBackward0");
+                assert_eq!(y.version(), 0);
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
     let _lock = memory_lock();
     let gpu = Device::Rocm(0);
     let t = crate::arange_with(4, (DType::F32, gpu));
     let other = crate::full_with([4], 9.0, (DType::F32, gpu));
+    gpu.synchronize();
     let version = t.data().storage.version();
     for (out_of_memory, text) in [(true, "out of memory"), (false, "invalid resource handle")] {
-        fail_data(1, out_of_memory);
-        assert!(panic_message(|| drop(crate::ones_with([3], gpu))).contains(text));
-        fail_data(1, out_of_memory);
-        assert!(panic_message(|| drop(t.to(DType::F64))).contains(text));
-        fail_data(1, out_of_memory);
-        assert!(
-            panic_message(|| {
-                t.fill_(5.0);
-            })
-            .contains(text)
-        );
-        fail_data(1, out_of_memory);
-        assert!(
-            panic_message(|| {
-                t.copy_(&other);
-            })
-            .contains(text)
-        );
+        // Immediate host readback and H2D upload do not poison the device.
         fail_data(1, out_of_memory);
         assert!(panic_message(|| drop(t.to_vec::<f32>())).contains(text));
         fail_data(1, out_of_memory);
         assert!(panic_message(|| drop(crate::arange_with(3, gpu))).contains(text));
     }
-    // Recorded writes: the failure comes back through the recording, which records nothing.
-    let x = crate::ones([4]);
-    x.requires_grad_(true);
-    let y = x.to(gpu);
-    for out_of_memory in [true, false] {
-        fail_data(1, out_of_memory);
-        let _ = panic_message(|| {
-            y.copy_(&other);
-        });
-        fail_data(1, out_of_memory);
-        let _ = panic_message(|| {
-            y.add_(&other);
-        });
-        fail_data(1, out_of_memory);
-        let _ = panic_message(|| {
-            y.fill_(2.0);
-        });
-    }
     fail_data(0, false);
-    assert_eq!(y.grad_fn().unwrap().name(), "ToCopyBackward0");
-    assert_eq!((y.version(), y.to_vec::<f32>()), (0, vec![1.0; 4]));
-    y.copy_(&other);
-    assert_eq!(y.grad_fn().unwrap().name(), "CopyBackwards");
-    assert_eq!(y.version(), 1);
-
     assert_eq!(t.data().storage.version(), version);
     assert_eq!(t.to_vec::<f32>(), [0.0, 1.0, 2.0, 3.0]);
     t.fill_(5.0);
@@ -826,6 +966,22 @@ fn failed_data_operations_panic_and_in_place_writes_keep_their_version() {
     t.copy_(&other);
     assert_eq!(t.data().storage.version(), version + 2);
     assert_eq!(t.to_vec::<f32>(), [9.0; 4]);
+
+    for case in [
+        "ones_flush",
+        "ones_flush_oom",
+        "to_f64_flush",
+        "fill_in_place_flush",
+        "copy_in_place_opaque",
+        "copy_in_place_opaque_oom",
+        "recorded_copy_opaque",
+    ] {
+        run_isolated_test(
+            "backend::rocm::tests::failed_data_operations_panic_and_in_place_writes_keep_their_version",
+            case,
+            &[],
+        );
+    }
 }
 
 #[test]
@@ -887,6 +1043,40 @@ fn optimizer_launch_failure_does_not_advance_adam_state() {
     use crate::Device;
     use crate::nn::Parameter;
     use crate::optim::{AdamW, Optimizer};
+    if std::env::var("HOMURA_ROCM_TEST_CASE").as_deref() == Ok("fail_step") {
+        let gpu = Device::Rocm(0);
+        let p = Parameter::new(crate::tensor([2.0f32, 3.0]).to(gpu));
+        p.set_grad(Some(crate::ones_with([2], gpu)));
+        let mut opt = AdamW::new([p.clone()], 0.01).amsgrad(true);
+        opt.step();
+        let versions = |opt: &AdamW| {
+            let s = opt.state(&p).unwrap();
+            [
+                p.version(),
+                s.step().version(),
+                s.exp_avg().version(),
+                s.exp_avg_sq().version(),
+                s.max_exp_avg_sq().unwrap().version(),
+            ]
+        };
+        let step_before = opt.state(&p).unwrap().step().to_vec::<f32>();
+        let v_before = versions(&opt);
+        fail_data(1, false);
+        let msg = panic_message(|| opt.step());
+        assert!(
+            msg.contains("an earlier asynchronous operation failed"),
+            "{msg}"
+        );
+        assert!(msg.contains("invalid resource handle"), "{msg}");
+        // Failed opaque submission commits neither the CPU step counter nor GPU state versions.
+        assert_eq!(versions(&opt), v_before);
+        assert_eq!(opt.state(&p).unwrap().step().to_vec::<f32>(), step_before);
+        assert!(
+            panic_message(|| drop(p.to_vec::<f32>()))
+                .contains("an earlier asynchronous operation failed")
+        );
+        return;
+    }
     let _lock = memory_lock();
     let gpu = Device::Rocm(0);
     let p = Parameter::new(crate::tensor([2.0f32, 3.0]).to(gpu));
@@ -905,10 +1095,6 @@ fn optimizer_launch_failure_does_not_advance_adam_state() {
         .map(|t| (t.version(), t.to_vec::<f32>()))
     };
     let before = snapshot(&opt);
-    fail_data(1, false);
-    let msg = panic_message(|| opt.step());
-    assert!(msg.contains("invalid resource handle"), "{msg}");
-    assert_eq!(snapshot(&opt), before);
     opt.step();
     for ((version, _), ((previous, _), increment)) in snapshot(&opt)
         .into_iter()
@@ -916,6 +1102,11 @@ fn optimizer_launch_failure_does_not_advance_adam_state() {
     {
         assert_eq!(version, previous + increment);
     }
+    run_isolated_test(
+        "backend::rocm::tests::optimizer_launch_failure_does_not_advance_adam_state",
+        "fail_step",
+        &[],
+    );
 }
 
 #[test]
@@ -1136,17 +1327,34 @@ fn in_place_elementwise_versions_match_the_cpu() {
         assert_eq!(t.to_vec::<f32>(), [1.0, 3.0, 5.0, 5.0, 5.0, 5.0]);
     }
     let gpu = Device::Rocm(0);
+    if std::env::var("HOMURA_ROCM_TEST_CASE").as_deref() == Ok("fail_add_") {
+        let t = crate::arange_with(6, (DType::F32, gpu));
+        fail_data(1, false);
+        let msg = panic_message(|| {
+            t.add_(1.0);
+            drop(t.to_vec::<f32>());
+        });
+        assert!(
+            msg.contains("an earlier asynchronous operation failed")
+                && msg.contains("invalid resource handle"),
+            "{msg}"
+        );
+        assert!(
+            panic_message(|| gpu.synchronize())
+                .contains("an earlier asynchronous operation failed")
+        );
+        return;
+    }
     let t = crate::arange_with(6, (DType::F32, gpu));
     let v0 = t.data().storage.version();
-    fail_data(1, false);
-    assert!(
-        panic_message(|| {
-            t.add_(1.0);
-        })
-        .contains("invalid resource handle")
+    t.add_(1.0);
+    assert_eq!(t.data().storage.version(), v0 + 1);
+    assert_eq!(t.to_vec::<f32>(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    run_isolated_test(
+        "backend::rocm::tests::in_place_elementwise_versions_match_the_cpu",
+        "fail_add_",
+        &[],
     );
-    assert_eq!(t.data().storage.version(), v0);
-    assert_eq!(t.to_vec::<f32>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
 }
 
 /// The shapes of `PLAN_SHAPES` in `tests/rocm_reduce.rs` reach the plans they are meant to:
@@ -3883,6 +4091,7 @@ fn half_conv_c6g_reorder_ignores_extra_blocks() {
     });
     let dw_data = dw.data();
     let ctx = super::copy::buffer("c6g_test", &dw_data).context();
+    gpu.synchronize();
 
     // SAFETY: valid device buffers sized for `d` plus `margin` sentinel elements after `dW`.
     unsafe { ffi::hmr_test_conv_extra_blocks(37) };
@@ -4323,6 +4532,8 @@ fn step9_conv_wrw_extra_blocks_leave_sentinel_untouched() {
                 (dtype, gpu),
             )
         };
+        // Direct raw FFI call below bypasses the lazy queue; flush `x` and `in_other` first.
+        gpu.synchronize();
         let path = conv_path(name);
         let run = |extra: u32| -> crate::Tensor {
             let out = if dtype == crate::DType::F16 {
@@ -4535,22 +4746,42 @@ fn conv_paths_can_be_forced_and_descriptions_are_checked() {
     }
 }
 
-/// The convolutions of a failed launch panic with the device's message (`hmr_test_fail_data`),
-/// and the calls that queue work are counted per direction.
+/// The convolutions of a failed launch panic with the D34 deferred failure message and poison
+/// the device (verified in child processes), and the calls that queue work are counted per
+/// direction.
 #[test]
 fn failed_convolutions_panic() {
     use crate::nn::functional::conv2d;
+    if let Ok(case) = std::env::var("HOMURA_ROCM_TEST_CASE") {
+        let gpu = crate::Device::Rocm(0);
+        let x = crate::ones_with([1, 2, 5, 5], gpu);
+        let w = crate::ones_with([3, 2, 3, 3], gpu);
+        // Flush `ones_with` before injecting the conv failure so conv itself hits `fail_data`.
+        gpu.synchronize();
+        let before = super::conv::calls();
+        let (oom, text) = if case == "oom" {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        fail_data(1, oom);
+        let msg = panic_message(|| drop(conv2d(&x, &w, None, Default::default())));
+        assert!(
+            msg.contains("an earlier asynchronous operation failed") && msg.contains(text),
+            "{msg}"
+        );
+        assert_eq!(super::conv::calls(), before);
+        assert!(
+            panic_message(|| drop(x.to_vec::<f32>()))
+                .contains("an earlier asynchronous operation failed")
+        );
+        return;
+    }
     let _lock = memory_lock();
     let gpu = crate::Device::Rocm(0);
     let x = crate::ones_with([1, 2, 5, 5], gpu);
     let w = crate::ones_with([3, 2, 3, 3], gpu);
     let before = super::conv::calls();
-    for (out_of_memory, text) in [(true, "out of memory"), (false, "invalid resource handle")] {
-        fail_data(1, out_of_memory);
-        assert!(panic_message(|| drop(conv2d(&x, &w, None, Default::default()))).contains(text));
-    }
-    fail_data(0, false);
-    assert_eq!(super::conv::calls(), before);
     let y = conv2d(&x, &w, None, Default::default());
     assert_eq!(y.to_vec::<f32>(), [18.0; 27]);
     let after = super::conv::calls();
@@ -4562,6 +4793,9 @@ fn failed_convolutions_panic() {
         ],
         [1, 0, 0]
     );
+    for case in ["oom", "hip"] {
+        run_isolated_test("backend::rocm::tests::failed_convolutions_panic", case, &[]);
+    }
 }
 
 /// A batch norm description of the contiguous 3-D F32 input `x` (reductions over all but
@@ -4609,11 +4843,14 @@ fn batch_norm_descriptions_are_checked() {
         bytes
     };
     let stats = |d: &ffi::hmr_batch_norm_desc| {
-        // SAFETY: the descriptions' buffers hold C floats each on the device (no workspace).
-        status(unsafe { ffi::hmr_batch_norm_stats(ctx.raw(), d, std::ptr::null_mut(), 0) })
+        super::exec(0, || {
+            // SAFETY: the descriptions' buffers hold C floats each on the device (no workspace).
+            status(unsafe { ffi::hmr_batch_norm_stats(ctx.raw(), d, std::ptr::null_mut(), 0) })
+        })
     };
     let x = crate::ones_with([4, 3, 5], gpu);
     let buffers = crate::zeros_with([6 * 3], gpu);
+    gpu.synchronize();
     let d = batch_norm_desc(&x, &buffers);
     assert_eq!(workspace(&d, 0), 0);
     assert_eq!(stats(&d), "ok");
@@ -4629,32 +4866,43 @@ fn batch_norm_descriptions_are_checked() {
     // A plan with chunks needs its workspace.
     let big = crate::ones_with([64, 2, 4096], gpu);
     let big_buffers = crate::zeros_with([6 * 2], gpu);
+    gpu.synchronize();
     let d = batch_norm_desc(&big, &big_buffers);
     assert!(workspace(&d, 0) > 0 && workspace(&d, 1) > 0);
     assert_eq!(stats(&d), "a batch norm's workspace is too small");
-    // SAFETY: as above.
-    let back = status(unsafe {
-        ffi::hmr_batch_norm_backward_reduce(ctx.raw(), &d, std::ptr::null_mut(), 0)
+    let back = super::exec(0, || {
+        // SAFETY: as above.
+        status(unsafe {
+            ffi::hmr_batch_norm_backward_reduce(ctx.raw(), &d, std::ptr::null_mut(), 0)
+        })
     });
     assert_eq!(back, "a batch norm's workspace is too small");
     // The elementwise entries need [N, C, ...] operands with C channels.
     let flat = crate::ones_with([12], gpu);
+    gpu.synchronize();
     let [o] = super::copy::descs("test", [&flat.data()]).unwrap().unwrap();
     let a = super::copy::buffer("test", &buffers.data()).ptr().cast();
-    // SAFETY: as above.
-    let apply = status(unsafe { ffi::hmr_batch_norm_apply(ctx.raw(), &o, &o, a, a, 3) });
+    let apply = super::exec(0, || {
+        // SAFETY: as above.
+        status(unsafe { ffi::hmr_batch_norm_apply(ctx.raw(), &o, &o, a, a, 3) })
+    });
     assert_eq!(apply, "a batch norm's output isn't [N, C, ...]");
     let d = batch_norm_desc(&x, &buffers);
-    // SAFETY: as above.
-    let input = status(unsafe { ffi::hmr_batch_norm_backward_input(ctx.raw(), &o, &o, &o, &d) });
+    let input = super::exec(0, || {
+        // SAFETY: as above.
+        status(unsafe { ffi::hmr_batch_norm_backward_input(ctx.raw(), &o, &o, &o, &d) })
+    });
     assert_eq!(input, "a batch norm's gradient isn't [N, C, ...]");
     // The running statistics need C elements.
     let two = crate::ones_with([2], gpu);
+    gpu.synchronize();
     let [r] = super::copy::descs("test", [&two.data()]).unwrap().unwrap();
     let mut e = d;
     (e.running_mean, e.running_var) = (r, r);
-    // SAFETY: as above.
-    let eval = status(unsafe { ffi::hmr_batch_norm_eval_stats(ctx.raw(), &e, 0) });
+    let eval = super::exec(0, || {
+        // SAFETY: as above.
+        status(unsafe { ffi::hmr_batch_norm_eval_stats(ctx.raw(), &e, 0) })
+    });
     assert_eq!(eval, "running mean of the wrong size");
     // HMR_BN_UPDATE in hmr_batch_norm_stats must also validate running_mean / running_var
     // (size, ndim, dtype, and non-null data).
@@ -4669,6 +4917,7 @@ fn batch_norm_descriptions_are_checked() {
         stats(&upd)
     );
     let three_f16 = crate::ones_with([3], (crate::DType::F16, gpu));
+    gpu.synchronize();
     let [r16] = super::copy::descs("test", [&three_f16.data()])
         .unwrap()
         .unwrap();
@@ -4717,19 +4966,34 @@ fn failed_batch_norms_panic() {
         c
     };
     let before = calls();
-    for (out_of_memory, text) in [(true, "out of memory"), (false, "invalid resource handle")] {
-        fail_data(1, out_of_memory);
+    if let Ok(case) = std::env::var("HOMURA_ROCM_TEST_CASE") {
+        gpu.synchronize();
+        let before = calls();
+        let (oom, text) = if case == "oom" {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        fail_data(1, oom);
         let message =
             panic_message(|| drop(batch_norm(&x, Some(&rm), Some(&rv), None, None, training)));
-        assert!(message.contains(text), "{message}");
-        assert_eq!(rm.to_vec::<f32>(), [0.0; 3]);
-        assert_eq!(rv.to_vec::<f32>(), [1.0; 3]);
+        assert!(
+            message.contains("an earlier asynchronous operation failed") && message.contains(text),
+            "{message}"
+        );
+        assert_eq!(calls(), before);
+        assert!(
+            panic_message(|| drop(rm.to_vec::<f32>()))
+                .contains("an earlier asynchronous operation failed")
+        );
+        return;
     }
-    fail_data(0, false);
-    assert_eq!(calls(), before);
     batch_norm(&x, Some(&rm), Some(&rv), None, None, training);
     assert!(rm.to_vec::<f32>().iter().all(|&v| v != 0.0));
     assert_eq!(calls()[0] - before[0], 1);
+    for case in ["oom", "hip"] {
+        run_isolated_test("backend::rocm::tests::failed_batch_norms_panic", case, &[]);
+    }
 }
 
 /// The F32 Winograd selection follows rocm-exp's K9 rules (conv/k9b_rules.py) on the 37 K9b
@@ -4911,7 +5175,12 @@ fn module_try_to_is_all_or_nothing_on_the_gpu() {
     use crate::{DType, Device};
     let _lock = memory_lock();
     let gpu = Device::Rocm(0);
-    let allocated = || Some(memory_stats(0).allocated);
+    let allocated = || {
+        // Flush any uncommitted open groups left by a rolled-back lazy copy before checking for
+        // leaks (M5 §5.1: buffers held by open groups are returned on group closure).
+        gpu.synchronize();
+        Some(memory_stats(0).allocated)
+    };
     let up =
         check_try_to_is_all_or_nothing(Device::Cpu, gpu.into(), &[gpu, Device::Cpu], &allocated);
     let cast_up = check_try_to_is_all_or_nothing(
@@ -4950,6 +5219,7 @@ fn module_try_to_returns_a_real_refusal_of_the_driver() {
     drop(source);
     assert_eq!(huge.shape(), [elements]);
     let model = vec![small.clone(), huge.clone()];
+    gpu.synchronize();
     let before = memory_stats(0);
     match model.try_to(gpu) {
         Err(crate::Error::OutOfMemory(e)) => {
@@ -4962,6 +5232,7 @@ fn module_try_to_returns_a_real_refusal_of_the_driver() {
     assert_eq!((small.device(), huge.device()), (Device::Cpu, Device::Cpu));
     assert_eq!(small.to_vec::<f32>(), [1.0, 2.0]);
     assert_eq!(huge.dtype(), DType::F32);
+    gpu.synchronize();
     assert_eq!(memory_stats(0).allocated, before.allocated);
     // The device still works: the small parameter alone moves.
     vec![small.clone()].try_to(gpu).unwrap();
@@ -5020,5 +5291,728 @@ fn linear_weight_gradients_are_taken_over_on_the_gpu() {
                 "{what}"
             );
         }
+    }
+    if std::env::var("HOMURA_JIT").as_deref() != Ok("0") {
+        // Verify R236 also holds under `HOMURA_JIT=0`.
+        run_isolated_test(
+            "backend::rocm::tests::linear_weight_gradients_are_taken_over_on_the_gpu",
+            "jit_off",
+            &[("HOMURA_JIT", "0")],
+        );
+    }
+}
+
+// ===========================================================================
+// M5 Step 2: hipRTC runtime, two-level cache, lazy IR queue, buffer lifetimes,
+// concurrency re-check (R224), bounded memory (R225), thread-exit teardown
+// (R229), whole-device failure cancellation (R231), staging ring (R217).
+// ===========================================================================
+
+/// Real GPU hipRTC compile + launch (`pad_grid` slow-window size), memory vs disk cache hits,
+/// corrupt disk cache auto-rebuild, template `name_expr`, compile error log, and `compile_batch`.
+#[test]
+fn jit_hiprtc_compile_launch_and_two_level_cache() {
+    use super::jit::{CacheSource, KernelCache, KernelSpec, compile_batch, hiprtc_version};
+    use crate::{DType, Device, Tensor};
+    use std::ffi::c_void;
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let arch = super::properties(0).arch;
+    let ver = hiprtc_version().expect("hiprtc version");
+    assert!(ver.hiprtc_major >= 1 && ver.hip_runtime > 0);
+
+    let dir = std::env::temp_dir().join(format!("homura-step2-jit-gpu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let src = r#"
+extern "C" __global__ void add_const_f32(float* out, const float* inp, float c, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = inp[i] + c;
+}
+"#;
+    let spec = KernelSpec {
+        arch: arch.clone(),
+        source: src.to_string(),
+        kernel_name: "add_const_f32".to_string(),
+        name_expr: None,
+        options: vec![],
+    };
+    let key = spec.key(ver);
+    let cache = KernelCache::new();
+    let (k1, s1) = cache
+        .get_or_compile(0, &spec, key, Some(&dir))
+        .expect("cold compile");
+    assert_eq!(s1, CacheSource::Compiled);
+    let (k2, s2) = cache
+        .get_or_compile(0, &spec, key, Some(&dir))
+        .expect("memory hit");
+    assert_eq!(s2, CacheSource::Memory);
+    assert!(std::sync::Arc::ptr_eq(&k1, &k2));
+    assert!(cache.get_ready(0, key).is_some());
+
+    // Launch with 65536 total threads (inside ROCm 10.2 slow window) to exercise `pad_grid`.
+    let n = 65536usize;
+    let x = crate::arange_with(n as i64, (DType::F32, gpu));
+    let y = Tensor::uninit_on(crate::Shape::new(&[n]), DType::F32, gpu);
+    gpu.synchronize();
+    let mut out_ptr: *mut c_void = y.data().storage.rocm_buffer().ptr().cast();
+    let mut inp_ptr: *const c_void = x.data().storage.rocm_buffer().ptr().cast();
+    let mut c_val: f32 = 3.5;
+    let mut n_i64: i64 = n as i64;
+    let mut args: [*mut c_void; 4] = [
+        (&mut out_ptr as *mut *mut c_void).cast(),
+        (&mut inp_ptr as *mut *const c_void).cast(),
+        (&mut c_val as *mut f32).cast(),
+        (&mut n_i64 as *mut i64).cast(),
+    ];
+    let ctx = super::context(0);
+    super::exec(0, || {
+        // SAFETY: arguments match `add_const_f32(float*, const float*, float, long long)`.
+        unsafe { k1.launch(&ctx, [(n / 256) as u32, 1, 1], [256, 1, 1], 0, &mut args) }
+    })
+    .expect("jit launch");
+    let got = y.to_vec::<f32>();
+    assert_eq!(got[0], 3.5);
+    assert_eq!(got[n - 1], (n - 1) as f32 + 3.5);
+
+    // Fresh in-memory cache pointing to the same disk directory hits the disk cache.
+    let cache2 = KernelCache::new();
+    let (_k_disk, s_disk) = cache2
+        .get_or_compile(0, &spec, key, Some(&dir))
+        .expect("disk hit");
+    assert_eq!(s_disk, CacheSource::Disk);
+
+    // Corrupt the disk cache file: a fresh cache rejects it, deletes it, and recompiles.
+    let cache_file = dir.join(format!("{}.hsaco.cache", key.hex()));
+    let mut bytes = std::fs::read(&cache_file).unwrap();
+    *bytes.last_mut().unwrap() ^= 0xaa;
+    std::fs::write(&cache_file, &bytes).unwrap();
+    let cache3 = KernelCache::new();
+    let (_k_re, s_re) = cache3
+        .get_or_compile(0, &spec, key, Some(&dir))
+        .expect("recompile after corruption");
+    assert_eq!(s_re, CacheSource::Compiled);
+
+    // Template `name_expr` (`hiprtcAddNameExpression` / `hiprtcGetLoweredName`) + `compile_batch`.
+    let tmpl_src = r#"
+template <int K>
+__global__ void scale_k(float* out, const float* inp, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = inp[i] * (float)K;
+}
+"#;
+    let spec_a = KernelSpec {
+        arch: arch.clone(),
+        source: tmpl_src.to_string(),
+        kernel_name: String::new(),
+        name_expr: Some("scale_k<3>".to_string()),
+        options: vec![],
+    };
+    let spec_b = KernelSpec {
+        arch: arch.clone(),
+        source: tmpl_src.to_string(),
+        kernel_name: String::new(),
+        name_expr: Some("scale_k<5>".to_string()),
+        options: vec![],
+    };
+    let jobs = vec![
+        (spec_a.clone(), spec_a.key(ver)),
+        (spec_b.clone(), spec_b.key(ver)),
+    ];
+    let batch = compile_batch(&cache3, 0, &jobs, Some(&dir)).expect("parallel batch compile");
+    assert_eq!(batch.len(), 2);
+    let x_small = crate::tensor([1.0f32, 2.0, 3.0, 4.0]).to(gpu);
+    let y_small = Tensor::uninit_on(crate::Shape::new(&[4]), DType::F32, gpu);
+    gpu.synchronize();
+    let mut op: *mut c_void = y_small.data().storage.rocm_buffer().ptr().cast();
+    let mut ip: *const c_void = x_small.data().storage.rocm_buffer().ptr().cast();
+    let mut ns: i64 = 4;
+    let mut targs: [*mut c_void; 3] = [
+        (&mut op as *mut *mut c_void).cast(),
+        (&mut ip as *mut *const c_void).cast(),
+        (&mut ns as *mut i64).cast(),
+    ];
+    super::exec(0, || {
+        // SAFETY: arguments match `scale_k<3>(float*, const float*, long long)`.
+        unsafe {
+            batch[0]
+                .1
+                .launch(&ctx, [1, 1, 1], [64, 1, 1], 0, &mut targs)
+        }
+    })
+    .expect("template launch");
+    assert_eq!(y_small.to_vec::<f32>(), [3.0, 6.0, 9.0, 12.0]);
+
+    // Invalid source returns a descriptive compile error.
+    let bad = KernelSpec {
+        arch,
+        source: "extern \"C\" __global__ void broken( { }".to_string(),
+        kernel_name: "broken".to_string(),
+        name_expr: None,
+        options: vec![],
+    };
+    let err = cache3
+        .get_or_compile(0, &bad, bad.key(ver), None)
+        .unwrap_err();
+    assert!(
+        err.message.contains("hiprtcCompileProgram"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R215 buffer ownership stress: intermediate tensors dropped before group closure stay alive
+/// until stream submission, return to the caching allocator immediately afterward, and reuse of
+/// those blocks by newly recorded nodes produces exact CPU bits (also under debug poison).
+#[test]
+fn lazy_buffer_lifetime_and_early_drop_stress() {
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    gpu.synchronize();
+    let base_alloc = memory_stats(0).allocated;
+    let (_, _, stats_before) = super::queue::snapshot_queue(0);
+
+    let x_cpu = crate::arange(256).to(DType::F32);
+    let x = x_cpu.to(gpu);
+    // Record a chain whose intermediates are dropped immediately before any flush, then feed the
+    // final output into a cross-group opaque consumer (`flip`) and drop the intermediate too.
+    let mut outs = Vec::new();
+    for step in 0..32 {
+        let a = x.add(step as f32);
+        let b = a.mul(2.0);
+        drop(a); // Dead intermediate inside the open group.
+        let c = b.sub(1.0);
+        drop(b); // Dead intermediate inside the open group.
+        let flipped = c.flip([0]); // Opaque consumer closes the group, reading `c`.
+        drop(c); // User dropped `c` right after `flip`.
+        // Immediately allocate & record another tensor that can reuse the freed blocks.
+        let reused = flipped.add(0.5);
+        drop(flipped);
+        outs.push(reused);
+    }
+    let last = outs.pop().unwrap();
+    drop(outs);
+    let got = last.to_vec::<f32>();
+    let expected: Vec<f32> = (0..256)
+        .rev()
+        .map(|i| ((i as f32 + 31.0) * 2.0 - 1.0) + 0.5)
+        .collect();
+    assert_eq!(got, expected);
+    drop(last);
+    drop(x);
+    gpu.synchronize();
+    assert_eq!(memory_stats(0).allocated, base_alloc);
+    if super::jit::jit_enabled() {
+        let (_, _, stats_after) = super::queue::snapshot_queue(0);
+        assert!(
+            stats_after.dead_outputs_closed > stats_before.dead_outputs_closed,
+            "dropped intermediates should be accounted as dead outputs on group closure"
+        );
+        assert!(
+            stats_after.live_outputs_closed > stats_before.live_outputs_closed,
+            "live/consumed outputs should be accounted on group closure"
+        );
+    }
+}
+
+/// R224: off-lock compilation must not block independent threads, must serialize dependent
+/// readbacks / in-place writes / `synchronize()`, and must re-check concurrent conflicts
+/// published during the off-lock compile gap before recording the triggering request.
+#[test]
+fn off_lock_compile_concurrency_and_recheck_on_reentry() {
+    use super::ir::{BufferAccess, InlineVec, OutputSlot, TestJitNode};
+    use super::queue::record_test_jit;
+    use crate::{DType, Device};
+    use std::sync::{Arc, Barrier};
+    if !runs_with_jit("backend::rocm::tests::off_lock_compile_concurrency_and_recheck_on_reentry") {
+        return;
+    }
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+
+    // 1. While Thread A compiles G1 (writing `a`) off-lock, Thread B runs an independent op on
+    //    `indep` without blocking, and Thread C (reading `a` via `to_vec`) waits until G1 commits.
+    let a = crate::zeros_with([16], (DType::F32, gpu));
+    let indep = crate::ones_with([16], (DType::F32, gpu));
+    gpu.synchronize();
+
+    let entered_compile = Arc::new(Barrier::new(2));
+    let release_compile = Arc::new(Barrier::new(2));
+    let ec = Arc::clone(&entered_compile);
+    let rc = Arc::clone(&release_compile);
+
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("test_jit", &a.data()));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("test_jit", &a.data()));
+    let a_data = a.data();
+    record_test_jit(
+        0,
+        TestJitNode {
+            compile: Arc::new(move || {
+                ec.wait();
+                rc.wait();
+                Ok(None)
+            }),
+            submit: Box::new(move |ctx, _| {
+                // Write 0x3f800000 (1.0f32) pattern via fill on submit.
+                let ones = super::copy::scalar_bits(crate::Scalar::Float(7.0), DType::F32);
+                let [d] = super::copy::descs("test_jit", [&a_data])?.unwrap();
+                ctx.fill(&d, ones)
+            }),
+            compiled: None,
+        },
+        InlineVec::new(),
+        writes,
+        outputs,
+        &[],
+    )
+    .unwrap();
+
+    let a_for_c = a.clone();
+    let thread_a = std::thread::spawn(move || a.to_vec::<f32>());
+    // Wait until `thread_a` has transitioned G1 to `Compiling` and released `RocmExec`.
+    entered_compile.wait();
+
+    // Independent thread B must finish without blocking on `thread_a`'s off-lock compile.
+    let indep_res = indep.add(2.0).to_vec::<f32>();
+    assert_eq!(indep_res, vec![3.0; 16]);
+
+    // Dependent thread C waits on `a` (via in-place `add_` then readback), and device-wide
+    // `synchronize()` on thread D must also wait for the in-flight off-lock compile (R224/R242).
+    let sync_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sync_flag = Arc::clone(&sync_done);
+    let thread_d = std::thread::spawn(move || {
+        gpu.synchronize();
+        sync_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let thread_c = std::thread::spawn(move || {
+        a_for_c.add_(1.0);
+        a_for_c.to_vec::<f32>()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(
+        !sync_done.load(std::sync::atomic::Ordering::SeqCst),
+        "Device::synchronize() must wait for an in-flight off-lock compile"
+    );
+    release_compile.wait();
+
+    thread_d.join().unwrap();
+    assert!(sync_done.load(std::sync::atomic::Ordering::SeqCst));
+    let a_vals = thread_a.join().unwrap();
+    let c_vals = thread_c.join().unwrap();
+    // `a` had 7.0 written by G1; `thread_a`'s `to_vec` ran before `thread_c`'s `add_(1.0)` or
+    // vice versa, so both must see valid post-G1 values (7.0 and 8.0, never stale 0.0).
+    assert!(
+        a_vals == vec![7.0; 16] || a_vals == vec![8.0; 16],
+        "{a_vals:?}"
+    );
+    assert_eq!(c_vals, vec![8.0; 16]);
+
+    // 2. R224 lock re-entry re-check: Thread A records `out = a + b` while `a` has a `TestJit`
+    //    producer G1. During G1's off-lock compile, Thread B records an open group G2 writing
+    //    `b = 10.0` (in-place `b.fill_(10.0)`). When Thread A finishes compiling G1 and loops back
+    //    to Step 1, it must detect G2's write to `b` and flush G2 before evaluating `a + b`.
+    let a2 = crate::zeros_with([8], (DType::F32, gpu));
+    let b2 = crate::zeros_with([8], (DType::F32, gpu));
+    gpu.synchronize();
+
+    let entered2 = Arc::new(Barrier::new(2));
+    let release2 = Arc::new(Barrier::new(2));
+    let e2 = Arc::clone(&entered2);
+    let r2 = Arc::clone(&release2);
+
+    let mut w2 = InlineVec::new();
+    w2.push(BufferAccess::from_tensor("test_jit2", &a2.data()));
+    let mut o2 = InlineVec::new();
+    o2.push(OutputSlot::from_tensor("test_jit2", &a2.data()));
+    let a2_data = a2.data();
+    record_test_jit(
+        0,
+        TestJitNode {
+            compile: Arc::new(move || {
+                e2.wait();
+                r2.wait();
+                Ok(None)
+            }),
+            submit: Box::new(move |ctx, _| {
+                let bits = super::copy::scalar_bits(crate::Scalar::Float(3.0), DType::F32);
+                let [d] = super::copy::descs("test_jit2", [&a2_data])?.unwrap();
+                ctx.fill(&d, bits)
+            }),
+            compiled: None,
+        },
+        InlineVec::new(),
+        w2,
+        o2,
+        &[],
+    )
+    .unwrap();
+
+    let b2_for_a = b2.clone();
+    let t_a = std::thread::spawn(move || a2.add(&b2_for_a));
+    entered2.wait();
+    // Publish a conflicting write to `b2` while `t_a` is compiling off `RocmExec`.
+    b2.fill_(10.0);
+    release2.wait();
+
+    let sum = t_a.join().unwrap();
+    assert_eq!(sum.to_vec::<f32>(), vec![13.0; 8]);
+
+    // 3. `Device::synchronize()` initiating off-lock compilation itself (`StepAction::Compile`,
+    //    R242): records an open `TestJit` node and flushes it via `gpu.synchronize()`.
+    let a3 = crate::zeros_with([8], (DType::F32, gpu));
+    gpu.synchronize();
+    let mut w3 = InlineVec::new();
+    w3.push(BufferAccess::from_tensor("test_jit3", &a3.data()));
+    let mut o3 = InlineVec::new();
+    o3.push(OutputSlot::from_tensor("test_jit3", &a3.data()));
+    let a3_data = a3.data();
+    record_test_jit(
+        0,
+        TestJitNode {
+            compile: Arc::new(|| Ok(None)),
+            submit: Box::new(move |ctx, _| {
+                let bits = super::copy::scalar_bits(crate::Scalar::Float(5.0), DType::F32);
+                let [d] = super::copy::descs("test_jit3", [&a3_data])?.unwrap();
+                ctx.fill(&d, bits)
+            }),
+            compiled: None,
+        },
+        InlineVec::new(),
+        w3,
+        o3,
+        &[],
+    )
+    .unwrap();
+    gpu.synchronize();
+    assert_eq!(a3.to_vec::<f32>(), vec![5.0; 8]);
+}
+
+/// R231 whole-device failure cancellation (isolated subprocess): a failing compilation batch
+/// keeps the first original error, unblocks waiters, cancels an unrelated open group and frees
+/// its buffer/workspace back to the caching allocator, and prevents a second concurrent compiling
+/// batch from submitting revoked nodes on lock re-entry.
+#[test]
+fn whole_device_failure_cancellation_releases_buffers_and_revokes_batches() {
+    use super::ir::{BufferAccess, InlineVec, OutputSlot, TestJitNode};
+    use super::queue::record_test_jit;
+    use crate::{DType, Device};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    if std::env::var("HOMURA_ROCM_TEST_CASE").as_deref() != Ok("cancel_all") {
+        run_isolated_test(
+            "backend::rocm::tests::whole_device_failure_cancellation_releases_buffers_and_revokes_batches",
+            "cancel_all",
+            // Its `TestJit` batches need off-lock compilation (see `runs_with_jit`).
+            &[("HOMURA_JIT", "1")],
+        );
+        return;
+    }
+
+    let gpu = Device::Rocm(0);
+    let a = crate::zeros_with([8], (DType::F32, gpu));
+    let b = crate::zeros_with([8], (DType::F32, gpu));
+    gpu.synchronize();
+    let base_alloc = memory_stats(0).allocated;
+
+    // 1. Independent open group holding a 1 MiB buffer whose user handle is dropped immediately,
+    //    so only the uncommitted queue keeps that 1 MiB allocated.
+    let big_src = crate::ones_with([256 * 1024], (DType::F32, gpu));
+    gpu.synchronize();
+    let after_src = memory_stats(0).allocated;
+    {
+        let dead_big = big_src.add(1.0); // stays open in queue
+        drop(dead_big);
+    }
+    assert!(
+        memory_stats(0).allocated > after_src,
+        "uncommitted open group should still hold the 1 MiB buffer"
+    );
+
+    // 2. Group B: a concurrent compiling batch whose compile returns AFTER Group A fails.
+    let b_entered = Arc::new(Barrier::new(2));
+    let b_release = Arc::new(Barrier::new(2));
+    let b_submitted = Arc::new(AtomicBool::new(false));
+    let be = Arc::clone(&b_entered);
+    let br = Arc::clone(&b_release);
+    let bs = Arc::clone(&b_submitted);
+    let mut wb = InlineVec::new();
+    wb.push(BufferAccess::from_tensor("b", &b.data()));
+    let mut ob = InlineVec::new();
+    ob.push(OutputSlot::from_tensor("b", &b.data()));
+    record_test_jit(
+        0,
+        TestJitNode {
+            compile: Arc::new(move || {
+                be.wait();
+                br.wait();
+                Ok(None)
+            }),
+            submit: Box::new(move |_, _| {
+                bs.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            compiled: None,
+        },
+        InlineVec::new(),
+        wb,
+        ob,
+        &[],
+    )
+    .unwrap();
+
+    // 3. Group A: a compiling batch that fails with a unique first-error message while a waiter
+    //    thread is blocked on it.
+    let a_entered = Arc::new(Barrier::new(2));
+    let a_release = Arc::new(Barrier::new(2));
+    let ae = Arc::clone(&a_entered);
+    let ar = Arc::clone(&a_release);
+    let mut wa = InlineVec::new();
+    wa.push(BufferAccess::from_tensor("a", &a.data()));
+    let mut oa = InlineVec::new();
+    oa.push(OutputSlot::from_tensor("a", &a.data()));
+    record_test_jit(
+        0,
+        TestJitNode {
+            compile: Arc::new(move || {
+                ae.wait();
+                ar.wait();
+                Err(super::Failure {
+                    status: ffi::HMR_HIP_ERROR,
+                    message: "injected_first_compile_failure".to_string(),
+                    deferred: true,
+                })
+            }),
+            submit: Box::new(|_, _| Ok(())),
+            compiled: None,
+        },
+        InlineVec::new(),
+        wa,
+        oa,
+        &[],
+    )
+    .unwrap();
+
+    let b_t = b.clone();
+    let t_b = std::thread::spawn(move || panic_message(move || drop(b_t.to_vec::<f32>())));
+    b_entered.wait();
+
+    let a_t1 = a.clone();
+    let a_t2 = a.clone();
+    let t_a1 = std::thread::spawn(move || panic_message(move || drop(a_t1.to_vec::<f32>())));
+    a_entered.wait();
+    // Spawn a waiter blocked on Group A's compiling ticket.
+    let t_waiter = std::thread::spawn(move || panic_message(move || drop(a_t2.to_vec::<f32>())));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // Release Group A -> fails and cancels the entire device queue.
+    a_release.wait();
+    let msg_a = t_a1.join().unwrap();
+    let msg_w = t_waiter.join().unwrap();
+    assert!(
+        msg_a.contains("an earlier asynchronous operation failed")
+            && msg_a.contains("injected_first_compile_failure"),
+        "{msg_a}"
+    );
+    assert_eq!(msg_w, msg_a);
+
+    // Independent open group's 1 MiB buffer was cancelled and immediately returned to allocator.
+    assert_eq!(memory_stats(0).allocated, after_src);
+    let (_, total_groups, _) = super::queue::snapshot_queue(0);
+    assert_eq!(total_groups, 0);
+
+    // Release Group B -> on lock re-entry it sees permanent failure/revocation and NEVER submits.
+    b_release.wait();
+    let msg_b = t_b.join().unwrap();
+    assert_eq!(msg_b, msg_a);
+    assert!(
+        !b_submitted.load(Ordering::SeqCst),
+        "revoked compiling batch must never submit"
+    );
+
+    // Every subsequent operation reports the same first original error.
+    let msg_next = panic_message(|| drop(crate::zeros_with([4], (DType::F32, gpu))));
+    assert_eq!(msg_next, msg_a);
+    drop(big_src);
+    assert_eq!(memory_stats(0).allocated, base_alloc);
+}
+
+/// R225: an unsynchronized loop that drops intermediate outputs keeps open group count and
+/// allocated memory strictly bounded via per-thread capacity closures.
+#[test]
+fn unsynchronized_loop_keeps_open_groups_and_memory_bounded() {
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::ones_with([64 * 1024], (DType::F32, gpu)); // 256 KiB
+    gpu.synchronize();
+    let base = memory_stats(0).allocated;
+    let (_, _, stats_before) = super::queue::snapshot_queue(0);
+
+    let mut max_open = 0usize;
+    let mut max_delta = 0u64;
+    for i in 0..200 {
+        let tmp = x.add(i as f32);
+        drop(tmp);
+        let (open, _, _) = super::queue::snapshot_queue(0);
+        max_open = max_open.max(open);
+        max_delta = max_delta.max(memory_stats(0).allocated.saturating_sub(base));
+    }
+    assert!(
+        max_open <= super::queue::MAX_OPEN_GROUPS_PER_THREAD,
+        "open groups exceeded cap: {max_open}"
+    );
+    // Bounded to at most (cap + 1) × 256 KiB instead of 200 × 256 KiB (50 MiB).
+    assert!(
+        max_delta <= ((super::queue::MAX_OPEN_GROUPS_PER_THREAD + 2) as u64) * 256 * 1024,
+        "allocated delta grew unbounded: {max_delta} bytes"
+    );
+    if super::jit::jit_enabled() {
+        let (_, _, stats_after) = super::queue::snapshot_queue(0);
+        assert!(
+            stats_after.capacity_closures > stats_before.capacity_closures,
+            "per-thread capacity closure did not trigger"
+        );
+    }
+    gpu.synchronize();
+    assert_eq!(memory_stats(0).allocated, base);
+}
+
+/// R229: short-lived threads flush and release their open groups on exit without aborting,
+/// including handing outputs to live threads, exiting after device failure, and failing during
+/// teardown itself.
+#[test]
+fn short_lived_threads_teardown_safely() {
+    use super::ir::{BufferAccess, InlineVec, OutputSlot, TestJitNode};
+    use super::queue::record_test_jit;
+    use crate::{DType, Device, Tensor};
+
+    if let Ok(case) = std::env::var("HOMURA_ROCM_TEST_CASE") {
+        let gpu = Device::Rocm(0);
+        let x = crate::ones_with([8], (DType::F32, gpu));
+        gpu.synchronize();
+        match case.as_str() {
+            "exit_on_failed_device" => {
+                // Fail device first.
+                fail_data(1, false);
+                let _ = panic_message(|| drop(x.flip([0])));
+                // Short thread touches the already-failed device and exits cleanly without abort.
+                let t = std::thread::spawn(move || {
+                    let _ = panic_message(|| drop(x.add(1.0)));
+                });
+                t.join().unwrap();
+            }
+            "exit_teardown_failure" => {
+                // Short thread leaves a failing TestJitNode in its open group; `ThreadExitGuard`
+                // must NOT panic/abort on thread exit, and the parent must see the D34 error.
+                let x_c = x.clone();
+                let t = std::thread::spawn(move || {
+                    let out = Tensor::uninit_on(crate::Shape::new(&[8]), DType::F32, gpu);
+                    let mut w = InlineVec::new();
+                    w.push(BufferAccess::from_tensor("teardown_fail", &out.data()));
+                    let mut o = InlineVec::new();
+                    o.push(OutputSlot::from_tensor("teardown_fail", &out.data()));
+                    record_test_jit(
+                        0,
+                        TestJitNode {
+                            compile: std::sync::Arc::new(|| {
+                                Err(super::Failure {
+                                    status: ffi::HMR_HIP_ERROR,
+                                    message: "injected_teardown_compile_error".to_string(),
+                                    deferred: true,
+                                })
+                            }),
+                            submit: Box::new(|_, _| Ok(())),
+                            compiled: None,
+                        },
+                        InlineVec::new(),
+                        w,
+                        o,
+                        &[],
+                    )
+                    .unwrap();
+                    let _ = x_c;
+                });
+                t.join().expect("short thread must not abort in Drop");
+                let msg = panic_message(|| drop(x.to_vec::<f32>()));
+                assert!(
+                    msg.contains("an earlier asynchronous operation failed")
+                        && msg.contains("injected_teardown_compile_error"),
+                    "{msg}"
+                );
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::arange_with(16, (DType::F32, gpu));
+    gpu.synchronize();
+    let base = memory_stats(0).allocated;
+
+    // 1. Short threads that drop their outputs: open groups flush & return memory on thread exit.
+    for i in 0..24 {
+        let xc = x.clone();
+        std::thread::spawn(move || {
+            let y = xc.add(i as f32).mul(2.0);
+            drop(y);
+        })
+        .join()
+        .unwrap();
+    }
+    let (_, total, _) = super::queue::snapshot_queue(0);
+    assert_eq!(total, 0);
+    assert_eq!(memory_stats(0).allocated, base);
+
+    // 2. Short threads that hand outputs to the live parent thread before exiting.
+    let mut received = Vec::new();
+    for i in 0..16 {
+        let xc = x.clone();
+        let out = std::thread::spawn(move || xc.add(i as f32).mul(3.0))
+            .join()
+            .unwrap();
+        received.push((i, out));
+    }
+    for (i, t) in received {
+        let expected: Vec<f32> = (0..16).map(|v| (v as f32 + i as f32) * 3.0).collect();
+        assert_eq!(t.to_vec::<f32>(), expected);
+    }
+
+    // 3 & 4. Failure scenarios during thread exit (isolated subprocesses).
+    run_isolated_test(
+        "backend::rocm::tests::short_lived_threads_teardown_safely",
+        "exit_on_failed_device",
+        &[],
+    );
+    // The teardown compile failure needs off-lock compilation (see `runs_with_jit`).
+    run_isolated_test(
+        "backend::rocm::tests::short_lived_threads_teardown_safely",
+        "exit_teardown_failure",
+        &[("HOMURA_JIT", "1")],
+    );
+}
+
+/// R217: 64 consecutive small host-to-device uploads reusing and overwriting the same host
+/// buffer exercise wrap-around of the 16-slot staging ring through the immediate coordinator path.
+#[test]
+fn staging_ring_wrap_preserves_64_small_uploads() {
+    use crate::{DType, Device, Tensor};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let mut host = [0f32; 64];
+    let mut tensors = Vec::with_capacity(64);
+    for k in 0..64 {
+        host.fill(k as f32 + 0.25);
+        tensors.push(Tensor::from_slice(&host, [64]).to((DType::F32, gpu)));
+    }
+    for (k, t) in tensors.iter().enumerate() {
+        assert_eq!(t.to_vec::<f32>(), vec![k as f32 + 0.25; 64]);
     }
 }

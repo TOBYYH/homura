@@ -1,22 +1,25 @@
 //! The registry of ROCm device contexts and their execution locks.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use super::queue::DeviceQueue;
 use super::{Failure, call, check_index, device_count, expect, ffi};
-use crate::backend::locks::{self, Rank};
+use crate::backend::locks::{self, Held, Rank};
 
-/// A device's execution context: its stream, created on first use and kept until the process
-/// exits (destroying it at exit could race with the HIP runtime's own teardown, so the registry
-/// is never dropped).
+/// A device's execution context: its stream and lazy execution queue, created on first use and
+/// kept until the process exits (destroying it at exit could race with the HIP runtime's own
+/// teardown, so the registry is never dropped).
 #[derive(Debug)]
 pub(crate) struct Context {
-    #[cfg_attr(not(any(test, debug_assertions)), allow(dead_code))]
     index: u32,
     raw: ffi::hmr_context_t,
-    /// Serializes submissions to the stream, see [`exec`].
-    exec: Mutex<()>,
+    /// The first permanent asynchronous failure observed on this device, if any. Once set, every
+    /// subsequent operation on this device fails with the same message.
+    failed: OnceLock<String>,
+    /// Serializes queue mutations and submissions to the stream (Rank::RocmExec).
+    queue: Mutex<DeviceQueue>,
 }
 
 // SAFETY: the context holds a device index, a HIP stream (which HIP lets any thread use), and a
@@ -26,8 +29,10 @@ unsafe impl Send for Context {}
 // SAFETY: see above.
 unsafe impl Sync for Context {}
 
+#[allow(dead_code)]
 impl Context {
     /// Waits until all work queued on the stream has finished.
+    #[cfg(test)]
     #[track_caller]
     pub fn synchronize(&self) {
         expect(self.try_synchronize());
@@ -65,7 +70,7 @@ impl Context {
     /// this returns. Small copies can still be in flight. Call inside the device's execution lock.
     pub(super) fn copy_from_host(&self, dst: *mut u8, src: &[u8]) -> Result<(), Failure> {
         debug_assert!(
-            HOLDS.with_borrow(|h| h.contains(&self.index)),
+            holds_exec(self.index),
             "internal error: copy_from_host called without the execution lock of rocm:{}",
             self.index
         );
@@ -113,9 +118,27 @@ impl Context {
         self.raw
     }
 
-    #[cfg(test)]
-    pub fn index(&self) -> u32 {
+    pub(crate) fn index(&self) -> u32 {
         self.index
+    }
+
+    /// Returns the permanent device failure message if a deferred compilation or submission on
+    /// this device has failed.
+    pub(crate) fn failed_message(&self) -> Option<&str> {
+        self.failed.get().map(String::as_str)
+    }
+
+    /// Records the first permanent device failure; later calls keep the original error.
+    pub(crate) fn record_permanent_failure(&self, message: String) -> &str {
+        self.failed.get_or_init(|| message).as_str()
+    }
+
+    /// Panics if this device has entered the permanent failed state.
+    #[track_caller]
+    pub(crate) fn check_failed(&self) {
+        if let Some(msg) = self.failed_message() {
+            panic!("{msg}");
+        }
     }
 }
 
@@ -130,15 +153,53 @@ impl Drop for Context {
 
 type Slot = Mutex<Option<Arc<Context>>>;
 
-fn registry() -> &'static [Slot] {
-    static SLOTS: OnceLock<Vec<Slot>> = OnceLock::new();
-    SLOTS.get_or_init(|| (0..device_count()).map(|_| Mutex::new(None)).collect())
+struct RegistrySlot {
+    ready: OnceLock<Arc<Context>>,
+    init: Slot,
+}
+
+fn registry() -> &'static [RegistrySlot] {
+    static SLOTS: OnceLock<Vec<RegistrySlot>> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        (0..device_count())
+            .map(|_| RegistrySlot {
+                ready: OnceLock::new(),
+                init: Mutex::new(None),
+            })
+            .collect()
+    })
+}
+
+/// Returns a static reference to `rocm:index`'s context without locking or cloning `Arc` once
+/// initialized (hot path of the lazy queue coordinator).
+#[track_caller]
+pub(crate) fn try_context_ref(index: u32) -> Result<&'static Context, Failure> {
+    let slot = &registry()[index as usize];
+    if let Some(ctx) = slot.ready.get() {
+        return Ok(ctx);
+    }
+    let ctx = get_or_create(&slot.init, index)?;
+    let _ = slot.ready.set(ctx);
+    Ok(slot.ready.get().unwrap())
+}
+
+/// Static reference to `rocm:index`'s context.
+#[track_caller]
+pub(crate) fn context_ref(index: u32) -> &'static Context {
+    check_index(index);
+    expect(try_context_ref(index))
 }
 
 /// The context of `rocm:index`, which exists, created on first use. A failed creation is not
 /// cached: the next call tries again.
 pub(crate) fn try_context(index: u32) -> Result<Arc<Context>, Failure> {
-    get_or_create(&registry()[index as usize], index)
+    let slot = &registry()[index as usize];
+    if let Some(ctx) = slot.ready.get() {
+        return Ok(Arc::clone(ctx));
+    }
+    let ctx = get_or_create(&slot.init, index)?;
+    let _ = slot.ready.set(Arc::clone(&ctx));
+    Ok(ctx)
 }
 
 fn get_or_create(slot: &Slot, index: u32) -> Result<Arc<Context>, Failure> {
@@ -154,7 +215,8 @@ fn get_or_create(slot: &Slot, index: u32) -> Result<Arc<Context>, Failure> {
     let ctx = Arc::new(Context {
         index,
         raw,
-        exec: Mutex::new(()),
+        failed: OnceLock::new(),
+        queue: Mutex::new(DeviceQueue::new()),
     });
     let arch = super::try_properties(index)?.arch;
     warn_if_untested(index, &arch);
@@ -167,6 +229,7 @@ fn get_or_create(slot: &Slot, index: u32) -> Result<Arc<Context>, Failure> {
 /// # Panics
 ///
 /// Panics if the device doesn't exist or its context can't be created.
+#[cfg(test)]
 #[track_caller]
 pub(crate) fn context(index: u32) -> Arc<Context> {
     check_index(index);
@@ -185,13 +248,80 @@ fn warn_if_untested(index: u32, arch: &str) {
 }
 
 thread_local! {
-    /// The devices whose execution lock this thread holds (at most one, see `locks`).
-    static HOLDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// Bitmask of devices (0..64) whose execution lock this thread holds (at most one, see `locks`).
+    static HOLDS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Runs `f` while holding the execution lock of `rocm:index`. Reentrant per device: kernels
-/// submitted from `f` run inside the same critical section, so a write and its version bump are
-/// atomic as on the CPU.
+#[inline]
+fn device_bit(index: u32) -> u64 {
+    if index < 64 { 1u64 << index } else { 0 }
+}
+
+/// Initializes this thread's `HOLDS` TLS slot so that thread-exit guards registered afterward
+/// are destroyed before `HOLDS` in normal LIFO teardown.
+pub(super) fn touch_tls() {
+    let _ = HOLDS.try_with(|_| {});
+}
+
+/// Whether the calling thread currently holds the execution lock of `rocm:index`.
+/// Returns `false` if TLS has already been torn down during thread exit.
+#[inline]
+pub(super) fn holds_exec(index: u32) -> bool {
+    let bit = device_bit(index);
+    HOLDS
+        .try_with(|cell| (cell.get() & bit) != 0)
+        .unwrap_or(false)
+}
+
+/// Non-reentrant RAII guard holding `Rank::RocmExec(index)`, `ctx.queue`, and the thread-local
+/// `HOLDS` entry. Used exclusively by the top-level coordinator in `queue.rs`.
+pub(super) struct QueueGuard<'a> {
+    bit: u64,
+    guard: MutexGuard<'a, DeviceQueue>,
+    _rank: Held,
+}
+
+impl QueueGuard<'_> {
+    #[inline]
+    pub(super) fn queue_mut(&mut self) -> &mut DeviceQueue {
+        &mut self.guard
+    }
+
+    #[inline]
+    pub(super) fn queue(&self) -> &DeviceQueue {
+        &self.guard
+    }
+}
+
+impl Drop for QueueGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let bit = self.bit;
+        let _ = HOLDS.try_with(|cell| cell.set(cell.get() & !bit));
+    }
+}
+
+/// Acquires `ctx`'s queue and execution lock non-reentrantly.
+#[inline]
+pub(super) fn lock_queue(ctx: &Context) -> QueueGuard<'_> {
+    let index = ctx.index;
+    debug_assert!(
+        !holds_exec(index),
+        "internal error: lock_queue called while already holding RocmExec({index})"
+    );
+    let rank = locks::acquire(Rank::RocmExec(index));
+    let guard = ctx.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let bit = device_bit(index);
+    let _ = HOLDS.try_with(|cell| cell.set(cell.get() | bit));
+    QueueGuard {
+        bit,
+        guard,
+        _rank: rank,
+    }
+}
+
+/// Runs `f` while holding the execution lock of `rocm:index`. Reentrant per device; kept for
+/// low-level tests and `allocate`'s stream memset. Coordinator paths use `lock_queue` directly.
 ///
 /// # Panics
 ///
@@ -199,20 +329,11 @@ thread_local! {
 /// this thread holds a lock that comes after it in the lock order (`locks`).
 #[track_caller]
 pub(crate) fn exec<R>(index: u32, f: impl FnOnce() -> R) -> R {
-    if HOLDS.with_borrow(|h| h.contains(&index)) {
+    if holds_exec(index) {
         return f();
     }
-    let ctx = context(index);
-    let _rank = locks::acquire(Rank::RocmExec(index));
-    let _guard = ctx.exec.lock().unwrap_or_else(|e| e.into_inner());
-    struct Release(u32);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            HOLDS.with_borrow_mut(|h| h.retain(|&d| d != self.0));
-        }
-    }
-    HOLDS.with_borrow_mut(|h| h.push(index));
-    let _release = Release(index);
+    let ctx = context_ref(index);
+    let _guard = lock_queue(ctx);
     f()
 }
 

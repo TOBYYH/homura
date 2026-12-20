@@ -372,6 +372,12 @@ impl Tensor {
         self.write_in_place(
             recorded,
             move || {
+                #[cfg(feature = "rocm")]
+                if matches!(dst.device(), Device::Rocm(_)) {
+                    return backend::rocm::record_with_bump(dst.storage.as_ref(), 1, || {
+                        computed.write(&dst)
+                    });
+                }
                 backend::exec(&dst, None, || {
                     computed.write(&dst)?;
                     dst.storage.bump_version();
@@ -726,14 +732,8 @@ impl Tensor {
             "internal error: an unprepared source of an in-place write"
         );
         // The version changes in the same critical section as the data, and only if the data
-        // was written.
-        backend::exec(&dst, Some(&s), || {
-            let r = backend::copy_unreported(&dst, &s);
-            if r.is_ok() {
-                dst.storage.bump_version();
-            }
-            r
-        })
+        // was written (on ROCm, atomically inside the non-reentrant coordinator; R224).
+        backend::copy_unreported_in_place(&dst, &s)
     }
 
     /// The checks of [`write_copy`](Tensor::write_copy), which can't fail once they pass:
@@ -762,13 +762,7 @@ impl Tensor {
             dst.storage.bump_version();
             return Ok(());
         }
-        backend::exec(&dst, None, || {
-            let r = backend::fill_unreported(&dst, value);
-            if r.is_ok() {
-                dst.storage.bump_version();
-            }
-            r
-        })
+        backend::fill_unreported_in_place(&dst, value)
     }
 }
 

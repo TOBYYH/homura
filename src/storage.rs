@@ -40,7 +40,7 @@ pub(crate) struct Storage {
 enum Buffer {
     Cpu(CpuBuffer),
     #[cfg(feature = "rocm")]
-    Rocm(crate::backend::rocm::DeviceBuffer),
+    Rocm(Arc<crate::backend::rocm::DeviceBuffer>),
     /// `nbytes` bytes of a file mapping from `offset`, on the CPU.
     Mapped {
         map: Arc<FileMap>,
@@ -371,6 +371,17 @@ impl Storage {
     pub fn try_rocm_buffer(&self) -> Option<&crate::backend::rocm::DeviceBuffer> {
         match &self.buffer {
             Buffer::Rocm(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A shared handle to the ROCm device buffer, decoupled from `Arc<Storage>` strong count
+    /// so pending IR nodes keep the caching-allocator block alive without affecting tensor
+    /// ownership checks.
+    #[cfg(feature = "rocm")]
+    pub fn try_rocm_buffer_arc(&self) -> Option<Arc<crate::backend::rocm::DeviceBuffer>> {
+        match &self.buffer {
+            Buffer::Rocm(b) => Some(Arc::clone(b)),
             _ => None,
         }
     }

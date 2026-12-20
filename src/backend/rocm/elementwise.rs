@@ -4,13 +4,12 @@
 //! arguments and the same results (bitwise, except for the device library's transcendental
 //! functions, see `csrc/elementwise.hip`).
 //!
-//! Each kernel is queued inside the device's execution lock, and its failure is reported after
-//! the lock's closure, where `#[track_caller]` still names the caller (review round 124, R149).
+//! Fusible primitives record IR nodes into the device queue (`queue::record_fusible`); `addr`
+//! and `flip` run as opaque nodes (`queue::run_opaque`).
 
-use super::context::exec;
-use super::copy::{
-    MAX_DIMS, buffer, descs, descs_with_dims, device_index, merge_dims, scalar_bits,
-};
+use super::copy::{MAX_DIMS, descs, descs_with_dims, device_index, merge_dims, scalar_bits};
+use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
+use super::queue::{record_fusible, run_opaque};
 use super::{Failure, call, expect, ffi};
 use crate::Scalar;
 use crate::backend::cpu::{FloatElement, dispatch_float};
@@ -80,17 +79,6 @@ fn binary_code(op: BinaryOp) -> i32 {
     }
 }
 
-/// Queues a launch with the context of the output's device inside its execution lock.
-#[track_caller]
-fn run(
-    kernel: &str,
-    out: &TensorData,
-    launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
-) -> Result<(), Failure> {
-    let ctx = buffer(kernel, out).context();
-    exec(device_index(out), || call(launch(ctx.raw())))
-}
-
 /// The descriptions of `operands` (see `copy::descs`), reporting too many dimensions here.
 #[track_caller]
 fn checked<const N: usize>(
@@ -100,6 +88,24 @@ fn checked<const N: usize>(
     expect(descs(kernel, operands))
 }
 
+#[track_caller]
+fn record_one_out(
+    kernel: &str,
+    out: &TensorData,
+    inputs: &[&TensorData],
+    op: FusibleOp,
+) -> Result<(), Failure> {
+    let mut reads = InlineVec::new();
+    for t in inputs {
+        reads.push(BufferAccess::from_tensor(kernel, t));
+    }
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor(kernel, out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor(kernel, out));
+    record_fusible(device_index(out), op, reads, writes, outputs, &[])
+}
+
 /// `out = op(src)`, as `cpu::unary`.
 #[track_caller]
 pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
@@ -107,12 +113,17 @@ pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
     let Some([o, s]) = checked("unary", [out, src]) else {
         return;
     };
-    // SAFETY: the descriptions lie inside device memory of `out`'s device (ops put both
-    // operands there); `out` has distinct elements and is either `src` itself or doesn't
-    // overlap it.
-    expect(run("unary", out, |ctx| unsafe {
-        ffi::hmr_unary(ctx, unary_code(op), &o, &s)
-    }));
+    expect(record_one_out(
+        "unary",
+        out,
+        &[src],
+        FusibleOp::Unary {
+            op,
+            op_code: unary_code(op),
+            out: CompactDesc::from_ffi(&o),
+            src: CompactDesc::from_ffi(&s),
+        },
+    ));
 }
 
 /// `out = op(a, b)`, as `cpu::binary`.
@@ -128,10 +139,18 @@ pub(crate) fn binary(
     let Some([o, x, y]) = descs("binary", [out, a, b])? else {
         return Ok(());
     };
-    // SAFETY: as in `unary`.
-    run("binary", out, |ctx| unsafe {
-        ffi::hmr_binary(ctx, binary_code(op), &o, &x, &y)
-    })
+    record_one_out(
+        "binary",
+        out,
+        &[a, b],
+        FusibleOp::Binary {
+            op,
+            op_code: binary_code(op),
+            out: CompactDesc::from_ffi(&o),
+            a: CompactDesc::from_ffi(&x),
+            b: CompactDesc::from_ffi(&y),
+        },
+    )
 }
 
 /// `out = op(a, c)`, or `op(c, a)` if `constant_first`, with `c` the value converted to `a`'s
@@ -150,10 +169,19 @@ pub(crate) fn binary_constant(
     let Some([o, x]) = descs("binary_constant", [out, a])? else {
         return Ok(());
     };
-    // SAFETY: as in `unary`.
-    run("binary_constant", out, |ctx| unsafe {
-        ffi::hmr_binary_constant(ctx, binary_code(op), &o, &x, bits, constant_first as i32)
-    })
+    record_one_out(
+        "binary_constant",
+        out,
+        &[a],
+        FusibleOp::BinaryConstant {
+            op,
+            op_code: binary_code(op),
+            out: CompactDesc::from_ffi(&o),
+            a: CompactDesc::from_ffi(&x),
+            bits,
+            constant_first,
+        },
+    )
 }
 
 /// `out = a * s`, `a / s` or `s / a`, as `cpu::binary_scalar`.
@@ -173,10 +201,19 @@ pub(crate) fn binary_scalar(
     let Some([o, x]) = descs("binary_scalar", [out, a])? else {
         return Ok(());
     };
-    // SAFETY: as in `unary`.
-    run("binary_scalar", out, |ctx| unsafe {
-        ffi::hmr_binary_scalar(ctx, binary_code(op), &o, &x, s, scalar_first as i32)
-    })
+    record_one_out(
+        "binary_scalar",
+        out,
+        &[a],
+        FusibleOp::BinaryScalar {
+            op,
+            op_code: binary_code(op),
+            out: CompactDesc::from_ffi(&o),
+            a: CompactDesc::from_ffi(&x),
+            scalar: s,
+            scalar_first,
+        },
+    )
 }
 
 /// `out = op(a, b)` or `op(a, b, c)`, as `cpu::fused`. The coefficients are computed here as the
@@ -216,28 +253,41 @@ pub(crate) fn fused(
             let Some([o, x, y, z]) = descs("fused", [out, a, b, c])? else {
                 return Ok(());
             };
-            // SAFETY: as in `unary`.
-            run("fused", out, |ctx| unsafe {
-                ffi::hmr_fused(ctx, code, &o, &x, &y, &z, coefficient, small as i32)
-            })
+            record_one_out(
+                "fused",
+                out,
+                &[a, b, c],
+                FusibleOp::Fused {
+                    op,
+                    op_code: code,
+                    out: CompactDesc::from_ffi(&o),
+                    a: CompactDesc::from_ffi(&x),
+                    b: CompactDesc::from_ffi(&y),
+                    c: Some(CompactDesc::from_ffi(&z)),
+                    coefficient,
+                    small: small as i32,
+                },
+            )
         }
         None => {
             let Some([o, x, y]) = descs("fused", [out, a, b])? else {
                 return Ok(());
             };
-            // SAFETY: as in `unary`; `c` may be null for the two-operand steps.
-            run("fused", out, |ctx| unsafe {
-                ffi::hmr_fused(
-                    ctx,
-                    code,
-                    &o,
-                    &x,
-                    &y,
-                    std::ptr::null(),
+            record_one_out(
+                "fused",
+                out,
+                &[a, b],
+                FusibleOp::Fused {
+                    op,
+                    op_code: code,
+                    out: CompactDesc::from_ffi(&o),
+                    a: CompactDesc::from_ffi(&x),
+                    b: CompactDesc::from_ffi(&y),
+                    c: None,
                     coefficient,
-                    small as i32,
-                )
-            })
+                    small: small as i32,
+                },
+            )
         }
     }
 }
@@ -252,7 +302,7 @@ pub(crate) fn addr(out: &TensorData, o: &Outer) {
     if lo.num_elements() == 0 {
         return;
     }
-    let reads = o.beta.to_f64() != 0.0;
+    let reads_input = o.beta.to_f64() != 0.0;
     let c = &o.input.layout;
     assert_eq!(c.shape, lo.shape);
     let (s1, s2) = (o.v1.layout.strides[0] as i64, o.v2.layout.strides[0] as i64);
@@ -279,14 +329,37 @@ pub(crate) fn addr(out: &TensorData, o: &Outer) {
     } else {
         (o.alpha.to_i64(), o.beta.to_i64())
     };
-    let input: *const ffi::hmr_tensor_desc = if reads { &d_in } else { std::ptr::null() };
-    // SAFETY: as in `unary`; every element of the descriptions lies inside its operand's
-    // layout, and the input is only read (and only described) when it is used.
-    expect(run("addr", out, |ctx| unsafe {
-        ffi::hmr_addr(
-            ctx, &d_out, &d1, &d2, input, alpha, beta, alpha_int, beta_int,
-        )
-    }));
+    let input: *const ffi::hmr_tensor_desc = if reads_input { &d_in } else { std::ptr::null() };
+    let mut read_deps = Vec::with_capacity(3);
+    read_deps.push(BufferAccess::from_tensor("addr", o.v1));
+    read_deps.push(BufferAccess::from_tensor("addr", o.v2));
+    if reads_input {
+        read_deps.push(BufferAccess::from_tensor("addr", o.input));
+    }
+    let write_deps = [BufferAccess::from_tensor("addr", out)];
+    expect(run_opaque(
+        device_index(out),
+        &read_deps,
+        &write_deps,
+        &[],
+        |ctx| {
+            // SAFETY: every element of the descriptions lies inside its operand's layout, and
+            // the input is only read (and only described) when it is used.
+            call(unsafe {
+                ffi::hmr_addr(
+                    ctx.raw(),
+                    &d_out,
+                    &d1,
+                    &d2,
+                    input,
+                    alpha,
+                    beta,
+                    alpha_int,
+                    beta_int,
+                )
+            })
+        },
+    ));
 }
 
 /// `out = cond ? x : y`, as `cpu::where_`.
@@ -303,10 +376,17 @@ pub(crate) fn where_(
     let Some([o, c, a, b]) = descs("where_", [out, cond, x, y])? else {
         return Ok(());
     };
-    // SAFETY: as in `unary`.
-    run("where_", out, |ctx| unsafe {
-        ffi::hmr_where(ctx, &o, &c, &a, &b)
-    })
+    record_one_out(
+        "where_",
+        out,
+        &[cond, x, y],
+        FusibleOp::Where {
+            out: CompactDesc::from_ffi(&o),
+            cond: CompactDesc::from_ffi(&c),
+            x: CompactDesc::from_ffi(&a),
+            y: CompactDesc::from_ffi(&b),
+        },
+    )
 }
 
 /// `out = cond ? x : y` with a branch that may be a constant, as `cpu::where_constant`: the
@@ -319,7 +399,6 @@ pub(crate) fn where_constant(
     y: Branch,
 ) -> Result<(), Failure> {
     check_shape(out, cond);
-    let null = std::ptr::null::<ffi::hmr_tensor_desc>();
     match (x, y) {
         (Branch::Tensor(a), Branch::Tensor(b)) => where_(out, cond, a, b),
         (Branch::Constant(v), Branch::Tensor(b)) | (Branch::Tensor(b), Branch::Constant(v)) => {
@@ -329,25 +408,44 @@ pub(crate) fn where_constant(
             let Some([o, c, t]) = descs("where_constant", [out, cond, b])? else {
                 return Ok(());
             };
-            let (xd, yd) = if x_constant {
-                (null, &t as *const _)
+            let td = CompactDesc::from_ffi(&t);
+            let (x_desc, y_desc) = if x_constant {
+                (None, Some(td))
             } else {
-                (&t as *const _, null)
+                (Some(td), None)
             };
-            // SAFETY: as in `unary`; a null branch is the constant.
-            run("where_constant", out, |ctx| unsafe {
-                ffi::hmr_where_constant(ctx, &o, &c, xd, bits, yd, bits)
-            })
+            record_one_out(
+                "where_constant",
+                out,
+                &[cond, b],
+                FusibleOp::WhereConstant {
+                    out: CompactDesc::from_ffi(&o),
+                    cond: CompactDesc::from_ffi(&c),
+                    x_desc,
+                    x_bits: bits,
+                    y_desc,
+                    y_bits: bits,
+                },
+            )
         }
         (Branch::Constant(u), Branch::Constant(v)) => {
             let (xb, yb) = (scalar_bits(u, out.dtype), scalar_bits(v, out.dtype));
             let Some([o, c]) = descs("where_constant", [out, cond])? else {
                 return Ok(());
             };
-            // SAFETY: as in `unary`; both branches are constants.
-            run("where_constant", out, |ctx| unsafe {
-                ffi::hmr_where_constant(ctx, &o, &c, null, xb, null, yb)
-            })
+            record_one_out(
+                "where_constant",
+                out,
+                &[cond],
+                FusibleOp::WhereConstant {
+                    out: CompactDesc::from_ffi(&o),
+                    cond: CompactDesc::from_ffi(&c),
+                    x_desc: None,
+                    x_bits: xb,
+                    y_desc: None,
+                    y_bits: yb,
+                },
+            )
         }
     }
 }
@@ -375,10 +473,17 @@ pub(crate) fn triangle(out: &TensorData, src: &TensorData, diagonal: i64, upper:
     }
     let offsets = [lo.offset as i64, ls.offset as i64];
     let [o, s] = expect(descs_with_dims("triangle", [out, src], offsets, &dims));
-    // SAFETY: as in `unary`.
-    expect(run("triangle", out, |ctx| unsafe {
-        ffi::hmr_triangle(ctx, &o, &s, diagonal, upper as i32)
-    }));
+    expect(record_one_out(
+        "triangle",
+        out,
+        &[src],
+        FusibleOp::Triangle {
+            out: CompactDesc::from_ffi(&o),
+            src: CompactDesc::from_ffi(&s),
+            diagonal,
+            upper,
+        },
+    ));
 }
 
 /// Copies `src` into the contiguous `out`, reversing the dimensions selected by `mask`, as
@@ -417,9 +522,11 @@ pub(crate) fn flip(out: &TensorData, src: &TensorData, mask: &[bool]) {
     }
     let offsets = [out.layout.offset as i64, src_offset];
     let [o, s] = expect(descs_with_dims("flip", [out, src], offsets, &dims));
-    // SAFETY: as in `unary`; every element `src` is read at lies inside its layout.
-    expect(run("flip", out, |ctx| unsafe {
-        ffi::hmr_flip(ctx, &o, &s)
+    let reads = [BufferAccess::from_tensor("flip", src)];
+    let writes = [BufferAccess::from_tensor("flip", out)];
+    expect(run_opaque(device_index(out), &reads, &writes, &[], |ctx| {
+        // SAFETY: every element `src` is read at lies inside its layout.
+        call(unsafe { ffi::hmr_flip(ctx.raw(), &o, &s) })
     }));
 }
 

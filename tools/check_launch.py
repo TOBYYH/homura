@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Checks that every GPU kernel launch in csrc/ goes through hmr::launch (csrc/kernel.hpp).
+"""Checks that every GPU kernel launch in csrc/ goes through a pad_grid wrapper.
 
-Direct `<<<...>>>` syntax and `hipLaunchKernelGGL(...)` calls bypass `hmr::pad_grid`, which
-pads grids out of the ROCm 10.2 / gfx1201 dispatch-size slow window (k * 65536 - 4096,
-k * 65536 + 6144]. Only the single `hipLaunchKernelGGL` inside `hmr::launch` in csrc/kernel.hpp
-is permitted (csrc/tests/fake_hip/ is excluded as the host-only test stub).
+Direct `<<<...>>>` syntax and `hipLaunchKernelGGL` / `hipModuleLaunchKernel` /
+`hipExtModuleLaunchKernel` / `hipLaunchKernel` calls bypass `hmr::pad_grid`, which pads grids out
+of the ROCm 10.2 / gfx1201 dispatch-size slow window (k * 65536 - 4096, k * 65536 + 6144].
+Only two wrapper calls are permitted (csrc/tests/fake_hip/ is excluded as the host-only stub):
+  - the single `hipLaunchKernelGGL` inside `hmr::launch` in csrc/kernel.hpp;
+  - the single `hipModuleLaunchKernel` inside `hmr_jit_launch` in csrc/jit.hip.
 
 Run with --self-test to verify the scanner's comment/string stripping and violation detection.
 """
@@ -19,8 +21,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CSRC = ROOT / "csrc"
 SOURCE_EXTS = {".hip", ".hpp", ".h", ".cpp", ".cc", ".cu"}
-LAUNCH_RE = re.compile(r"<<<|\bhipLaunchKernelGGL\b")
+LAUNCH_RE = re.compile(
+    r"<<<|\b(?:hipLaunchKernelGGL|hipModuleLaunchKernel|hipExtModuleLaunchKernel|hipLaunchKernel)\b"
+)
 LAUNCH_FN_RE = re.compile(r"\bvoid\s+launch\s*\(")
+JIT_LAUNCH_FN_RE = re.compile(r"\bhmr_status\s+hmr_jit_launch\s*\(")
 
 
 def strip_cpp(text: str) -> str:
@@ -87,9 +92,9 @@ def strip_cpp(text: str) -> str:
     return "".join(out)
 
 
-def find_launch_body_lines(stripped: str) -> set[int]:
-    """Returns 1-based line numbers belonging to `inline void launch(...) { ... }`."""
-    m = LAUNCH_FN_RE.search(stripped)
+def find_fn_body_lines(stripped: str, fn_re: re.Pattern[str]) -> set[int]:
+    """Returns 1-based line numbers belonging to the body of the first match of `fn_re`."""
+    m = fn_re.search(stripped)
     if not m:
         return set()
     brace = stripped.find("{", m.end())
@@ -110,22 +115,33 @@ def find_launch_body_lines(stripped: str) -> set[int]:
     return set(range(start_line, end_line + 1))
 
 
-def scan_text(rel_path: str, text: str, allow_launch_wrapper: bool = False) -> list[str]:
-    """Returns a list of violation strings for one source file."""
+def scan_text(
+    rel_path: str,
+    text: str,
+    allowed_wrapper: tuple[re.Pattern[str], str, str] | None = None,
+) -> list[str]:
+    """Returns a list of violation strings for one source file.
+
+    `allowed_wrapper`, when set, is `(fn_re, allowed_token, wrapper_label)`.
+    """
     stripped = strip_cpp(text)
-    allowed_lines = find_launch_body_lines(stripped) if allow_launch_wrapper else set()
+    allowed_lines = find_fn_body_lines(stripped, allowed_wrapper[0]) if allowed_wrapper else set()
+    allowed_tok = allowed_wrapper[1] if allowed_wrapper else None
     violations: list[str] = []
     allowed_hits = 0
     for lineno, line in enumerate(stripped.splitlines(), 1):
         for m in LAUNCH_RE.finditer(line):
             tok = m.group(0)
-            if allow_launch_wrapper and tok == "hipLaunchKernelGGL" and lineno in allowed_lines:
+            if allowed_wrapper and tok == allowed_tok and lineno in allowed_lines:
                 allowed_hits += 1
                 continue
-            violations.append(f"{rel_path}:{lineno}: direct kernel launch `{tok}` (use hmr::launch)")
-    if allow_launch_wrapper and allowed_hits != 1:
+            violations.append(
+                f"{rel_path}:{lineno}: direct kernel launch `{tok}` (use hmr::launch or hmr_jit_launch)"
+            )
+    if allowed_wrapper and allowed_hits != 1:
+        _, tok, label = allowed_wrapper
         violations.append(
-            f"{rel_path}: expected exactly 1 hipLaunchKernelGGL inside hmr::launch, found {allowed_hits}"
+            f"{rel_path}: expected exactly 1 {tok} inside {label}, found {allowed_hits}"
         )
     return violations
 
@@ -140,66 +156,102 @@ def scan_tree(csrc_dir: Path) -> list[str]:
         and p.suffix in SOURCE_EXTS
         and not p.resolve().is_relative_to(fake_hip)
     )
+    kernel_hpp = (csrc_dir / "kernel.hpp").resolve()
+    jit_hip = (csrc_dir / "jit.hip").resolve()
     kernel_hpp_seen = False
+    jit_hip_seen = False
     for path in files:
         rel = path.relative_to(csrc_dir.parent).as_posix()
-        is_kernel_hpp = path.resolve() == (csrc_dir / "kernel.hpp").resolve()
-        if is_kernel_hpp:
+        resolved = path.resolve()
+        wrapper = None
+        if resolved == kernel_hpp:
             kernel_hpp_seen = True
-        violations.extend(scan_text(rel, path.read_text(encoding="utf-8"), is_kernel_hpp))
+            wrapper = (LAUNCH_FN_RE, "hipLaunchKernelGGL", "hmr::launch")
+        elif resolved == jit_hip:
+            jit_hip_seen = True
+            wrapper = (JIT_LAUNCH_FN_RE, "hipModuleLaunchKernel", "hmr_jit_launch")
+        violations.extend(scan_text(rel, path.read_text(encoding="utf-8"), wrapper))
     if not kernel_hpp_seen:
         violations.append("csrc/kernel.hpp: not found")
+    if not jit_hip_seen:
+        violations.append("csrc/jit.hip: not found")
     return violations
 
 
 def self_test() -> int:
+    ggl_wrapper = (LAUNCH_FN_RE, "hipLaunchKernelGGL", "hmr::launch")
+    jit_wrapper = (JIT_LAUNCH_FN_RE, "hipModuleLaunchKernel", "hmr_jit_launch")
     cases = [
         (
             "comments and strings ignored",
-            '/* k<<<1,1>>>(); hipLaunchKernelGGL(k); */\n// k<<<1,1>>>();\nconst char *s = "<<< hipLaunchKernelGGL";\nconst char *r = R"x(k<<<1,1>>>();)x";\n',
-            False,
+            '/* k<<<1,1>>>(); hipLaunchKernelGGL(k); hipModuleLaunchKernel(f); */\n// k<<<1,1>>>();\nconst char *s = "<<< hipLaunchKernelGGL hipModuleLaunchKernel";\nconst char *r = R"x(k<<<1,1>>>();)x";\n',
+            None,
             0,
         ),
         (
             "chevron launch caught",
             "void f() { my_kernel<<<grid, block, 0, s>>>(a); }\n",
-            False,
+            None,
             1,
         ),
         (
             "hipLaunchKernelGGL caught",
             "void f() { hipLaunchKernelGGL(k, g, b, 0, s, a); }\n",
-            False,
+            None,
             1,
         ),
         (
-            "valid wrapper accepted",
+            "hipModuleLaunchKernel caught outside jit wrapper",
+            "void f() { hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, s, args, nullptr); }\n",
+            None,
+            1,
+        ),
+        (
+            "hipExtModuleLaunchKernel and hipLaunchKernel caught",
+            "void f() { hipExtModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, s, args, nullptr, nullptr, nullptr, 0); hipLaunchKernel(fn, g, b, args, 0, s); }\n",
+            None,
+            2,
+        ),
+        (
+            "valid hmr::launch wrapper accepted",
             "template <class K> inline void launch(K k) {\n    hipLaunchKernelGGL(k, g, b, 0, s);\n}\n",
-            True,
+            ggl_wrapper,
             0,
+        ),
+        (
+            "valid hmr_jit_launch wrapper accepted",
+            "hmr_status hmr_jit_launch(hmr_context_t ctx) {\n    hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, s, args, nullptr);\n}\n",
+            jit_wrapper,
+            0,
+        ),
+        (
+            "extra hipModuleLaunchKernel outside hmr_jit_launch caught",
+            "hmr_status hmr_jit_launch(hmr_context_t ctx) {\n    hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, s, args, nullptr);\n}\nvoid bad() { hipModuleLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, s, args, nullptr); }\n",
+            jit_wrapper,
+            1,
         ),
         (
             "extra launch outside wrapper in kernel.hpp caught",
             "template <class K> inline void launch(K k) {\n    hipLaunchKernelGGL(k, g, b, 0, s);\n}\nvoid bad() { k<<<1, 1>>>(); }\n",
-            True,
+            ggl_wrapper,
             1,
         ),
         (
             "chevron inside wrapper rejected",
             "template <class K> inline void launch(K k) {\n    k<<<1, 1>>>();\n}\n",
-            True,
+            ggl_wrapper,
             2,  # chevron violation + missing hipLaunchKernelGGL count
         ),
         (
             "non-launch shift operators ignored",
             "int x = a << b; int y = (1 << 16);\n",
-            False,
+            None,
             0,
         ),
     ]
     failed = 0
-    for name, src, allow, expected in cases:
-        got = scan_text("test.hip", src, allow_launch_wrapper=allow)
+    for name, src, wrapper, expected in cases:
+        got = scan_text("test.hip", src, allowed_wrapper=wrapper)
         if len(got) != expected:
             print(f"FAIL self-test ({name}): expected {expected} violations, got {len(got)}: {got}")
             failed += 1

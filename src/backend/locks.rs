@@ -5,10 +5,12 @@
 //! 1. the random number generator's state (`ops::random`);
 //! 2. the execution locks of CPU storages (`cpu::exec`), several at a time in the order of
 //!    their addresses;
-//! 3. one ROCm device's execution lock (`rocm::exec`), never two at a time: copies between ROCm
-//!    devices go through host memory, holding one device's lock and then the other's;
-//! 4. allocator locks: nothing but the memory counters is locked while holding one;
-//! 5. the memory counters of a device (`storage::MemoryCounters`), leaves held only for their
+//! 3. one ROCm device's execution lock (`rocm::exec` / queue lock), never two at a time: copies
+//!    between ROCm devices go through host memory, holding one device's lock and then the
+//!    other's;
+//! 4. the in-memory JIT kernel cache lock (`rocm::jit`);
+//! 5. allocator locks: nothing but the memory counters is locked while holding one;
+//! 6. the memory counters of a device (`storage::MemoryCounters`), leaves held only for their
 //!    arithmetic.
 //!
 //! Every acquisition (not the reentrant ones) calls [`acquire`] first, which panics in debug
@@ -27,6 +29,8 @@ pub(crate) enum Rank {
     #[cfg_attr(not(feature = "rocm"), allow(dead_code))]
     RocmExec(u32),
     #[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
+    JitCache,
+    #[cfg_attr(not(any(feature = "rocm", test)), allow(dead_code))]
     Allocator,
     MemoryCounters,
 }
@@ -38,8 +42,9 @@ impl Rank {
             Rank::Generator => 0,
             Rank::CpuStorage(_) => 1,
             Rank::RocmExec(_) => 2,
-            Rank::Allocator => 3,
-            Rank::MemoryCounters => 4,
+            Rank::JitCache => 3,
+            Rank::Allocator => 4,
+            Rank::MemoryCounters => 5,
         }
     }
 }
@@ -47,6 +52,14 @@ impl Rank {
 #[cfg(debug_assertions)]
 thread_local! {
     static HELD: RefCell<Vec<Rank>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Initializes this thread's lock-tracking TLS slot so that thread-exit guards registered
+/// afterward are destroyed before `HELD` in normal LIFO teardown.
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+pub(crate) fn touch_tls() {
+    #[cfg(debug_assertions)]
+    let _ = HELD.try_with(|_| {});
 }
 
 /// Marks a lock of `rank` as held by this thread until the result is dropped.
@@ -59,7 +72,8 @@ pub(crate) fn acquire(rank: Rank) -> Held {
     #[cfg(not(debug_assertions))]
     let _ = rank;
     #[cfg(debug_assertions)]
-    HELD.with_borrow_mut(|held| {
+    let _ = HELD.try_with(|cell| {
+        let mut held = cell.borrow_mut();
         let after = |h: &Rank| match (*h, rank) {
             // CPU storages are taken in the order of their addresses.
             (Rank::CpuStorage(a), Rank::CpuStorage(b)) => a >= b,
@@ -89,9 +103,11 @@ pub(crate) struct Held {
 impl Drop for Held {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
-        HELD.with_borrow_mut(|held| {
-            let i = held.iter().rposition(|h| *h == self.rank);
-            held.remove(i.expect("released lock was held"));
+        let _ = HELD.try_with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some(i) = held.iter().rposition(|h| *h == self.rank) {
+                held.remove(i);
+            }
         });
     }
 }
@@ -117,7 +133,12 @@ mod tests {
         assert!(violation(CpuStorage(8), CpuStorage(8)));
         assert!(!violation(CpuStorage(8), RocmExec(0)));
         assert!(!violation(Generator, RocmExec(1)));
+        assert!(!violation(RocmExec(0), JitCache));
         assert!(!violation(RocmExec(0), Allocator));
+        assert!(!violation(JitCache, Allocator));
+        assert!(violation(JitCache, RocmExec(0)));
+        assert!(violation(JitCache, JitCache));
+        assert!(violation(Allocator, JitCache));
         assert!(violation(CpuStorage(8), Generator));
         assert!(violation(RocmExec(0), CpuStorage(8)));
         assert!(violation(RocmExec(0), Generator));

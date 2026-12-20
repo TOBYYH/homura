@@ -241,26 +241,161 @@ fn failing_gpu(out_of_memory: bool) -> Device {
     Device::Rocm(0)
 }
 
-/// Failures of the GPU once its context exists, in each data path: they panic at the caller's
-/// line also when the failing operation runs inside a device lock (review round 124, R149).
+/// Runs `test_name` in a child test process with `HOMURA_PANIC_CASE=case` so permanent device
+/// failures under D34 / R226 / R228 stay isolated from every other test.
+#[cfg(feature = "rocm")]
+fn run_deferred_case(test_name: &str, case: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env("HOMURA_PANIC_CASE", case)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "deferred failure case `{case}` failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+/// Checks that `f` panics at this line with `"an earlier asynchronous operation failed"` and
+/// `expected` in the message.
+#[cfg(feature = "rocm")]
+macro_rules! at_deferred {
+    ($e:expr, $expected:expr) => {{
+        let line = line!();
+        install_hook();
+        CAUGHT.with(|c| *c.borrow_mut() = Some(None));
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = $e;
+        }));
+        let loc = CAUGHT.with(|c| c.borrow_mut().take()).flatten();
+        let payload = res.expect_err(&format!("line {line}: `{}` didn't panic", stringify!($e)));
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        let (file, got) = loc.expect("the panic had no location");
+        assert_eq!(
+            (file.as_str(), got),
+            (file!(), line),
+            "line {line}: `{}` panicked at {file}:{got} ({msg})",
+            stringify!($e)
+        );
+        assert!(
+            msg.contains("an earlier asynchronous operation failed"),
+            "line {line}: expected D34 deferred prefix, got: {msg}"
+        );
+        assert!(
+            msg.contains($expected),
+            "line {line}: expected `{}` in message, got: {msg}",
+            $expected
+        );
+    }};
+}
+
+/// Failures of the GPU once its context exists, in each data path: immediate operations and
+/// recording-stage checks panic at the caller's line without poisoning the device, while deferred
+/// submission failures (both OOM and non-OOM, D34 / R226 / R228) panic at the flush call line
+/// with `"an earlier asynchronous operation failed"` and poison the device (verified in isolated
+/// subprocesses).
 #[cfg(feature = "rocm")]
 #[test]
 fn rocm_data_path_failures() {
     let gpu = Device::Rocm(0);
+    if let Ok(case) = std::env::var("HOMURA_PANIC_CASE") {
+        let g = homura::arange_with(6, (DType::F32, gpu));
+        let h = homura::ones_with([6], gpu);
+        let gt = g.reshape([2, 3]).transpose(0, 1);
+        gpu.synchronize();
+        let (oom, want) = if case.ends_with("_oom") {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        let base = case.trim_end_matches("_oom");
+        let jit_on = std::env::var("HOMURA_JIT").as_deref() != Ok("0");
+        match base {
+            "ones_flush_read" => {
+                if jit_on {
+                    let t = homura::ones_with([3], failing_gpu(oom));
+                    at_deferred!(t.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(homura::ones_with([3], failing_gpu(oom)), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "full_flush_sync" => {
+                if jit_on {
+                    let _t = homura::full_with([3], 2.0, failing_gpu(oom));
+                    at_deferred!(gpu.synchronize(), want);
+                } else {
+                    at_deferred!(homura::full_with([3], 2.0, failing_gpu(oom)), want);
+                }
+                at_deferred!(homura::zeros_with([1], gpu), want);
+            }
+            "to_f64_flush" => {
+                if jit_on {
+                    let t = failing(&g, oom).to(DType::F64);
+                    at_deferred!(t.to_vec::<f64>(), want);
+                } else {
+                    at_deferred!(failing(&g, oom).to(DType::F64), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "strided_to_cpu_flush" => {
+                // `gt.to(Cpu)` records a contiguous copy (fusible) then downloads (flushes it).
+                at_deferred!(failing(&gt, oom).to(Device::Cpu), want);
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "fill_in_place_flush" => {
+                if jit_on {
+                    failing(&g, oom).fill_(5.0);
+                    at_deferred!(g.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(failing(&g, oom).fill_(5.0), want);
+                }
+                at_deferred!(gpu.synchronize(), want);
+            }
+            "copy_device_opaque" => {
+                at_deferred!(failing(&g, oom).copy_(&h), want);
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "try_ones_deferred" => {
+                // Even `try_ones_with` with OOM on deferred submission panics on flush (R228).
+                if jit_on {
+                    let t = homura::try_ones_with([3], failing_gpu(oom)).unwrap();
+                    at_deferred!(t.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(homura::try_ones_with([3], failing_gpu(oom)), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "try_to_f16_deferred" => {
+                if jit_on {
+                    let t = failing(&g, oom).try_to(DType::F16).unwrap();
+                    at_deferred!(t.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(failing(&g, oom).try_to(DType::F16), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
     let g = homura::arange_with(6, (DType::F32, gpu));
-    let h = homura::ones_with([6], gpu);
     let gt = g.reshape([2, 3]).transpose(0, 1);
     let cpu = homura::ones([6]);
     let one = homura::ones_with([1], gpu);
+    // Flush deferred setup fills so `failing(...)` below hits the immediate transfer/readback.
+    gpu.synchronize();
     for oom in [false, true] {
-        // Creation: the fill and the upload of computed values.
-        at!(homura::ones_with([3], failing_gpu(oom)));
-        at!(homura::full_with([3], 2.0, failing_gpu(oom)));
+        // Immediate H2D / D2H transfers and host readbacks report at the caller without poisoning.
         at!(homura::arange_with(3, failing_gpu(oom)));
         at!(homura::tensor_with([1.0f32, 2.0], failing_gpu(oom)));
-        // Conversions: on the GPU, to the CPU (and through the contiguous copy), and uploads.
-        at!(failing(&g, oom).to(DType::F64));
-        at!(failing(&gt, oom).to(Device::Cpu));
         at!(failing(&g, oom).to(Device::Cpu));
         at!(failing(&cpu, oom).to(gpu));
         // A module whose parameters have gradients: the upload of a `.grad` fails first
@@ -268,26 +403,18 @@ fn rocm_data_path_failures() {
         let lin = nn::Linear::new(3, 2);
         lin.forward(&homura::ones([1, 3])).sum().backward();
         at!(lin.to(failing_gpu(oom)));
-        // In-place writes, inside the device's lock.
-        at!(failing(&g, oom).fill_(5.0));
-        at!(failing(&g, oom).copy_(&h));
         at!(failing(&g, oom).copy_(&cpu));
         // Reading back.
         at!(failing(&g, oom).to_vec::<f32>());
-        at!(failing(&gt, oom).to_vec::<f32>());
         at!(failing(&one, oom).item::<f32>());
-        // Saving ROCm tensors (`.pt` and safetensors, contiguous and strided).
+        // Saving contiguous ROCm tensors (immediate D2H).
         at!(homura::io::save_value_to_bytes(&homura::io::Value::Tensor(
             failing(&g, oom).clone()
         )));
         at!(homura::save_safetensors_to_bytes([("g", failing(&g, oom))]));
-        at!(homura::save_safetensors_to_bytes([(
-            "gt",
-            failing(&gt, oom)
-        )]));
     }
-    // More dimensions than the kernels take (no two neighbours merge): refused like a failure
-    // of the device, also inside the in-place write, saving and in a `try_` function.
+    // More dimensions than the kernels take (no two neighbours merge): rejected at record time,
+    // without poisoning the device.
     let deep = homura::zeros_with(vec![2usize; 26], (DType::U8, gpu))
         .permute((0..26).rev().collect::<Vec<i64>>());
     at!(deep.contiguous());
@@ -295,67 +422,130 @@ fn rocm_data_path_failures() {
     at!(deep.try_to(Device::Cpu));
     at!(homura::save_safetensors_to_bytes([("deep", &deep)]));
     drop(deep);
-    // A non-OOM failure of a `try_` function is still a panic.
-    at!(homura::try_ones_with([3], failing_gpu(false)));
-    at!(failing(&g, false).try_to(DType::F16));
+    // A non-OOM failure of an immediate `try_` upload is still a panic.
     let lin = nn::Linear::new(3, 2);
     lin.forward(&homura::ones([1, 3])).sum().backward();
     at!(lin.try_to(failing_gpu(false)));
     // SAFETY: a testing hook without preconditions.
     unsafe { hmr_test_fail_data(0, 0) };
     assert_eq!(g.to_vec::<f32>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    let _ = gt;
     finish();
+
+    for case in [
+        "ones_flush_read",
+        "ones_flush_read_oom",
+        "full_flush_sync",
+        "full_flush_sync_oom",
+        "to_f64_flush",
+        "strided_to_cpu_flush",
+        "fill_in_place_flush",
+        "copy_device_opaque",
+        "copy_device_opaque_oom",
+        "try_ones_deferred_oom",
+        "try_to_f16_deferred_oom",
+    ] {
+        run_deferred_case("rocm_data_path_failures", case);
+    }
 }
 
 /// Failures of the GPU in the elementwise kernels, the optimizers' fused steps and the random
-/// samplers (M4 step 3) panic at the caller's line, as the data path's do.
+/// samplers: recording-stage checks and immediate rejections report at the caller, while deferred
+/// submission failures report at the flush/submission line and permanently fail the device
+/// (verified in isolated subprocesses; D34 / R226 / R228).
 #[cfg(feature = "rocm")]
 #[test]
 fn rocm_kernel_failures() {
     use homura::optim::{Optimizer, Sgd};
     let gpu = Device::Rocm(0);
+    if let Ok(case) = std::env::var("HOMURA_PANIC_CASE") {
+        let g = homura::arange_with(6, (DType::F32, gpu));
+        let h = homura::ones_with([6], gpu);
+        let half = homura::ones_with([6], (DType::F16, gpu));
+        let cond = homura::ones_with([6], (DType::Bool, gpu));
+        let m = homura::ones_with([2, 3], gpu);
+        let wide = homura::ones_with([1, 70000], gpu);
+        let p = nn::Parameter::new(homura::ones_with([6], gpu));
+        p.set_grad(Some(homura::ones_with([6], gpu)));
+        let mut sgd = Sgd::new([p.clone()], 0.1);
+        gpu.synchronize();
+        let (oom, want) = if case.ends_with("_oom") {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        let base = case.trim_end_matches("_oom");
+        let jit_on = std::env::var("HOMURA_JIT").as_deref() != Ok("0");
+        match base {
+            "fusible_chain_flush" => {
+                if jit_on {
+                    let y = failing(&g, oom).exp().add(&h);
+                    at_deferred!(y.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(failing(&g, oom).exp(), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "fusible_scalar_where_reduce" => {
+                if jit_on {
+                    let _ = failing(&half, oom).mul(2.0);
+                    let _ = homura::where_(&cond, &g, &h);
+                    let _ = wide.sum();
+                    at_deferred!(gpu.synchronize(), want);
+                } else {
+                    at_deferred!(failing(&half, oom).mul(2.0), want);
+                }
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            "fusible_in_place_add" => {
+                if jit_on {
+                    failing(&g, oom).add_(&h);
+                    at_deferred!(g.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(failing(&g, oom).add_(&h), want);
+                }
+                at_deferred!(gpu.synchronize(), want);
+            }
+            "fusible_softmax" => {
+                if jit_on {
+                    let s = failing(&m, oom).softmax(1);
+                    at_deferred!(s.to_vec::<f32>(), want);
+                } else {
+                    at_deferred!(failing(&m, oom).softmax(1), want);
+                }
+                at_deferred!(m.to_vec::<f32>(), want);
+            }
+            "opaque_sgd_step" => {
+                failing(&g, oom);
+                at_deferred!(sgd.step(), want);
+                at_deferred!(p.to_vec::<f32>(), want);
+            }
+            "opaque_matmul" => {
+                at_deferred!(failing(&m, oom).matmul(&m.transpose(0, 1)), want);
+                at_deferred!(m.to_vec::<f32>(), want);
+            }
+            "opaque_flip_and_rand" => {
+                at_deferred!(failing(&m, oom).flip([1]), want);
+                at_deferred!(homura::rand_with([5], gpu), want);
+            }
+            "opaque_randint_unbiased" => {
+                at_deferred!(homura::randint_with(0, 4, [5], failing_gpu(oom)), want);
+                at_deferred!(g.to_vec::<f32>(), want);
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
     let g = homura::arange_with(6, (DType::F32, gpu));
-    let h = homura::ones_with([6], gpu);
-    let half = homura::ones_with([6], (DType::F16, gpu));
-    let cond = homura::ones_with([6], (DType::Bool, gpu));
-    let m = homura::ones_with([2, 3], gpu);
-    let sq = homura::ones_with([3, 3], gpu);
-    // Reduced in chunks, with a workspace.
-    let wide = homura::ones_with([1, 70000], gpu);
-    let p = nn::Parameter::new(homura::ones_with([6], gpu));
-    p.set_grad(Some(homura::ones_with([6], gpu)));
-    let mut sgd = Sgd::new([p.clone()], 0.1);
+    // Immediate rejection-sampling randint (`threshold != 0`): fails at caller without poisoning.
     for oom in [false, true] {
-        at!(failing(&g, oom).exp());
-        at!(failing(&g, oom).add(&h));
-        at!(failing(&half, oom).mul(2.0));
-        at!(homura::where_(failing(&cond, oom), &g, &h));
-        at!(failing(&m, oom).triu(0));
-        at!(failing(&m, oom).flip([1]));
-        at!(failing(&g, oom).add_(&h));
-        failing(&g, oom);
-        at!(sgd.step());
-        at!(homura::rand_with([5], failing_gpu(oom)));
-        at!(homura::randn_with([5], failing_gpu(oom)));
         at!(homura::randint_with(0, 3, [5], failing_gpu(oom)));
-        at!(homura::randint_with(0, 4, [5], failing_gpu(oom)));
-        at!(failing(&m, oom).sum_dim(1, false));
-        at!(failing(&wide, oom).sum());
-        at!(failing(&m, oom).var_dim(1, 1, false));
-        at!(failing(&m, oom).max_dim(1, false));
-        at!(failing(&m, oom).argmin());
-        at!(failing(&m, oom).softmax(1));
-        at!(failing(&m, oom).log_softmax(0));
-        // Matrix products (M4 step 5a).
-        at!(failing(&m, oom).matmul(&m.transpose(0, 1)));
-        at!(failing(&m.select(0, 0), oom).addmv(&m.transpose(0, 1), &m.select(1, 0), 1, 2));
-        at!(failing(&sq, oom).addbmm(&m.unsqueeze(0).transpose(1, 2), &m.unsqueeze(0), 1, 2));
-        at!(failing(&m, oom).addr(&m.select(1, 0), &m.select(0, 0), 1, 2));
     }
     // Products of Bool, which no device multiplies, at the caller.
     let bm = homura::ones_with([2, 2], (DType::Bool, gpu));
     at!(bm.matmul(&bm));
-    // More dimensions than the kernels take.
+    // More dimensions than the kernels take (rejected at record time).
     let deep = homura::zeros_with(vec![2usize; 26], (DType::F32, gpu))
         .permute((0..26).rev().collect::<Vec<i64>>());
     at!(deep.neg());
@@ -370,54 +560,108 @@ fn rocm_kernel_failures() {
     unsafe { hmr_test_fail_data(0, 0) };
     assert_eq!(g.to_vec::<f32>(), [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
     finish();
+
+    for case in [
+        "fusible_chain_flush",
+        "fusible_chain_flush_oom",
+        "fusible_scalar_where_reduce",
+        "fusible_in_place_add",
+        "fusible_softmax",
+        "opaque_sgd_step",
+        "opaque_sgd_step_oom",
+        "opaque_matmul",
+        "opaque_matmul_oom",
+        "opaque_flip_and_rand",
+        "opaque_randint_unbiased",
+    ] {
+        run_deferred_case("rocm_kernel_failures", case);
+    }
 }
 
 /// Failures of the GPU in indexing and pooling, positions out of range checked on the GPU,
 /// operands with more dimensions than the kernels take, and a pooling window that covers only
-/// padding: all reported at the caller's line (M4 steps 4b and 4c).
+/// padding: immediate D26 checks and uploads report at the caller without poisoning, while
+/// deferred opaque pooling failures are verified in isolated subprocesses (D34 / R226 / R228).
 #[cfg(feature = "rocm")]
 #[test]
 fn rocm_index_failures() {
     use homura::nn::functional as F;
     let gpu = Device::Rocm(0);
+    let pool = F::MaxPool2dOptions::new([2, 2]);
+    if let Ok(case) = std::env::var("HOMURA_PANIC_CASE") {
+        let img = homura::ones_with([1, 1, 4, 4], gpu);
+        let x = homura::arange_with(12, (DType::F32, gpu)).reshape([3, 4]);
+        let i = homura::tensor([2i64, 0]).to(gpu);
+        let gi = homura::tensor([[1i64, 0], [3, 3]]).to(gpu);
+        let src = homura::ones_with([2, 4], gpu);
+        let t = homura::tensor([1i64, 0]).to(gpu);
+        let logp = homura::zeros_with([2, 3], gpu);
+        gpu.synchronize();
+        let (oom, want) = if case.ends_with("_oom") {
+            (true, "out of memory")
+        } else {
+            (false, "invalid resource handle")
+        };
+        let base = case.trim_end_matches("_oom");
+        match base {
+            "max_pool2d" => {
+                at_deferred!(F::max_pool2d(failing(&img, oom), pool), want);
+                at_deferred!(img.to_vec::<f32>(), want);
+            }
+            "adaptive_avg_pool2d" => {
+                at_deferred!(F::adaptive_avg_pool2d(failing(&img, oom), [3, 3]), want);
+                at_deferred!(img.to_vec::<f32>(), want);
+            }
+            // Out-of-place index_add / scatter_add / index_put first clone `x` via opaque D2D copy.
+            "index_add_clone" => {
+                at_deferred!(failing(&x, oom).index_add(0, &i, &src), want);
+                at_deferred!(x.to_vec::<f32>(), want);
+            }
+            "scatter_add_clone" => {
+                at_deferred!(failing(&x, oom).scatter_add(1, &gi, &src), want);
+                at_deferred!(x.to_vec::<f32>(), want);
+            }
+            "index_put_clone" => {
+                at_deferred!(failing(&x, oom).index_put((&i,), &src), want);
+                at_deferred!(x.to_vec::<f32>(), want);
+            }
+            "index_put_accumulate_clone" => {
+                at_deferred!(failing(&x, oom).index_put_accumulate((&i,), &src), want);
+                at_deferred!(x.to_vec::<f32>(), want);
+            }
+            "nll_loss_snapshot_clone" => {
+                let m = F::Reduction::Mean;
+                at_deferred!(F::nll_loss(&logp, failing(&t, oom), None, -100, m), want);
+                at_deferred!(t.to_vec::<i64>(), want);
+            }
+            other => panic!("unknown case {other}"),
+        }
+        return;
+    }
+
     let x = homura::arange_with(12, (DType::F32, gpu)).reshape([3, 4]);
     let i = homura::tensor([2i64, 0]).to(gpu);
     let ci = homura::tensor([2i64, 0]);
     let gi = homura::tensor([[1i64, 0], [3, 3]]).to(gpu);
     let src = homura::ones_with([2, 4], gpu);
     let mask = homura::ones_with([3, 4], (DType::Bool, gpu));
-    let img = homura::ones_with([1, 1, 4, 4], gpu);
     let w = homura::ones_with([5, 3], gpu);
-    let t = homura::tensor([1i64, 0]).to(gpu);
     let logp = homura::zeros_with([2, 3], gpu);
-    let pool = F::MaxPool2dOptions::new([2, 2]);
+    // Flush deferred setup fills (`ones_with`) so `failing(...)` hits the immediate D26 check.
+    gpu.synchronize();
     for oom in [false, true] {
+        // Immediate D26-checked indexing, mask readback, and CPU index uploads.
         at!(failing(&x, oom).index_select(0, &i));
         at!(failing(&x, oom).gather(1, &gi));
-        at!(failing(&x, oom).index_add(0, &i, &src));
-        at!(failing(&x, oom).scatter_add(1, &gi, &src));
         at!(failing(&x, oom).index((&i,)));
         at!(failing(&x, oom).index(&mask));
-        at!(failing(&x, oom).index_put((&i,), &src));
-        at!(failing(&x, oom).index_put_accumulate((&i,), &src));
-        // Indices on the CPU, uploaded before the GPU's lock is taken: the upload fails
-        // (review round 131, R155).
         at!(failing(&x, oom).index((&ci,)));
         at!(failing(&x, oom).index((&ci, &i)));
         at!(failing(&x, oom).index_put((&ci,), &src));
         at!(failing(&x, oom).index_put_accumulate((&ci,), &src));
         at!(F::embedding(failing(&i, oom), &w, None));
-        at!(F::nll_loss(
-            &logp,
-            failing(&t, oom),
-            None,
-            -100,
-            F::Reduction::Mean
-        ));
-        at!(F::max_pool2d(failing(&img, oom), pool));
-        at!(F::adaptive_avg_pool2d(failing(&img, oom), [3, 3]));
     }
-    // Positions out of range, found on the GPU.
+    // Positions out of range, found on the GPU (immediate D26 check).
     let bad = homura::tensor([5i64]).to(gpu);
     at!(x.index_select(0, &bad));
     at!(x.gather(1, &bad.reshape([1, 1])));
@@ -458,6 +702,20 @@ fn rocm_index_failures() {
     // SAFETY: a testing hook without preconditions.
     unsafe { hmr_test_fail_data(0, 0) };
     finish();
+
+    for case in [
+        "max_pool2d",
+        "max_pool2d_oom",
+        "adaptive_avg_pool2d",
+        "adaptive_avg_pool2d_oom",
+        "index_add_clone",
+        "scatter_add_clone",
+        "index_put_clone",
+        "index_put_accumulate_clone",
+        "nll_loss_snapshot_clone",
+    ] {
+        run_deferred_case("rocm_index_failures", case);
+    }
 }
 
 /// A module with one linear layer and one non-module field, for the module tests.

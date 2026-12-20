@@ -9,8 +9,9 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
 
-use super::context::exec;
 use super::copy::{buffer, device_index};
+use super::ir::BufferAccess;
+use super::queue::run_opaque;
 use super::{call, expect, ffi, workspace};
 use crate::DType;
 use crate::backend::Gemm;
@@ -199,8 +200,16 @@ pub(crate) fn gemm(out: &TensorData, g: &Gemm) {
         Some(w) => (address(&w.data()), bytes),
         None => (std::ptr::null_mut(), 0),
     };
-    let ctx = buffer("gemm", out).context();
-    expect(exec(device_index(out), || {
+    let mut reads = Vec::with_capacity(3);
+    reads.push(BufferAccess::from_tensor("gemm", g.a));
+    reads.push(BufferAccess::from_tensor("gemm", g.b));
+    if let Some(s) = &g.scale
+        && s.beta.to_f64() != 0.0
+    {
+        reads.push(BufferAccess::from_tensor("gemm", s.input));
+    }
+    let writes = [BufferAccess::from_tensor("gemm", out)];
+    expect(run_opaque(device_index(out), &reads, &writes, &[], |ctx| {
         // SAFETY: the description's addresses are the operands' device memory, alive until
         // the call returns (the work is queued in stream order before any of it is freed).
         call(unsafe { ffi::hmr_gemm(ctx.raw(), &desc, path, ws_ptr, ws_bytes) })

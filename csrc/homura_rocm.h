@@ -866,6 +866,36 @@ typedef struct hmr_abi_info {
 void hmr_abi_check(hmr_abi_info *out);
 
 /*
+ * Runtime compilation (hipRTC) and module loading/launching for JIT kernels (M5).
+ *
+ * hmr_jit_version: linked hipRTC major/minor version and HIP runtime build version
+ *   (`hipRuntimeGetVersion`, which distinguishes ROCm releases even when hipRTC's own major/minor
+ *   stays fixed).
+ * hmr_jit_compile: compiles `source` with hipRTC for `arch` (plus `options[0..n_options]`),
+ *   returning a newly allocated code object buffer (`*code_out`, `*code_len_out`) and, when
+ *   `name_expr` is non-NULL, the lowered symbol name (`lowered_out`, NUL-terminated). Does not
+ *   touch any HIP context or stream; safe to run concurrently off the device execution lock.
+ *   Free `*code_out` with `hmr_jit_free_code`.
+ * hmr_jit_load / hmr_jit_unload: loads a code object onto `device` (`hipModuleLoadData` +
+ *   `hipModuleGetFunction`) into an opaque kernel handle, and unloads it.
+ * hmr_jit_launch: launches `kernel` on `ctx`'s stream after applying `hmr::pad_grid` to avoid
+ *   the ROCm 10.2 dispatch-size slow window.
+ */
+typedef struct hmr_kernel *hmr_kernel_t;
+
+hmr_status hmr_jit_version(int32_t *major, int32_t *minor, int32_t *runtime_version);
+hmr_status hmr_jit_compile(const char *arch, const char *source, const char *name_expr,
+                           const char *const *options, int32_t n_options, uint8_t **code_out,
+                           size_t *code_len_out, char *lowered_out, size_t lowered_cap);
+void hmr_jit_free_code(uint8_t *code);
+hmr_status hmr_jit_load(int32_t device, const uint8_t *code, size_t code_len,
+                        const char *kernel_name, hmr_kernel_t *out);
+hmr_status hmr_jit_unload(hmr_kernel_t kernel);
+hmr_status hmr_jit_launch(hmr_context_t ctx, hmr_kernel_t kernel, const uint32_t grid[3],
+                          const uint32_t block[3], uint32_t shared_mem, void **args,
+                          int32_t n_args);
+
+/*
  * Testing hooks, not part of the supported interface.
  *
  * hmr_test_fail_stream_create(n): the calling thread's next n stream creations fail with

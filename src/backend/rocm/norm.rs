@@ -7,11 +7,13 @@
 //! plans (`csrc/reduce.hpp`) are those of the reductions of the composite implementation; the
 //! per-channel tensors are contiguous, the running statistics of any layout.
 
-use super::context::exec;
 use super::copy::{buffer, descs, device_index, dtype_code};
+use super::ir::BufferAccess;
+use super::queue::run_opaque;
 use super::reduce::describe;
 use super::{call, expect, ffi, workspace};
 use crate::backend::BatchNormKernel;
+use crate::storage::Storage;
 use crate::tensor::TensorData;
 
 /// The address of the element at the layout's offset of `data`.
@@ -112,25 +114,24 @@ fn reduction_workspace(
     (ws, ptr, bytes)
 }
 
-/// Queues `launch` with the context of `data`'s device inside its execution lock, bumps the
-/// versions of `written` (the running statistics) there if it succeeded, then reports a failure.
+/// Runs a batch-norm opaque kernel through the coordinator, flushing its dependency cone and
+/// atomically bumping the versions of `written` (the running statistics) on success.
 #[track_caller]
 fn run(
-    kernel: &str,
     data: &TensorData,
+    reads: &[BufferAccess],
+    writes: &[BufferAccess],
     written: &[&TensorData],
     launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
 ) {
-    let ctx = buffer(kernel, data).context();
-    expect(exec(device_index(data), || {
-        let r = call(launch(ctx.raw()));
-        if r.is_ok() {
-            for t in written {
-                t.storage.bump_version();
-            }
-        }
-        r
-    }));
+    let bumps: Vec<(&Storage, usize)> = written.iter().map(|t| (t.storage.as_ref(), 1)).collect();
+    expect(run_opaque(
+        device_index(data),
+        reads,
+        writes,
+        &bumps,
+        |ctx| call(launch(ctx.raw())),
+    ));
 }
 
 /// Whether batch norms run the kernels (not forced to the composite implementation by
@@ -147,13 +148,39 @@ pub(crate) fn batch_norm_kernels() -> bool {
 pub(crate) fn batch_norm_stats(x: &TensorData, k: &BatchNormKernel<'_>) {
     let d = describe_kernel("batch_norm_stats", x, k, true);
     let (_ws, ptr, bytes) = reduction_workspace("batch_norm_stats", &d, x, false);
+    let mut reads = Vec::with_capacity(6);
+    let mut writes = Vec::with_capacity(6);
+    reads.push(BufferAccess::from_tensor("batch_norm_stats", x));
+    if let Some(m) = k.mean {
+        reads.push(BufferAccess::from_tensor("batch_norm_stats", m));
+    }
+    if let Some(w) = k.weight {
+        reads.push(BufferAccess::from_tensor("batch_norm_stats", w));
+    }
+    if let Some(b) = k.bias {
+        reads.push(BufferAccess::from_tensor("batch_norm_stats", b));
+    }
+    if let Some([m, s]) = k.saved {
+        writes.push(BufferAccess::from_tensor("batch_norm_stats", m));
+        writes.push(BufferAccess::from_tensor("batch_norm_stats", s));
+    }
+    if let Some([a, b]) = k.coef {
+        writes.push(BufferAccess::from_tensor("batch_norm_stats", a));
+        writes.push(BufferAccess::from_tensor("batch_norm_stats", b));
+    }
     let written: Vec<&TensorData> = match k.running {
-        Some((m, v)) => vec![m, v],
+        Some((m, v)) => {
+            reads.push(BufferAccess::from_tensor("batch_norm_stats", m));
+            reads.push(BufferAccess::from_tensor("batch_norm_stats", v));
+            writes.push(BufferAccess::from_tensor("batch_norm_stats", m));
+            writes.push(BufferAccess::from_tensor("batch_norm_stats", v));
+            vec![m, v]
+        }
         None => vec![],
     };
     // SAFETY: the description's pointers lie in device memory of `x`'s device (the per-channel
     // tensors hold C elements of their dtypes) and the workspace holds `bytes` bytes there.
-    run("batch_norm_stats", x, &written, |ctx| unsafe {
+    run(x, &reads, &writes, &written, |ctx| unsafe {
         ffi::hmr_batch_norm_stats(ctx, &d, ptr, bytes)
     });
 }
@@ -163,8 +190,28 @@ pub(crate) fn batch_norm_stats(x: &TensorData, k: &BatchNormKernel<'_>) {
 #[track_caller]
 pub(crate) fn batch_norm_eval_stats(x: &TensorData, k: &BatchNormKernel<'_>, backward: bool) {
     let d = describe_kernel("batch_norm_eval_stats", x, k, false);
+    let mut reads = Vec::with_capacity(4);
+    let mut writes = Vec::with_capacity(4);
+    if let Some((m, v)) = k.running {
+        reads.push(BufferAccess::from_tensor("batch_norm_eval_stats", m));
+        reads.push(BufferAccess::from_tensor("batch_norm_eval_stats", v));
+    }
+    if let Some(w) = k.weight {
+        reads.push(BufferAccess::from_tensor("batch_norm_eval_stats", w));
+    }
+    if let Some(b) = k.bias {
+        reads.push(BufferAccess::from_tensor("batch_norm_eval_stats", b));
+    }
+    if let Some([m, s]) = k.saved {
+        writes.push(BufferAccess::from_tensor("batch_norm_eval_stats", m));
+        writes.push(BufferAccess::from_tensor("batch_norm_eval_stats", s));
+    }
+    if let Some([a, b]) = k.coef {
+        writes.push(BufferAccess::from_tensor("batch_norm_eval_stats", a));
+        writes.push(BufferAccess::from_tensor("batch_norm_eval_stats", b));
+    }
     // SAFETY: as in `batch_norm_stats`.
-    run("batch_norm_eval_stats", x, &[], |ctx| unsafe {
+    run(x, &reads, &writes, &[], |ctx| unsafe {
         ffi::hmr_batch_norm_eval_stats(ctx, &d, backward as i32)
     });
 }
@@ -183,9 +230,15 @@ pub(crate) fn batch_norm_apply(
         address("batch_norm_apply", beta),
     );
     let channels = x.layout.shape[1] as i64;
+    let reads = [
+        BufferAccess::from_tensor("batch_norm_apply", x),
+        BufferAccess::from_tensor("batch_norm_apply", alpha),
+        BufferAccess::from_tensor("batch_norm_apply", beta),
+    ];
+    let writes = [BufferAccess::from_tensor("batch_norm_apply", out)];
     // SAFETY: the descriptions and the coefficients (C opmath elements) lie in device memory of
     // `out`'s device; `out` is a new tensor.
-    run("batch_norm_apply", out, &[], |ctx| unsafe {
+    run(out, &reads, &writes, &[], |ctx| unsafe {
         ffi::hmr_batch_norm_apply(ctx, &o, &xd, a, b, channels)
     });
 }
@@ -210,8 +263,37 @@ pub(crate) fn batch_norm_backward_reduce(
         d.flags |= ffi::HMR_BN_GRAD_INPUT;
     }
     let (_ws, ptr, bytes) = reduction_workspace("batch_norm_backward_reduce", &d, x, true);
+    let mut reads = Vec::with_capacity(5);
+    let mut writes = Vec::with_capacity(5);
+    reads.push(BufferAccess::from_tensor("batch_norm_backward_reduce", x));
+    reads.push(BufferAccess::from_tensor(
+        "batch_norm_backward_reduce",
+        grad,
+    ));
+    if let Some(m) = k.mean {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_reduce", m));
+    }
+    if let Some(s) = k.invstd {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_reduce", s));
+    }
+    if let Some(w) = k.weight {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_reduce", w));
+    }
+    if let Some(sum) = k.sum {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_reduce", sum));
+    }
+    if let Some(gw) = k.grad_weight {
+        writes.push(BufferAccess::from_tensor("batch_norm_backward_reduce", gw));
+    }
+    if let Some(gb) = k.grad_bias {
+        writes.push(BufferAccess::from_tensor("batch_norm_backward_reduce", gb));
+    }
+    if let Some([a, b]) = k.coef {
+        writes.push(BufferAccess::from_tensor("batch_norm_backward_reduce", a));
+        writes.push(BufferAccess::from_tensor("batch_norm_backward_reduce", b));
+    }
     // SAFETY: as in `batch_norm_stats`; `grad` has x's shape and layout.
-    run("batch_norm_backward_reduce", x, &[], |ctx| unsafe {
+    run(x, &reads, &writes, &[], |ctx| unsafe {
         ffi::hmr_batch_norm_backward_reduce(ctx, &d, ptr, bytes)
     });
 }
@@ -227,8 +309,28 @@ pub(crate) fn batch_norm_backward_input(
 ) {
     let d = describe_kernel("batch_norm_backward_input", x, k, false);
     let [o, g, xd] = full_descs("batch_norm_backward_input", [out, grad, x]);
+    let mut reads = Vec::with_capacity(7);
+    reads.push(BufferAccess::from_tensor("batch_norm_backward_input", grad));
+    reads.push(BufferAccess::from_tensor("batch_norm_backward_input", x));
+    if let Some(m) = k.mean {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", m));
+    }
+    if let Some(s) = k.invstd {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", s));
+    }
+    if let Some(w) = k.weight {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", w));
+    }
+    if let Some([a, b]) = k.coef {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", a));
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", b));
+    }
+    if let Some(sum) = k.sum {
+        reads.push(BufferAccess::from_tensor("batch_norm_backward_input", sum));
+    }
+    let writes = [BufferAccess::from_tensor("batch_norm_backward_input", out)];
     // SAFETY: as in `batch_norm_apply`.
-    run("batch_norm_backward_input", out, &[], |ctx| unsafe {
+    run(out, &reads, &writes, &[], |ctx| unsafe {
         ffi::hmr_batch_norm_backward_input(ctx, &o, &g, &xd, &d)
     });
 }

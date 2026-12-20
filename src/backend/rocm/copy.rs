@@ -1,10 +1,15 @@
 //! Moving ROCm tensor data: copies and conversions on a device, fills, and the transfers between
 //! a device and host memory.
 
-use super::context::{Context, exec};
+use std::sync::Arc;
+
+use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
+use super::memory::DeviceBuffer;
+use super::queue::{record_fusible, run_immediate, run_opaque};
 use super::{Failure, expect, ffi};
 use crate::backend::cpu::dispatch_all;
 use crate::dtype::sealed::Sealed;
+use crate::storage::Storage;
 use crate::tensor::TensorData;
 use crate::{DType, Device, Element, Scalar};
 
@@ -100,6 +105,7 @@ pub(super) fn descs_with_dims<const N: usize>(
                  got {}",
                 dims.len()
             ),
+            deferred: false,
         });
     }
     Ok(std::array::from_fn(|k| {
@@ -127,6 +133,16 @@ pub(super) fn descs_with_dims<const N: usize>(
 #[track_caller]
 pub(super) fn buffer<'a>(kernel: &str, data: &'a TensorData) -> &'a super::DeviceBuffer {
     match data.storage.try_rocm_buffer() {
+        Some(b) => b,
+        None => panic!("internal error: {kernel} on ROCm storage without device memory"),
+    }
+}
+
+/// Shared handle to `data`'s ROCm device buffer (keeps the block alive without touching
+/// `Arc<Storage>`'s strong count).
+#[track_caller]
+pub(super) fn buffer_arc(kernel: &str, data: &TensorData) -> Arc<DeviceBuffer> {
+    match data.storage.try_rocm_buffer_arc() {
         Some(b) => b,
         None => panic!("internal error: {kernel} on ROCm storage without device memory"),
     }
@@ -163,8 +179,10 @@ pub(crate) fn write_host<T: Element>(dst: &TensorData, values: &[T]) {
     let (ptr, nbytes) = contiguous_bytes("write_host", dst);
     // SAFETY: `T` has no padding (it is a number or `bool`), so its bytes are initialized.
     let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), nbytes) };
-    let ctx = buffer("write_host", dst).context();
-    expect(exec(device_index(dst), || ctx.copy_from_host(ptr, bytes)));
+    let writes = [BufferAccess::from_tensor("write_host", dst)];
+    expect(run_immediate(device_index(dst), &[], &writes, |ctx| {
+        ctx.copy_from_host(ptr, bytes)
+    }));
 }
 
 /// The raw element bytes of a contiguous ROCm tensor.
@@ -182,8 +200,10 @@ pub(crate) fn read_bytes(src: &TensorData) -> Vec<u8> {
 fn read_into(src: &TensorData, out: &mut [u8]) {
     let (ptr, nbytes) = contiguous_bytes("read_host", src);
     assert_eq!(nbytes, out.len());
-    let ctx = buffer("read_host", src).context();
-    expect(exec(device_index(src), || ctx.copy_to_host(out, ptr)));
+    let reads = [BufferAccess::from_tensor("read_host", src)];
+    expect(run_immediate(device_index(src), &reads, &[], |ctx| {
+        ctx.copy_to_host(out, ptr)
+    }));
 }
 
 /// Every element in row-major order, converted to `T` on the host as the CPU's `read_host`
@@ -216,10 +236,19 @@ pub(crate) fn read_host<T: Element>(src: &TensorData) -> Vec<T> {
 }
 
 /// Copies `src` into `dst` on the same device, broadcasting and converting the dtype as the CPU's
-/// `copy` does, or returns why the device didn't queue the copy (nothing was written then). The
-/// caller holds the device's execution lock or doesn't need it.
+/// `copy` does, or returns why the device didn't queue the copy (nothing was written then).
 #[track_caller]
 pub(crate) fn try_copy(dst: &TensorData, src: &TensorData) -> Result<(), Failure> {
+    try_copy_with_bump(dst, src, &[])
+}
+
+/// Like [`try_copy`], additionally applying `bumps` atomically with recording inside `RocmExec`.
+#[track_caller]
+pub(crate) fn try_copy_with_bump(
+    dst: &TensorData,
+    src: &TensorData,
+    bumps: &[(&Storage, usize)],
+) -> Result<(), Failure> {
     assert_eq!(
         dst.device(),
         src.device(),
@@ -227,27 +256,49 @@ pub(crate) fn try_copy(dst: &TensorData, src: &TensorData) -> Result<(), Failure
     );
     let src = src.expand_to(&dst.layout.shape);
     let Some([d, s]) = descs("copy", [dst, &src])? else {
+        for &(st, count) in bumps {
+            for _ in 0..count {
+                st.bump_version();
+            }
+        }
         return Ok(());
     };
     let index = device_index(dst);
-    let ctx = buffer("copy", dst).context();
     let flat = |x: &ffi::hmr_tensor_desc| x.ndim == 0 || (x.ndim == 1 && x.strides[0] == 1);
-    exec(index, || {
-        if dst.dtype == src.dtype && flat(&d) && flat(&s) {
-            let size = dst.dtype.size_in_bytes();
-            let n = dst.layout.num_elements() * size;
-            // SAFETY: both offsets are inside their buffers (the layouts lie inside them).
-            let (to, from) = unsafe {
-                (
-                    d.data.cast::<u8>().add(d.offset as usize * size),
-                    s.data.cast::<u8>().add(s.offset as usize * size),
-                )
-            };
+    if dst.dtype == src.dtype && flat(&d) && flat(&s) {
+        let size = dst.dtype.size_in_bytes();
+        let n = dst.layout.num_elements() * size;
+        // SAFETY: both offsets are inside their buffers (the layouts lie inside them).
+        let (to, from) = unsafe {
+            (
+                d.data.cast::<u8>().add(d.offset as usize * size),
+                s.data.cast::<u8>().add(s.offset as usize * size),
+            )
+        };
+        let reads = [BufferAccess::from_tensor("copy", &src)];
+        let writes = [BufferAccess::from_tensor("copy", dst)];
+        run_opaque(index, &reads, &writes, bumps, |ctx| {
             ctx.copy_device(to, from, n)
-        } else {
-            ctx.copy(&d, &s)
-        }
-    })
+        })
+    } else {
+        let mut reads = InlineVec::new();
+        reads.push(BufferAccess::from_tensor("copy", &src));
+        let mut writes = InlineVec::new();
+        writes.push(BufferAccess::from_tensor("copy", dst));
+        let mut outputs = InlineVec::new();
+        outputs.push(OutputSlot::from_tensor("copy", dst));
+        record_fusible(
+            index,
+            FusibleOp::CopyCast {
+                dst: CompactDesc::from_ffi(&d),
+                src: CompactDesc::from_ffi(&s),
+            },
+            reads,
+            writes,
+            outputs,
+            bumps,
+        )
+    }
 }
 
 /// `value` converted to `dtype` as the CPU's `fill` converts it, its bytes in the low bytes of
@@ -273,12 +324,41 @@ pub(crate) fn scalar_bits(value: Scalar, dtype: DType) -> u64 {
 /// why the device didn't queue the fill (nothing was written then).
 #[track_caller]
 pub(crate) fn try_fill(dst: &TensorData, value: Scalar) -> Result<(), Failure> {
+    try_fill_with_bump(dst, value, &[])
+}
+
+/// Like [`try_fill`], additionally applying `bumps` atomically with recording inside `RocmExec`.
+#[track_caller]
+pub(crate) fn try_fill_with_bump(
+    dst: &TensorData,
+    value: Scalar,
+    bumps: &[(&Storage, usize)],
+) -> Result<(), Failure> {
     let Some([d]) = descs("fill", [dst])? else {
+        for &(st, count) in bumps {
+            for _ in 0..count {
+                st.bump_version();
+            }
+        }
         return Ok(());
     };
     let bits = scalar_bits(value, dst.dtype);
-    let ctx = buffer("fill", dst).context();
-    exec(device_index(dst), || ctx.fill(&d, bits))
+    let reads = InlineVec::new();
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("fill", dst));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("fill", dst));
+    record_fusible(
+        device_index(dst),
+        FusibleOp::Fill {
+            dst: CompactDesc::from_ffi(&d),
+            bits,
+        },
+        reads,
+        writes,
+        outputs,
+        bumps,
+    )
 }
 
 /// Copies the contiguous CPU tensor `src` into the contiguous ROCm tensor `dst` of the same
@@ -295,7 +375,7 @@ pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Fa
         return Ok(());
     }
     let (ptr, nbytes) = contiguous_bytes("upload", dst);
-    let ctx: &Context = buffer("upload", dst).context();
+    let writes = [BufferAccess::from_tensor("upload", dst)];
     crate::backend::cpu::exec(&[crate::backend::cpu::Access::Read(src)], || {
         // SAFETY: `src` is contiguous with `nbytes` bytes from its offset, read inside its CPU
         // execution lock.
@@ -307,7 +387,9 @@ pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Fa
                 nbytes,
             )
         };
-        exec(device_index(dst), || ctx.copy_from_host(ptr, bytes))
+        run_immediate(device_index(dst), &[], &writes, |ctx| {
+            ctx.copy_from_host(ptr, bytes)
+        })
     })
 }
 
@@ -325,7 +407,7 @@ pub(crate) fn download(dst: &TensorData, src: &TensorData) -> Result<(), super::
         return Ok(());
     }
     let (ptr, nbytes) = contiguous_bytes("download", src);
-    let ctx: &Context = buffer("download", src).context();
+    let reads = [BufferAccess::from_tensor("download", src)];
     crate::backend::cpu::exec(&[crate::backend::cpu::Access::Write(dst)], || {
         // SAFETY: `dst` is contiguous with `nbytes` bytes from its offset, written inside its CPU
         // execution lock (exclusive); nothing else holds a reference to them.
@@ -337,6 +419,8 @@ pub(crate) fn download(dst: &TensorData, src: &TensorData) -> Result<(), super::
                 nbytes,
             )
         };
-        exec(device_index(src), || ctx.copy_to_host(bytes, ptr))
+        run_immediate(device_index(src), &reads, &[], |ctx| {
+            ctx.copy_to_host(bytes, ptr)
+        })
     })
 }

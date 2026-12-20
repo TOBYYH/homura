@@ -2,8 +2,9 @@
 //! device. The caller reserves the Philox blocks of a call as the CPU does; these functions only
 //! compute the samples of the reserved blocks.
 
-use super::context::exec;
 use super::copy::{buffer, descs, device_index};
+use super::ir::BufferAccess;
+use super::queue::{run_immediate, run_opaque};
 use super::{call, expect, ffi};
 use crate::tensor::TensorData;
 use crate::{DType, Device, Tensor};
@@ -18,12 +19,13 @@ fn flat(kernel: &str, out: &TensorData) -> Option<ffi::hmr_tensor_desc> {
     expect(descs(kernel, [out])).map(|[d]| d)
 }
 
-/// Queues `launch` with the context of `out`'s device inside its execution lock, then reports
-/// a failure.
+/// Runs a random-sampling opaque kernel through the coordinator.
 #[track_caller]
 fn run(kernel: &str, out: &TensorData, launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status) {
-    let ctx = buffer(kernel, out).context();
-    expect(exec(device_index(out), || call(launch(ctx.raw()))));
+    let writes = [BufferAccess::from_tensor(kernel, out)];
+    expect(run_opaque(device_index(out), &[], &writes, &[], |ctx| {
+        call(launch(ctx.raw()))
+    }));
 }
 
 /// Fills the contiguous float tensor `out` with uniform samples from `[from, to)` drawn from
@@ -92,11 +94,38 @@ pub(crate) fn int_batch(
             None
         }
     };
-    let ptr = ws.as_ref().map_or(std::ptr::null_mut(), |(data, _)| {
-        buffer("randint", data).ptr()
-    });
-    // SAFETY: the description lies inside device memory of `out`'s device; the workspace, when
-    // given, holds `2 * tiles + 1` words of the same device.
+    if let Some((data, tiles)) = ws {
+        let ptr = buffer("randint", &data).ptr();
+        let writes = [
+            BufferAccess::from_tensor("randint", out),
+            BufferAccess::from_tensor("randint", &data),
+        ];
+        // SAFETY: `2 * tiles` is strictly inside `data`'s I64 elements.
+        let count_ptr = unsafe { ptr.cast::<i64>().add(2 * tiles) };
+        let accepted = expect(run_immediate(device_index(out), &[], &writes, |ctx| {
+            // SAFETY: the description lies inside device memory of `out`'s device; the workspace
+            // holds `2 * tiles + 1` words of the same device.
+            call(unsafe {
+                ffi::hmr_random_int(
+                    ctx.raw(),
+                    &d,
+                    seed,
+                    offset,
+                    blocks,
+                    low,
+                    range,
+                    threshold,
+                    ptr.cast(),
+                )
+            })?;
+            let mut bytes = [0u8; 8];
+            ctx.copy_to_host(&mut bytes, count_ptr.cast())?;
+            Ok(i64::from_ne_bytes(bytes) as u64)
+        }));
+        return Some(accepted);
+    }
+    // SAFETY: the description lies inside device memory of `out`'s device; threshold == 0 needs
+    // no workspace or readback.
     run("randint", out, |ctx| unsafe {
         ffi::hmr_random_int(
             ctx,
@@ -107,12 +136,8 @@ pub(crate) fn int_batch(
             low,
             range,
             threshold,
-            ptr.cast(),
+            std::ptr::null_mut(),
         )
     });
-    let (data, tiles) = ws?;
-    let count = Tensor::from_data(data)
-        .narrow(0, 2 * tiles as i64, 1)
-        .data();
-    Some(super::read_host::<i64>(&count)[0] as u64)
+    None
 }

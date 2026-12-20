@@ -11,20 +11,28 @@ mod elementwise;
 #[allow(clippy::all, unsafe_op_in_unsafe_fn)]
 mod ffi;
 mod index;
+mod ir;
+mod jit;
 mod matmul;
 mod memory;
 mod norm;
 pub(crate) mod optim;
 mod pool;
+mod queue;
 pub(crate) mod random;
 mod reduce;
 
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
-pub(crate) use context::{context, exec};
+#[cfg(test)]
+pub(super) use context::context;
+pub(crate) use context::exec;
 pub(crate) use conv::{conv2d, conv2d_backward_input, conv2d_backward_weight};
-pub(crate) use copy::{download, read_bytes, read_host, try_copy, try_fill, upload, write_host};
+pub(crate) use copy::{
+    download, read_bytes, read_host, try_copy, try_copy_with_bump, try_fill, try_fill_with_bump,
+    upload, write_host,
+};
 pub(crate) use elementwise::{
     addr, binary, binary_constant, binary_scalar, flip, fused, pointwise_layout_supported,
     triangle, unary, where_, where_constant,
@@ -45,6 +53,7 @@ pub(crate) use norm::{
 pub(crate) use pool::{
     adaptive_avg_pool2d, adaptive_avg_pool2d_backward, max_pool2d, unfold_backward,
 };
+pub(crate) use queue::record_with_bump;
 pub(crate) use reduce::{arg_reduce, exclusive_cumprod, reduce, softmax, var};
 
 use crate::device::{DeviceProperties, MemInfo};
@@ -58,6 +67,10 @@ pub(crate) struct Failure {
     /// The `HMR_*` status; distinguishes running out of memory from other failures.
     pub status: ffi::hmr_status,
     pub message: String,
+    /// `true` if this failure originated from a deferred compilation/submission (or permanent
+    /// failed-device state); per D34 / R228 such failures always panic and never convert into
+    /// recoverable `Error::OutOfMemory`.
+    pub deferred: bool,
 }
 
 /// Checks the status of a call into the library.
@@ -70,7 +83,11 @@ fn call(status: ffi::hmr_status) -> Result<(), Failure> {
     let message = unsafe { CStr::from_ptr(ffi::hmr_last_error()) }
         .to_string_lossy()
         .into_owned();
-    Err(Failure { status, message })
+    Err(Failure {
+        status,
+        message,
+        deferred: false,
+    })
 }
 
 /// Panics with the message of a failed call.
@@ -177,7 +194,8 @@ pub(crate) fn mem_get_info(index: u32) -> MemInfo {
 /// Waits for the work queued on `rocm:index`, creating its context if needed.
 #[track_caller]
 pub(crate) fn synchronize(index: u32) {
-    context(index).synchronize();
+    check_index(index);
+    expect(queue::synchronize_device(index));
 }
 
 #[cfg(test)]

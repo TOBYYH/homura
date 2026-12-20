@@ -2,20 +2,26 @@
 //! `adaptive_avg_pool2d`, `adaptive_avg_pool2d_backward` and `unfold_backward`, with the CPU's
 //! bits. (The backward of `max_pool2d`, which checks its indices, is in `index.rs`.)
 
-use super::context::exec;
-use super::copy::{buffer, device_index};
+use super::copy::device_index;
 use super::index::full_desc;
+use super::ir::BufferAccess;
+use super::queue::run_opaque;
 use super::{call, expect, ffi};
 use crate::Scalar;
 use crate::ops::Pool2d;
 use crate::tensor::TensorData;
 
-/// Queues `launch` with the context of `out`'s device inside its execution lock, then reports a
-/// failure.
+/// Runs a pooling opaque kernel through the coordinator.
 #[track_caller]
-fn run(kernel: &str, out: &TensorData, launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status) {
-    let ctx = buffer(kernel, out).context();
-    expect(exec(device_index(out), || call(launch(ctx.raw()))));
+fn run(
+    out: &TensorData,
+    reads: &[BufferAccess],
+    writes: &[BufferAccess],
+    launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
+) {
+    expect(run_opaque(device_index(out), reads, writes, &[], |ctx| {
+        call(launch(ctx.raw()))
+    }));
 }
 
 /// The descriptions of `operands` with all their dimensions.
@@ -54,9 +60,14 @@ pub(crate) fn max_pool2d(out: &TensorData, indices: &TensorData, input: &TensorD
     }
     let [o, i, x] = full("max_pool2d", [out, indices, input]);
     let geometry = geometry_words(g);
+    let reads = [BufferAccess::from_tensor("max_pool2d", input)];
+    let writes = [
+        BufferAccess::from_tensor("max_pool2d", out),
+        BufferAccess::from_tensor("max_pool2d", indices),
+    ];
     // SAFETY: the descriptions lie inside device memory of `out`'s device; `out` and `indices`
     // are new tensors.
-    run("max_pool2d", out, |ctx| unsafe {
+    run(out, &reads, &writes, |ctx| unsafe {
         ffi::hmr_max_pool2d(ctx, &o, &i, &x, geometry.as_ptr())
     });
 }
@@ -68,8 +79,10 @@ pub(crate) fn adaptive_avg_pool2d(out: &TensorData, input: &TensorData) {
         return;
     }
     let [o, x] = full("adaptive_avg_pool2d", [out, input]);
+    let reads = [BufferAccess::from_tensor("adaptive_avg_pool2d", input)];
+    let writes = [BufferAccess::from_tensor("adaptive_avg_pool2d", out)];
     // SAFETY: as in `max_pool2d`.
-    run("adaptive_avg_pool2d", out, |ctx| unsafe {
+    run(out, &reads, &writes, |ctx| unsafe {
         ffi::hmr_adaptive_avg_pool2d(ctx, &o, &x)
     });
 }
@@ -86,8 +99,16 @@ pub(crate) fn adaptive_avg_pool2d_backward(out: &TensorData, grad: &TensorData) 
         return;
     }
     let [o, g] = full("adaptive_avg_pool2d_backward", [out, grad]);
+    let reads = [BufferAccess::from_tensor(
+        "adaptive_avg_pool2d_backward",
+        grad,
+    )];
+    let writes = [BufferAccess::from_tensor(
+        "adaptive_avg_pool2d_backward",
+        out,
+    )];
     // SAFETY: as in `max_pool2d`.
-    run("adaptive_avg_pool2d_backward", out, |ctx| unsafe {
+    run(out, &reads, &writes, |ctx| unsafe {
         ffi::hmr_adaptive_avg_pool2d_backward(ctx, &o, &g)
     });
 }
@@ -120,8 +141,10 @@ pub(crate) fn unfold_backward(
         return;
     }
     let [o, g] = full("unfold_backward", [out, grad]);
+    let reads = [BufferAccess::from_tensor("unfold_backward", grad)];
+    let writes = [BufferAccess::from_tensor("unfold_backward", out)];
     // SAFETY: as in `max_pool2d`.
-    run("unfold_backward", out, |ctx| unsafe {
+    run(out, &reads, &writes, |ctx| unsafe {
         ffi::hmr_unfold_backward(ctx, &o, &g, dim as i32, size as i64, step as i64)
     });
 }

@@ -13,8 +13,9 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
 
-use super::context::exec;
 use super::copy::{buffer, device_index};
+use super::ir::BufferAccess;
+use super::queue::run_opaque;
 use super::{call, expect, ffi, workspace};
 use crate::DType;
 use crate::ops::Conv2dGeometry;
@@ -251,8 +252,27 @@ fn run(kernel: &str, direction: i32, out: &TensorData, ops: &Operands<'_>, g: &C
         Some(w) => (address(kernel, &w.data()), bytes),
         None => (std::ptr::null_mut(), 0),
     };
-    let ctx = buffer(kernel, out).context();
-    expect(exec(device_index(out), || {
+    let mut reads = Vec::with_capacity(3);
+    match direction {
+        ffi::HMR_CONV_FORWARD => {
+            reads.push(BufferAccess::from_tensor(kernel, ops.x));
+            reads.push(BufferAccess::from_tensor(kernel, ops.w));
+            if let Some(b) = ops.bias {
+                reads.push(BufferAccess::from_tensor(kernel, b));
+            }
+        }
+        ffi::HMR_CONV_BACKWARD_DATA => {
+            reads.push(BufferAccess::from_tensor(kernel, ops.y));
+            reads.push(BufferAccess::from_tensor(kernel, ops.w));
+        }
+        ffi::HMR_CONV_BACKWARD_WEIGHT => {
+            reads.push(BufferAccess::from_tensor(kernel, ops.x));
+            reads.push(BufferAccess::from_tensor(kernel, ops.y));
+        }
+        _ => unreachable!("unknown conv direction {direction}"),
+    }
+    let writes = [BufferAccess::from_tensor(kernel, out)];
+    expect(run_opaque(device_index(out), &reads, &writes, &[], |ctx| {
         // SAFETY: the description's addresses are the operands' device memory, alive until the
         // call returns (the work is queued in stream order before any of it is freed); the
         // written operand is a new tensor that overlaps none of the others.

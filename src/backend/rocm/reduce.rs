@@ -7,11 +7,15 @@
 //!
 //! A reduction is described by the kept dimensions (with the source's and the outputs' strides)
 //! and the reduced ones, each merged where they are contiguous with each other. A plan that cuts
-//! the reduced range into chunks needs a workspace for the partial results, allocated here before
-//! the execution lock is taken, like any other allocation of an operation.
+//! the reduced range into chunks needs a workspace for the partial results, allocated here at
+//! record time and owned by the IR node until submission (R215).
 
-use super::context::exec;
-use super::copy::{buffer, descs_with_dims, device_index, merge_dims};
+use std::sync::Arc;
+
+use super::copy::{buffer_arc, descs_with_dims, device_index, merge_dims};
+use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
+use super::memory::DeviceBuffer;
+use super::queue::{record_fusible, run_opaque};
 use super::{call, expect, ffi, workspace};
 use crate::Tensor;
 use crate::backend::cpu::walk_strides;
@@ -115,30 +119,17 @@ fn plan_workspace(r: &Reduction, src: &TensorData, var: bool) -> Option<Tensor> 
     workspace(bytes, src.device())
 }
 
-/// A workspace's pointer and size for the C ABI.
-fn raw(kernel: &str, ws: &Option<Tensor>) -> (*mut std::ffi::c_void, i64) {
+/// Extracts the owned `Arc<DeviceBuffer>` and byte count from an optional workspace tensor.
+fn workspace_buf(kernel: &str, ws: Option<Tensor>) -> (Option<Arc<DeviceBuffer>>, i64) {
     match ws {
         Some(w) => {
             let data = w.data();
-            (
-                buffer(kernel, &data).ptr().cast(),
-                data.layout.num_elements() as i64,
-            )
+            let bytes = data.layout.num_elements() as i64;
+            let buf = buffer_arc(kernel, &data);
+            (Some(buf), bytes)
         }
-        None => (std::ptr::null_mut(), 0),
+        None => (None, 0),
     }
-}
-
-/// Queues `launch` with the context of `data`'s device inside its execution lock, then reports
-/// a failure.
-#[track_caller]
-fn run(
-    kernel: &str,
-    data: &TensorData,
-    launch: impl FnOnce(ffi::hmr_context_t) -> ffi::hmr_status,
-) {
-    let ctx = buffer(kernel, data).context();
-    expect(exec(device_index(data), || call(launch(ctx.raw()))));
 }
 
 /// Reduces the dimensions of `src` selected by `mask` into the contiguous `out`, as
@@ -149,13 +140,29 @@ pub(crate) fn reduce(op: ReduceOp, out: &TensorData, src: &TensorData, mask: &[b
         return;
     };
     let o = output("reduce", &r, out);
-    let ws = plan_workspace(&r, src, false);
-    let (ptr, bytes) = raw("reduce", &ws);
-    // SAFETY: the descriptions lie inside device memory of `out`'s device (ops put the source
-    // there); `out` is a new tensor and the workspace holds `bytes` bytes of the same device.
-    run("reduce", out, |ctx| unsafe {
-        ffi::hmr_reduce(ctx, reduce_code(op), &o, &r.kept, &r.red, ptr, bytes)
-    });
+    let (ws, ws_bytes) = workspace_buf("reduce", plan_workspace(&r, src, false));
+    let mut reads = InlineVec::new();
+    reads.push(BufferAccess::from_tensor("reduce", src));
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("reduce", out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("reduce", out));
+    expect(record_fusible(
+        device_index(out),
+        FusibleOp::Reduce {
+            op,
+            op_code: reduce_code(op),
+            out: CompactDesc::from_ffi(&o),
+            src_kept: CompactDesc::from_ffi(&r.kept),
+            src_red: CompactDesc::from_ffi(&r.red),
+            ws,
+            ws_bytes,
+        },
+        reads,
+        writes,
+        outputs,
+        &[],
+    ));
 }
 
 /// Variance (or standard deviation) over the dimensions selected by `mask`, as `cpu::var`.
@@ -171,21 +178,29 @@ pub(crate) fn var(
         return;
     };
     let o = output("var", &r, out);
-    let ws = plan_workspace(&r, src, true);
-    let (ptr, bytes) = raw("var", &ws);
-    // SAFETY: as in `reduce`.
-    run("var", out, |ctx| unsafe {
-        ffi::hmr_var(
-            ctx,
-            &o,
-            &r.kept,
-            &r.red,
+    let (ws, ws_bytes) = workspace_buf("var", plan_workspace(&r, src, true));
+    let mut reads = InlineVec::new();
+    reads.push(BufferAccess::from_tensor("var", src));
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("var", out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("var", out));
+    expect(record_fusible(
+        device_index(out),
+        FusibleOp::Var {
+            out: CompactDesc::from_ffi(&o),
+            src_kept: CompactDesc::from_ffi(&r.kept),
+            src_red: CompactDesc::from_ffi(&r.red),
             correction,
-            take_sqrt as i32,
-            ptr,
-            bytes,
-        )
-    });
+            take_sqrt,
+            ws,
+            ws_bytes,
+        },
+        reads,
+        writes,
+        outputs,
+        &[],
+    ));
 }
 
 /// Index (and optionally value) of the maximum or minimum along `dim`, as `cpu::arg_reduce`.
@@ -209,14 +224,34 @@ pub(crate) fn arg_reduce(
         return;
     };
     let i = output("arg_reduce", &r, indices);
-    let v = values.map(|v| output("arg_reduce", &r, v));
-    let ws = plan_workspace(&r, src, false);
-    let (ptr, bytes) = raw("arg_reduce", &ws);
-    let vp = v.as_ref().map_or(std::ptr::null(), |v| v as *const _);
-    // SAFETY: as in `reduce`; `values`, when given, is another new tensor.
-    run("arg_reduce", indices, |ctx| unsafe {
-        ffi::hmr_arg_reduce(ctx, vp, &i, &r.kept, &r.red, is_max as i32, ptr, bytes)
-    });
+    let v = values.map(|v| CompactDesc::from_ffi(&output("arg_reduce", &r, v)));
+    let (ws, ws_bytes) = workspace_buf("arg_reduce", plan_workspace(&r, src, false));
+    let mut reads = InlineVec::new();
+    reads.push(BufferAccess::from_tensor("arg_reduce", src));
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("arg_reduce", indices));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("arg_reduce", indices));
+    if let Some(val) = values {
+        writes.push(BufferAccess::from_tensor("arg_reduce", val));
+        outputs.push(OutputSlot::from_tensor("arg_reduce", val));
+    }
+    expect(record_fusible(
+        device_index(indices),
+        FusibleOp::ArgReduce {
+            values: v,
+            indices: CompactDesc::from_ffi(&i),
+            src_kept: CompactDesc::from_ffi(&r.kept),
+            src_red: CompactDesc::from_ffi(&r.red),
+            is_max,
+            ws,
+            ws_bytes,
+        },
+        reads,
+        writes,
+        outputs,
+        &[],
+    ));
 }
 
 /// The descriptions of the lines of `out` and `src` along `dim` (the other dimensions, merged),
@@ -277,15 +312,30 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
     expect(call(unsafe {
         ffi::hmr_softmax_workspace(&s, n as i64, si as i64, &mut bytes)
     }));
-    let ws = workspace(bytes, src.device());
-    let (ptr, bytes) = raw("softmax", &ws);
-    // SAFETY: the descriptions lie inside device memory of `out`'s device; `out` is a new
-    // tensor and the workspace holds `bytes` bytes of the same device.
-    run("softmax", out, |ctx| unsafe {
-        ffi::hmr_softmax(
-            ctx, &o, &s, n as i64, so as i64, si as i64, log as i32, ptr, bytes,
-        )
-    });
+    let (ws, ws_bytes) = workspace_buf("softmax", workspace(bytes, src.device()));
+    let mut reads = InlineVec::new();
+    reads.push(BufferAccess::from_tensor("softmax", src));
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor("softmax", out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor("softmax", out));
+    expect(record_fusible(
+        device_index(out),
+        FusibleOp::Softmax {
+            out_rows: CompactDesc::from_ffi(&o),
+            src_rows: CompactDesc::from_ffi(&s),
+            n: n as i64,
+            out_stride: so as i64,
+            src_stride: si as i64,
+            log,
+            ws,
+            ws_bytes,
+        },
+        reads,
+        writes,
+        outputs,
+        &[],
+    ));
 }
 
 /// The plan of a softmax of `src` along `dim` (`csrc/reduce.hip`): whether it splits its rows,
@@ -312,8 +362,20 @@ pub(crate) fn exclusive_cumprod(out: &TensorData, src: &TensorData, dim: usize, 
     let Some(([o, s], n, so, si)) = lines("exclusive_cumprod", out, src, dim, &out_strides) else {
         return;
     };
-    // SAFETY: as in `softmax`.
-    run("exclusive_cumprod", out, |ctx| unsafe {
-        ffi::hmr_exclusive_cumprod(ctx, &o, &s, n as i64, so as i64, si as i64, reverse as i32)
-    });
+    let reads = [BufferAccess::from_tensor("exclusive_cumprod", src)];
+    let writes = [BufferAccess::from_tensor("exclusive_cumprod", out)];
+    expect(run_opaque(device_index(out), &reads, &writes, &[], |ctx| {
+        // SAFETY: descriptions reference live buffers on this device.
+        call(unsafe {
+            ffi::hmr_exclusive_cumprod(
+                ctx.raw(),
+                &o,
+                &s,
+                n as i64,
+                so as i64,
+                si as i64,
+                reverse as i32,
+            )
+        })
+    }));
 }

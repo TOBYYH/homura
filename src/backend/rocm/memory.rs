@@ -2,6 +2,7 @@
 //! and the buffers it hands out.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::context::{Context, exec, try_context};
@@ -54,11 +55,23 @@ fn allocators() -> &'static [CachingAllocator<Hip>] {
     })
 }
 
+/// Unique identity of a `DeviceBuffer` allocation, monotonic across the process so recycled
+/// caching-allocator addresses can never alias in dependency tracking.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub(crate) struct BufferId(u64);
+
+fn next_buffer_id() -> BufferId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    BufferId(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// The ROCm memory of a storage: a block of its device's caching allocator, filled as asked
 /// when allocated and returned to the cache when dropped. The device pointer is only kept as a raw
 /// pointer: no Rust reference to device memory is ever formed.
 #[derive(Debug)]
 pub(crate) struct DeviceBuffer {
+    /// Monotonic identity of this buffer allocation.
+    id: BufferId,
     /// The context whose stream uses the memory; it outlives the buffer.
     ctx: Arc<Context>,
     index: u32,
@@ -76,6 +89,10 @@ unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
+    pub(crate) fn id(&self) -> BufferId {
+        self.id
+    }
+
     pub fn nbytes(&self) -> usize {
         self.nbytes
     }
@@ -91,6 +108,7 @@ impl DeviceBuffer {
     }
 
     /// The context of the buffer's device, whose stream all work on the buffer is queued on.
+    #[cfg(test)]
     pub fn context(&self) -> &Context {
         &self.ctx
     }
@@ -118,7 +136,7 @@ pub(crate) fn allocate(
     index: u32,
     nbytes: usize,
     fill: Option<u8>,
-) -> Result<DeviceBuffer, AllocError> {
+) -> Result<Arc<DeviceBuffer>, AllocError> {
     let out_of_memory = AllocError::OutOfMemory {
         device: Device::Rocm(index),
         requested: nbytes,
@@ -128,38 +146,51 @@ pub(crate) fn allocate(
         Err(f) if f.status == ffi::HMR_OUT_OF_MEMORY => return Err(out_of_memory),
         Err(f) => panic!("{}", f.message),
     };
+    ctx.check_failed();
+    let id = next_buffer_id();
     if nbytes == 0 {
-        return Ok(DeviceBuffer {
+        return Ok(Arc::new(DeviceBuffer {
+            id,
             ctx,
             index,
             ptr: std::ptr::null_mut(),
             nbytes,
             size: 0,
-        });
+        }));
     }
     let block = match allocators()[index as usize].allocate(nbytes) {
         Ok(block) => block,
         Err(PoolError::OutOfMemory) => return Err(out_of_memory),
         Err(PoolError::Failed(m)) => panic!("{m}"),
     };
-    let buffer = DeviceBuffer {
+    let buffer = Arc::new(DeviceBuffer {
+        id,
         ctx,
         index,
         ptr: block.addr as *mut u8,
         nbytes,
         size: block.size,
-    };
+    });
     let Some(value) = fill else {
         return Ok(buffer);
     };
     // The fill is queued before any work that uses the buffer, and after any that used the
-    // block before.
+    // block before (its previous `Arc<DeviceBuffer>` only dropped after all stream submissions
+    // referencing it finished, so no pending IR node can reference this physical block).
     let filled = exec(index, || {
+        if let Some(msg) = buffer.ctx.failed_message() {
+            return Err(super::Failure {
+                status: ffi::HMR_HIP_ERROR,
+                message: msg.to_string(),
+                deferred: true,
+            });
+        }
         #[cfg(test)]
         if take_injected_memset_failure() {
             return Err(super::Failure {
                 status: ffi::HMR_OUT_OF_MEMORY,
                 message: "hipMemsetAsync: out of memory (injected for testing)".into(),
+                deferred: false,
             });
         }
         buffer.ctx.memset(buffer.ptr, value, nbytes)

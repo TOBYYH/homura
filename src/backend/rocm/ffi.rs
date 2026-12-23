@@ -67,6 +67,9 @@ pub const HMR_REDUCE_MAX: i32 = 3;
 pub const HMR_REDUCE_MIN: i32 = 4;
 pub const HMR_REDUCE_ALL: i32 = 5;
 pub const HMR_REDUCE_ANY: i32 = 6;
+pub const HMR_NLL_NONE: i32 = 0;
+pub const HMR_NLL_SUM: i32 = 1;
+pub const HMR_NLL_MEAN: i32 = 2;
 pub const HMR_GEMM_GENERIC: i32 = 0;
 pub const HMR_GEMM_S08A_S7A5_UNAL: i32 = 1;
 pub const HMR_GEMM_S07G_BK16: i32 = 2;
@@ -542,6 +545,32 @@ unsafe extern "C" {
         out_stride: i64,
         src_stride: i64,
         reverse: i32,
+    ) -> hmr_status;
+    pub fn hmr_nll_loss_workspace(n: i64, bytes: *mut i64) -> hmr_status;
+    pub fn hmr_nll_loss(
+        ctx: hmr_context_t,
+        out: *const hmr_tensor_desc,
+        total: *mut ::core::ffi::c_void,
+        input: *const hmr_tensor_desc,
+        classes: i64,
+        class_stride: i64,
+        target: *const hmr_tensor_desc,
+        weight: *const hmr_tensor_desc,
+        ignore_index: i64,
+        reduction: i32,
+        workspace: *mut ::core::ffi::c_void,
+        workspace_bytes: i64,
+    ) -> hmr_status;
+    pub fn hmr_nll_loss_backward(
+        ctx: hmr_context_t,
+        out: *const hmr_tensor_desc,
+        classes: i64,
+        inner: i64,
+        grad: *const hmr_tensor_desc,
+        total: *const ::core::ffi::c_void,
+        target: *const hmr_tensor_desc,
+        weight: *const hmr_tensor_desc,
+        ignore_index: i64,
     ) -> hmr_status;
     pub fn hmr_index_check(
         ctx: hmr_context_t,

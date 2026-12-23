@@ -14,6 +14,7 @@ mod fusion;
 mod index;
 mod ir;
 mod jit;
+mod loss;
 mod matmul;
 mod memory;
 mod norm;
@@ -42,6 +43,7 @@ pub(crate) use index::{
     gather, index_add, index_overwrite, index_positions, index_select, mask_coordinates,
     max_pool2d_backward, out_of_range, scatter_add,
 };
+pub(crate) use loss::{nll_loss, nll_loss_backward};
 pub(crate) use matmul::gemm;
 pub(crate) use memory::{
     DeviceBuffer, allocate, empty_cache, memory_stats, out_of_memory_message,

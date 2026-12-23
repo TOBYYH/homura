@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::fusion::PwInfo;
 use super::ir::{BufferAccess, CompactDesc, ConcatPart, FusibleOp, InlineVec, OutputSlot};
-use super::memory::DeviceBuffer;
+use super::memory::{DeviceBuffer, ValueRange};
 use super::queue::{record_fusible, run_immediate, run_opaque};
 use super::{Failure, expect, ffi};
 use crate::backend::cpu::dispatch_all;
@@ -176,6 +176,21 @@ fn contiguous_bytes(kernel: &str, data: &TensorData) -> (*mut u8, usize) {
     (ptr, data.layout.num_elements() * size)
 }
 
+/// What `data`'s buffer holds once the contiguous `data` has the values of `bytes`: their range if
+/// `data` is the whole buffer, else unknown.
+fn uploaded_values(data: &TensorData, bytes: &[u8]) -> ValueRange {
+    if covers_buffer(data) {
+        ValueRange::of_bytes(bytes, data.dtype)
+    } else {
+        ValueRange::UNKNOWN
+    }
+}
+
+/// Whether the elements of `data`, which are distinct, are its whole buffer.
+fn covers_buffer(data: &TensorData) -> bool {
+    data.layout.num_elements() * data.dtype.size_in_bytes() == data.storage.nbytes()
+}
+
 /// Writes host values into a contiguous ROCm tensor in stream order.
 ///
 /// The failures of this and the other functions here are reported outside the closures of
@@ -190,8 +205,11 @@ pub(crate) fn write_host<T: Element>(dst: &TensorData, values: &[T]) {
     // SAFETY: `T` has no padding (it is a number or `bool`), so its bytes are initialized.
     let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), nbytes) };
     let writes = [BufferAccess::from_tensor("write_host", dst)];
+    let values = uploaded_values(dst, bytes);
     expect(run_immediate(device_index(dst), &[], &writes, |ctx| {
-        ctx.copy_from_host(ptr, bytes)
+        ctx.copy_from_host(ptr, bytes)?;
+        writes[0].buf.set_values(values);
+        Ok(())
     }));
 }
 
@@ -310,8 +328,13 @@ fn record_copy(
         };
         let reads = [BufferAccess::from_tensor("copy", &src)];
         let writes = [BufferAccess::from_tensor("copy", dst)];
+        let whole = covers_buffer(dst);
         run_opaque(index, &reads, &writes, bumps, |ctx| {
-            ctx.copy_device(to, from, n)
+            ctx.copy_device(to, from, n)?;
+            if whole {
+                writes[0].buf.set_values(reads[0].buf.values());
+            }
+            Ok(())
         })
     } else {
         let mut reads = InlineVec::new();
@@ -325,6 +348,7 @@ fn record_copy(
             FusibleOp::CopyCast {
                 dst: CompactDesc::from_ffi(&d),
                 src: CompactDesc::from_ffi(&s),
+                whole: covers_buffer(dst),
             },
             reads,
             writes,
@@ -506,8 +530,11 @@ pub(crate) fn upload(dst: &TensorData, src: &TensorData) -> Result<(), super::Fa
                 nbytes,
             )
         };
+        let values = uploaded_values(dst, bytes);
         run_immediate(device_index(dst), &[], &writes, |ctx| {
-            ctx.copy_from_host(ptr, bytes)
+            ctx.copy_from_host(ptr, bytes)?;
+            writes[0].buf.set_values(values);
+            Ok(())
         })
     })
 }

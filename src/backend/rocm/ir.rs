@@ -13,7 +13,7 @@ use super::context::Context;
 use super::copy::{MAX_DIMS, buffer_arc};
 use super::ffi;
 use super::fusion::{Domain, Plan, PwInfo, PwLayout, RedShape};
-use super::memory::{BufferId, DeviceBuffer};
+use super::memory::{BufferId, DeviceBuffer, ValueRange};
 use crate::backend::Fused;
 use crate::ops::{BinaryOp, ReduceOp, UnaryOp};
 use crate::storage::Storage;
@@ -343,6 +343,8 @@ pub(crate) enum FusibleOp {
     CopyCast {
         dst: CompactDesc,
         src: CompactDesc,
+        /// Whether `dst` is its whole buffer, which then holds the values of `src` only.
+        whole: bool,
     },
     /// `concat` of up to four parts (§21.5); alone, one copy per part as before. Boxed: the
     /// parts are five times the size of any other variant, and every node is moved several
@@ -441,6 +443,24 @@ pub(crate) struct IrNode {
 }
 
 impl IrNode {
+    /// Updates what the host knows of the values in the buffers the node writes (`ValueRange`),
+    /// when it is recorded: a copy passes on the range of its source, other nodes leave values
+    /// unknown.
+    pub(crate) fn update_values(&self) {
+        let known = match &self.payload {
+            NodePayload::Fusible(FusibleOp::CopyCast {
+                dst, whole: true, ..
+            }) => {
+                let src = self.reads.iter().next().expect("a copy's source");
+                src.buf.values().converted(dst.dtype)
+            }
+            _ => ValueRange::UNKNOWN,
+        };
+        for w in self.writes.iter() {
+            w.buf.set_values(known);
+        }
+    }
+
     #[allow(dead_code)] // Exercised by `TestJit` in tests and wired to fusion codegen in step 3.
     pub(crate) fn needs_compile(&self) -> bool {
         match &self.payload {
@@ -730,7 +750,7 @@ pub(super) fn submit_fusible(ctx: &Context, op: &FusibleOp) -> Result<(), super:
             // SAFETY: see above.
             unsafe { ffi::hmr_fill(raw, &d, *bits) }
         }
-        FusibleOp::CopyCast { dst, src } => {
+        FusibleOp::CopyCast { dst, src, .. } => {
             let d = dst.to_ffi();
             let s = src.to_ffi();
             // SAFETY: see above.

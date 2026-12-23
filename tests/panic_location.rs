@@ -594,8 +594,6 @@ fn rocm_index_failures() {
         let i = homura::tensor([2i64, 0]).to(gpu);
         let gi = homura::tensor([[1i64, 0], [3, 3]]).to(gpu);
         let src = homura::ones_with([2, 4], gpu);
-        let t = homura::tensor([1i64, 0]).to(gpu);
-        let logp = homura::zeros_with([2, 3], gpu);
         gpu.synchronize();
         let (oom, want) = if case.ends_with("_oom") {
             (true, "out of memory")
@@ -629,11 +627,6 @@ fn rocm_index_failures() {
                 at_deferred!(failing(&x, oom).index_put_accumulate((&i,), &src), want);
                 at_deferred!(x.to_vec::<f32>(), want);
             }
-            "nll_loss_snapshot_clone" => {
-                let m = F::Reduction::Mean;
-                at_deferred!(F::nll_loss(&logp, failing(&t, oom), None, -100, m), want);
-                at_deferred!(t.to_vec::<i64>(), want);
-            }
             other => panic!("unknown case {other}"),
         }
         return;
@@ -647,6 +640,8 @@ fn rocm_index_failures() {
     let mask = homura::ones_with([3, 4], (DType::Bool, gpu));
     let w = homura::ones_with([5, 3], gpu);
     let logp = homura::zeros_with([2, 3], gpu);
+    let t = homura::tensor([1i64, 0]).to(gpu);
+    let mean = F::Reduction::Mean;
     // Flush deferred setup fills (`ones_with`) so `failing(...)` hits the immediate D26 check.
     gpu.synchronize();
     for oom in [false, true] {
@@ -660,6 +655,7 @@ fn rocm_index_failures() {
         at!(failing(&x, oom).index_put((&ci,), &src));
         at!(failing(&x, oom).index_put_accumulate((&ci,), &src));
         at!(F::embedding(failing(&i, oom), &w, None));
+        at!(F::nll_loss(&logp, failing(&t, oom), None, -100, mean));
     }
     // Positions out of range, found on the GPU (immediate D26 check).
     let bad = homura::tensor([5i64]).to(gpu);
@@ -712,7 +708,6 @@ fn rocm_index_failures() {
         "scatter_add_clone",
         "index_put_clone",
         "index_put_accumulate_clone",
-        "nll_loss_snapshot_clone",
     ] {
         run_deferred_case("rocm_index_failures", case);
     }

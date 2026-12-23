@@ -1,4 +1,4 @@
-use crate::autograd::formulas::loss::{self as formulas, NllLoss};
+use crate::autograd::formulas::loss::{self as formulas, NllLoss, NllSaved};
 use crate::shape::broadcast_shapes;
 use crate::{DType, Device, Shape, Tensor, is_grad_enabled, no_grad, promote_types, where_};
 
@@ -196,6 +196,21 @@ pub fn nll_loss(
     {
         panic!("expected scalar type {dtype} but found {}", w.dtype());
     }
+    let args = NllLoss {
+        reduction,
+        class_dim,
+        spatial,
+        ignore_index,
+    };
+    if args.has_kernel(input) {
+        let (out, total_weight) = nll_loss_kernel(input, target, weight, &args);
+        let saved = NllSaved {
+            total_weight,
+            positions: None,
+        };
+        formulas::nll_loss(input, target, weight, saved, args, &out);
+        return out;
+    }
     let (out, total_weight, index, valid) = {
         let _guard = no_grad();
         // Check a private snapshot so a concurrent write to the caller's target can't
@@ -262,21 +277,58 @@ pub fn nll_loss(
         };
         (out, total_weight, index, valid)
     };
-    let args = NllLoss {
-        reduction,
-        class_dim,
-        spatial,
+    let saved = NllSaved {
+        total_weight: Some(total_weight),
+        positions: Some((index, valid)),
     };
-    formulas::nll_loss(
-        input,
-        target,
-        weight,
-        (&index, &valid),
-        &total_weight,
-        args,
-        &out,
-    );
+    formulas::nll_loss(input, target, weight, saved, args, &out);
     out
+}
+
+/// The loss of checked arguments in one or two kernels of its own, with the total weight if it is the mean.
+#[track_caller]
+fn nll_loss_kernel(
+    input: &Tensor,
+    target: &Tensor,
+    weight: Option<&Tensor>,
+    args: &NllLoss,
+) -> (Tensor, Option<Tensor>) {
+    let _guard = no_grad();
+    let (dtype, device) = (input.dtype(), input.device());
+    // A single sample has a 0-D loss also without reduction.
+    let shape = if args.reduction == Reduction::None && input.num_dims() > 1 {
+        target.shape()
+    } else {
+        Shape::new(&[])
+    };
+    let out = Tensor::uninit_on(shape, dtype, device);
+    // In the computation type: the number of targets can be beyond the range of a half.
+    let mut total = None;
+    if args.reduction == Reduction::Mean {
+        let dtype = if dtype == DType::F64 {
+            dtype
+        } else {
+            DType::F32
+        };
+        total = Some(Tensor::uninit_on(Shape::new(&[]), dtype, device));
+    }
+    // `nll_loss2d` takes a weight of any shape with one element per class.
+    let mut weights = None;
+    if let Some(w) = weight {
+        weights = Some(w.reshape([-1]).data());
+    }
+    let bad = crate::backend::nll_loss(
+        &out.data(),
+        total.as_ref().map(Tensor::data).as_ref(),
+        &input.data(),
+        &target.data(),
+        weights.as_ref(),
+        args,
+    );
+    if let Some(t) = bad {
+        panic!("Target {t} is out of bounds.");
+    }
+    (out, total)
 }
 
 /// The options of [`cross_entropy`], with PyTorch's defaults.

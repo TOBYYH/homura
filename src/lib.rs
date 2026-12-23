@@ -42,8 +42,10 @@
 //! per device and runs asynchronously: reading values back ([`Tensor::to_vec`],
 //! [`Tensor::item`], moving to the CPU) and [`Device::synchronize`] wait for it, and so do the
 //! operations that check positions on the device (indexing, `embedding`, `nll_loss`), which
-//! read a few bytes back to report errors like the CPU. The README describes the build: ROCm
-//! 10.2 or later and a gfx1201 GPU.
+//! read a few bytes back to report errors like the CPU. They don't wait for integers that came
+//! from the host, in uploads of up to 4 MiB, whose range homura remembers: the uploaded tensor, its
+//! views, copies and conversions to other integer dtypes, until something else writes to them. The
+//! README describes the build: ROCm 10.2 or later and a gfx1201 GPU.
 //!
 //! ## Differences from PyTorch on GPUs
 //!
@@ -64,6 +66,11 @@
 //!   `F32` in `F32` and `F64` in `F64`; the CPU accumulates every float dtype in `F64`. Where
 //!   intermediate sums leave the `F32` range, a GPU can give an infinity or NaN for a result
 //!   that the CPU computes as finite.
+//! - `nll_loss` and its gradient have kernels of their own, which compute `F16` and `BF16` in
+//!   `F32` and round the loss and the gradient once. The number of targets (or their total
+//!   weight) that divides the mean stays in `F32` too; on the CPU it is infinite in `F16` beyond
+//!   65504. The gradient with `create_graph`, and label smoothing and probability targets in
+//!   `cross_entropy`, still use the general operations.
 //! - Transcendental functions (`exp`, `log`, `sin`, `tanh`, `erf` and the operations built
 //!   from them, such as `gelu`, `silu` and the normal distribution) use the device's math
 //!   library and may differ from the CPU's in the last place.

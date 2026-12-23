@@ -6045,3 +6045,296 @@ fn staging_ring_wrap_preserves_64_small_uploads() {
         assert_eq!(t.to_vec::<f32>(), vec![k as f32 + 0.25; 64]);
     }
 }
+
+#[test]
+fn value_ranges_bound_negative_and_other_values_apart() {
+    use super::memory::ValueRange;
+    fn range<T: native::Bytes>(v: &[T]) -> ValueRange {
+        ValueRange::of_bytes(&T::bytes(v), T::DTYPE)
+    }
+    mod native {
+        use crate::DType;
+        pub trait Bytes: Sized {
+            const DTYPE: DType;
+            fn bytes(v: &[Self]) -> Vec<u8>;
+        }
+        macro_rules! bytes {
+            ($($t:ty: $d:ident),*) => {$(
+                impl Bytes for $t {
+                    const DTYPE: DType = DType::$d;
+                    fn bytes(v: &[Self]) -> Vec<u8> {
+                        v.iter().flat_map(|x| x.to_ne_bytes()).collect()
+                    }
+                }
+            )*};
+        }
+        bytes!(u8: U8, i8: I8, i16: I16, i32: I32, i64: I64, f32: F32);
+    }
+    let r = range(&[3i64, 0, 9]);
+    assert!(r.within(0, 10, None) && !r.within(0, 9, None) && !r.within(1, 10, None));
+    // Negative values: allowed by the bounds, or all equal to the exempt one.
+    let r = range(&[3i64, -100, 9, -100]);
+    assert!(r.within(0, 10, Some(-100)) && r.within(-100, 10, None));
+    assert!(!r.within(0, 10, None) && !r.within(0, 10, Some(-1)) && !r.within(-99, 10, None));
+    let r = range(&[3i64, -100, 9, -7]);
+    assert!(!r.within(0, 10, Some(-100)) && !r.within(0, 10, Some(-7)));
+    assert!(r.within(-100, 10, None));
+    // One value on a side is that side's range; several aren't, whatever is exempt.
+    assert!(range(&[255i64, 255]).within(0, 10, Some(255)));
+    assert!(!range(&[255i64, 3]).within(0, 10, Some(255)));
+    assert!(range(&[-5i64, 255, 255]).within(-5, 10, Some(255)));
+    assert!(range(&[-100i64]).within(0, 10, Some(-100)));
+    // The ends of each dtype.
+    assert!(
+        range(&[u8::MAX, 0]).within(0, 256, None) && !range(&[u8::MAX, 0]).within(0, 255, None)
+    );
+    let r = range(&[i8::MIN, i8::MAX]);
+    assert!(r.within(-128, 128, None) && !r.within(-127, 128, None) && !r.within(-128, 127, None));
+    let r = range(&[i16::MIN, i16::MAX]);
+    assert!(r.within(-32768, 32768, None) && !r.within(-32767, 32768, None));
+    let r = range(&[i32::MIN, i32::MAX]);
+    assert!(r.within(-(1 << 31), 1 << 31, None) && !r.within(-(1 << 31), (1 << 31) - 1, None));
+    let r = range(&[i32::MIN as i64, i32::MAX as i64]);
+    assert!(r.within(-(1 << 31), 1 << 31, None) && !r.within(-(1 << 31) + 1, 1 << 31, None));
+    // An I64 beyond an I32, wherever it is, leaves the range unknown.
+    for beyond in [1 << 31, -(1 << 31) - 1, 1 << 32, i64::MIN, i64::MAX] {
+        for at in [0, 1500, 2999] {
+            let mut v = vec![7i64; 3000];
+            v[at] = beyond;
+            assert_eq!(range(&v), ValueRange::UNKNOWN, "{beyond} at {at}");
+        }
+    }
+    assert!(range::<i64>(&[]).within(0, 0, None));
+    // The ranges of all elements, whichever of the scan's chunks have which signs.
+    fn scattered<T: native::Bytes + Copy>(v: impl Fn(i64) -> T) {
+        for signs in 0..27 {
+            // Three chunks and a part of one, each with negative, other or both kinds of values.
+            let n = 3 * 8192 / size_of::<T>() + 5;
+            let of = |i: usize| {
+                let kind = signs / [1, 3, 9][(i * 3 / n).min(2)] % 3;
+                let negative = kind == 0 || (kind == 2 && i % 7 == 3);
+                let x = (i * 37 % 101) as i64;
+                if negative { -x - 2 } else { x + 3 }
+            };
+            let values: Vec<i64> = (0..n).map(of).collect();
+            let r = range(&values.iter().map(|&x| v(x)).collect::<Vec<T>>());
+            let extremes = |negative: bool| {
+                let side = values.iter().filter(|&&x| (x < 0) == negative);
+                (side.clone().min().copied(), side.max().copied())
+            };
+            for (negative, (min, max)) in [(true, extremes(true)), (false, extremes(false))] {
+                let (Some(min), Some(max)) = (min, max) else {
+                    continue;
+                };
+                // Only this side decides: the other one is allowed whole.
+                let (low, high) = if negative {
+                    (min, 1000)
+                } else {
+                    (-1000, max + 1)
+                };
+                assert!(r.within(low, high, None), "{signs}: {r:?}");
+                let tight = if negative {
+                    (min + 1, 1000)
+                } else {
+                    (-1000, max)
+                };
+                assert!(!r.within(tight.0, tight.1, None), "{signs}: {r:?}");
+                // The inner ends: the largest negative and the smallest other value.
+                let inner = if negative { max } else { min };
+                let expected = format!(
+                    "{}: ({min}, {max})",
+                    if negative { "negative" } else { "other" }
+                );
+                assert!(
+                    format!("{r:?}").contains(&expected),
+                    "{signs}, {inner}: {r:?}"
+                );
+            }
+        }
+    }
+    scattered(|x| x as i8);
+    scattered(|x| x as i16);
+    scattered(|x| x as i32);
+    scattered(|x| x);
+    // Uploads up to a size are looked at.
+    let most = ValueRange::MAX_SCANNED / 8;
+    assert!(range(&vec![5i64; most]).within(0, 6, None));
+    assert_eq!(range(&vec![5i64; most + 1]), ValueRange::UNKNOWN);
+    // Floats and unknown values prove nothing.
+    assert_eq!(range(&[1.0f32]), ValueRange::UNKNOWN);
+    assert!(!ValueRange::UNKNOWN.within(0, i64::MAX, None));
+    assert!(!ValueRange::UNKNOWN.within(i64::MIN, 0, None));
+    // Conversions: kept if the dtype holds every value.
+    let r = range(&[-100i64, 200]);
+    assert_eq!(r.converted(ffi::HMR_I64), r);
+    assert_eq!(r.converted(ffi::HMR_I32), r);
+    assert_eq!(r.converted(ffi::HMR_I16), r);
+    for d in [ffi::HMR_I8, ffi::HMR_U8, ffi::HMR_BOOL, ffi::HMR_F32] {
+        assert_eq!(r.converted(d), ValueRange::UNKNOWN, "to {d}");
+    }
+    let r = range(&[0i64, 255]);
+    assert_eq!(r.converted(ffi::HMR_U8), r);
+    assert_eq!(
+        range(&[0i64, 256]).converted(ffi::HMR_U8),
+        ValueRange::UNKNOWN
+    );
+    assert_eq!(
+        range(&[-129i32]).converted(ffi::HMR_I8),
+        ValueRange::UNKNOWN
+    );
+}
+
+/// How often `f` waits for the status of a check, and its result.
+fn read_backs<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    use super::index::CHECKS_READ_BACK;
+    let before = CHECKS_READ_BACK.get();
+    let r = f();
+    (CHECKS_READ_BACK.get() - before, r)
+}
+
+/// An index that the host uploaded is checked against its recorded range; every other write of its
+/// buffer makes the next check read the values on the device again.
+#[test]
+fn checks_of_uploaded_indices_dont_wait_for_the_device() {
+    use crate::nn::functional::{self as F, Reduction};
+    use crate::{DType, Device, Tensor};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let cpu = |v: &[i64]| Tensor::from_slice(v, [v.len()]);
+    let table = crate::arange_with(12, (DType::F32, gpu)).reshape([4, 3]);
+    // The reads of `t` as the classes of an input of three.
+    let loss = |t: &Tensor| {
+        let n = t.num_elements();
+        let x = crate::zeros_with([n, 3], (DType::F32, gpu));
+        read_backs(|| F::nll_loss(&x, t, None, -100, Reduction::Mean)).0
+    };
+    // Uploaded, converted and copied.
+    let t = cpu(&[2, 0, -100, 1]).to(gpu);
+    assert_eq!(loss(&t), 0);
+    assert_eq!(loss(&crate::tensor_with([2i64, 0, 1], gpu)), 0);
+    assert_eq!(loss(&t.deep_clone()), 0);
+    assert_eq!(loss(&t.to(DType::I32).to(DType::I64)), 0);
+    assert_eq!(loss(&t.narrow(0, 1, 2)), 0);
+    assert_eq!(loss(&t.narrow(0, 1, 2).deep_clone()), 0);
+    assert_eq!(
+        loss(&t.reshape([2, 2]).transpose(0, 1).contiguous().reshape([-1])),
+        0
+    );
+    assert_eq!(loss(&cpu(&[2, 0]).to(DType::U8).to(gpu)), 0);
+    assert_eq!(loss(&cpu(&[2, 0]).to(DType::U8).to(gpu).to(DType::I64)), 0);
+    // The other checks: those of an embedding, a selection, a gather and advanced indices.
+    let i = cpu(&[3, 0, 1]).to(gpu);
+    assert_eq!(read_backs(|| F::embedding(&i, &table, None)).0, 0);
+    assert_eq!(read_backs(|| table.index_select(0, &i)).0, 0);
+    assert_eq!(read_backs(|| table.index((&i,))).0, 0);
+    assert_eq!(read_backs(|| table.index((&cpu(&[-4, 3]).to(gpu),))).0, 0);
+    assert_eq!(
+        read_backs(|| table.index_add(0, &i, &table.narrow(0, 0, 3))).0,
+        0
+    );
+    let (n, _) = read_backs(|| table.gather(0, &cpu(&[3, 1, 2]).to(gpu).reshape([1, 3])));
+    assert_eq!(n, 0);
+    // Values the host doesn't know, or that may be out of range.
+    assert_eq!(loss(&t.add(0i64)), 1);
+    assert_eq!(loss(&cpu(&[2, -1]).to(gpu).abs()), 1);
+    let wide = cpu(&[0, 7, 1]).to(gpu);
+    assert_eq!(loss(&wide.narrow(0, 0, 1)), 1);
+    let narrowed = cpu(&[1 << 32, (1 << 32) + 1]).to(gpu).to(DType::I32);
+    assert_eq!(loss(&narrowed.to(DType::I64)), 1);
+    // Out of range: found on the device, with the CPU's message.
+    let message = panic_message(|| {
+        loss(&cpu(&[0, -7, 5]).to(gpu));
+    });
+    assert_eq!(message, "Target -7 is out of bounds.");
+    let message = panic_message(|| drop(F::embedding(&cpu(&[0, 4]).to(gpu), &table, None)));
+    assert_eq!(message, "index out of range in self");
+
+    // Writes after the upload. Each leaves values in range, and the record must be gone.
+    type Write<'a> = (&'a str, &'a dyn Fn(&Tensor));
+    let writes: [Write; 10] = [
+        ("add_", &|t| {
+            t.add_(0i64);
+        }),
+        ("fill_", &|t| {
+            t.fill_(1i64);
+        }),
+        ("fill_ of a view", &|t| {
+            t.narrow(0, 1, 1).fill_(1i64);
+        }),
+        ("copy_ of unknown values", &|t| {
+            t.copy_(&t.add(0i64));
+        }),
+        ("copy_ into a view", &|t| {
+            t.narrow(0, 0, 2).copy_(&cpu(&[1, 1]).to(gpu));
+        }),
+        ("a converting copy_ into a view", &|t| {
+            t.narrow(0, 0, 2)
+                .copy_(&cpu(&[1, 1]).to(gpu).to(DType::I32));
+        }),
+        ("masked_fill_", &|t| {
+            t.masked_fill_(&t.equal(1i64), 2i64);
+        }),
+        ("index_add_", &|t| {
+            t.index_add_(0, &cpu(&[1]).to(gpu), &cpu(&[0]).to(gpu));
+        }),
+        ("a view of a view", &|t| {
+            t.reshape([2, 2]).select(0, 1).fill_(0i64);
+        }),
+        ("another thread's write", &|t| {
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    t.fill_(1i64);
+                });
+            })
+        }),
+    ];
+    for (what, write) in writes {
+        let t = cpu(&[2, 0, 0, 1]).to(gpu);
+        assert_eq!(loss(&t), 0, "before {what}");
+        write(&t);
+        assert_eq!(loss(&t), 1, "after {what}");
+        // The record follows the values: an earlier copy keeps its own, a new upload brings one.
+        t.copy_(&cpu(&[0, 1, 2, 0]).to(gpu));
+        assert_eq!(loss(&t), 0, "after {what} and a copy of an upload");
+    }
+    // A write that puts a value out of range is seen, whichever way the values came.
+    let t = cpu(&[2, 0, 1]).to(gpu);
+    let copy = t.deep_clone();
+    t.narrow(0, 1, 1).fill_(9i64);
+    assert_eq!(
+        panic_message(|| {
+            loss(&t);
+        }),
+        "Target 9 is out of bounds."
+    );
+    assert_eq!(loss(&copy), 0);
+    t.copy_(&cpu(&[0, 1, 3]).to(gpu));
+    assert_eq!(
+        panic_message(|| {
+            loss(&t);
+        }),
+        "Target 3 is out of bounds."
+    );
+}
+
+/// A training step whose targets were uploaded never waits for the device.
+#[test]
+fn a_classifier_step_doesnt_wait_for_the_device() {
+    use crate::nn::functional as F;
+    use crate::{DType, Device};
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let x = crate::ones_with([8, 5], (DType::F32, gpu));
+    let w = crate::ones_with([5, 4], (DType::F32, gpu));
+    w.requires_grad_(true);
+    let t = crate::tensor([0i64, 3, 2, 1, 1, -100, 0, 2]).to(gpu);
+    let (n, _) = read_backs(|| {
+        F::cross_entropy(&x.matmul(&w), &t, Default::default()).backward();
+    });
+    assert_eq!(n, 0);
+    // Uniform predictions: the gradient of a class is (its share of 1/4) minus its frequency.
+    let g = w.grad().unwrap().narrow(0, 0, 1).to_vec::<f32>();
+    for (g, count) in g.iter().zip([2.0f32, 2.0, 2.0, 1.0]) {
+        assert!((g - (0.25 - count / 7.0)).abs() < 1e-6, "{g}");
+    }
+}

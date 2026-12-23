@@ -8,15 +8,20 @@
 //! a small status buffer, which is read back once (a synchronization). The check, the read-back
 //! and the kernels that use the positions run in one critical section of the device's execution
 //! lock, so they see the same index data. The messages are the CPU's, reported at the caller.
+//! An index whose values the host knows to be in range, because it uploaded them, is neither checked
+//! nor waited for (`memory::ValueRange`).
 //!
 //! Scatters that add group their elements by target with a stable radix sort on the device and
 //! add each group in the CPU's order, so the results are the CPU's bits. The workspaces they need
 //! are allocated here before the execution lock is taken (that of `max_pool2d_backward`'s
 //! fallback, only when it is taken, inside it).
 
+use std::sync::Arc;
+
 use super::context::Context;
-use super::copy::{buffer, descs_with_dims, device_index, merge_dims};
+use super::copy::{buffer, buffer_arc, descs_with_dims, device_index, merge_dims};
 use super::ir::BufferAccess;
+use super::memory::DeviceBuffer;
 use super::queue::{run_immediate, run_opaque};
 use super::{Failure, call, expect, ffi, workspace};
 use crate::backend::cpu::walk_strides;
@@ -26,17 +31,49 @@ use crate::tensor::{Tensor, TensorData};
 use crate::{DType, Device, Shape};
 
 /// A check of an index tensor: its description and the range its values must lie in.
-struct Check {
+pub(super) struct Check {
     index: ffi::hmr_tensor_desc,
+    /// The buffer of the index, for the range of its values.
+    buffer: Arc<DeviceBuffer>,
     low: i64,
     high: i64,
     exempt: Option<i64>,
 }
 
+impl Check {
+    /// The check that the elements of `index` lie in `low..high` or are `exempt`; `None` if it has
+    /// no elements.
+    #[track_caller]
+    pub(super) fn new(
+        kernel: &str,
+        index: &TensorData,
+        low: i64,
+        high: i64,
+        exempt: Option<i64>,
+    ) -> Result<Option<Check>, Failure> {
+        Ok(flat_desc(kernel, index)?.map(|d| Check {
+            index: d,
+            buffer: buffer_arc(kernel, index),
+            low,
+            high,
+            exempt,
+        }))
+    }
+
+    /// Whether the host knows that the check finds nothing. Call it inside the execution lock.
+    fn holds(&self) -> bool {
+        let values = self.buffer.values();
+        values.within(self.low, self.high, self.exempt)
+    }
+}
+
 /// The description of `data` with its own dimensions merged where they are contiguous (the
 /// row-major order of its elements doesn't change), or `None` if it has no elements.
 #[track_caller]
-fn flat_desc(kernel: &str, data: &TensorData) -> Result<Option<ffi::hmr_tensor_desc>, Failure> {
+pub(super) fn flat_desc(
+    kernel: &str,
+    data: &TensorData,
+) -> Result<Option<ffi::hmr_tensor_desc>, Failure> {
     let l = &data.layout;
     let Some(dims) = merge_dims(&l.shape, [&l.strides[..]]) else {
         return Ok(None);
@@ -86,7 +123,7 @@ fn around<const N: usize>(
 }
 
 /// The address of a contiguous tensor's first element.
-fn first_element<T>(kernel: &str, data: &TensorData) -> *mut T {
+pub(super) fn first_element<T>(kernel: &str, data: &TensorData) -> *mut T {
     // SAFETY: the offset lies inside the storage.
     unsafe {
         buffer(kernel, data)
@@ -97,7 +134,7 @@ fn first_element<T>(kernel: &str, data: &TensorData) -> *mut T {
 }
 
 /// A workspace's pointer and size for the C ABI.
-fn raw(kernel: &str, ws: &Option<Tensor>) -> (*mut std::ffi::c_void, i64) {
+pub(super) fn raw(kernel: &str, ws: &Option<Tensor>) -> (*mut std::ffi::c_void, i64) {
     match ws {
         Some(w) => {
             let data = w.data();
@@ -110,18 +147,25 @@ fn raw(kernel: &str, ws: &Option<Tensor>) -> (*mut std::ffi::c_void, i64) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a check of this thread read its status back, waiting for the device.
+    pub(super) static CHECKS_READ_BACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The status buffer of `n` checks on `device`: two words per check.
 #[track_caller]
-fn status(n: usize, device: Device) -> Tensor {
+pub(super) fn status(n: usize, device: Device) -> Tensor {
     Tensor::uninit_on(Shape::new(&[2 * n.max(1)]), DType::I64, device)
 }
 
 /// Inside the execution lock of `data`'s device: queues `checks` (each writing its slot of
 /// `slots`), reads the slots back, and returns the first check that found a position out of
-/// range with its value; without one, queues `then`. Checks of empty indices find nothing.
+/// range with its value; without one, queues `then`. Checks of empty indices find nothing, and
+/// those the host knows to hold are left out, without a read-back if none is left.
 /// Reports failures of the device in the outer result, at the caller.
 #[track_caller]
-fn checked<R>(
+pub(super) fn checked<R>(
     kernel: &str,
     data: &TensorData,
     reads: &[BufferAccess],
@@ -133,6 +177,10 @@ fn checked<R>(
     let slots = slots.data();
     let base: *mut u64 = first_element(kernel, &slots);
     run_immediate(device_index(data), reads, writes, |ctx| {
+        let checks: Vec<Option<&Check>> = checks
+            .iter()
+            .map(|c| c.as_ref().filter(|c| !c.holds()))
+            .collect();
         for (k, check) in checks.iter().enumerate() {
             let Some(c) = check else { continue };
             // SAFETY: the description lies inside device memory of this device; slot `k` is two
@@ -152,6 +200,8 @@ fn checked<R>(
         if checks.iter().any(Option::is_some) {
             let mut bytes = vec![0u8; 16 * checks.len()];
             ctx.copy_to_host(&mut bytes, base.cast())?;
+            #[cfg(test)]
+            CHECKS_READ_BACK.set(CHECKS_READ_BACK.get() + 1);
             let present: Vec<bool> = checks.iter().map(Option::is_some).collect();
             if let Some(found) = first_violation(&bytes, &present) {
                 return Ok(Err(found));
@@ -188,12 +238,7 @@ fn bounds_check(
         Bounds::NonNegative => 0,
         Bounds::AllowNegative => -n,
     };
-    Ok(flat_desc(kernel, index)?.map(|d| Check {
-        index: d,
-        low,
-        high: n,
-        exempt: None,
-    }))
+    Check::new(kernel, index, low, n, None)
 }
 
 /// Runs an indexing kernel whose single index tensor `index` is checked against a dimension
@@ -748,16 +793,11 @@ pub(crate) fn index_positions(
     // location.
     let mut checks: Vec<Option<Check>> = vec![];
     for (c, &size) in coords.iter().zip(sizes) {
-        let desc = match c {
-            Some(c) => expect(flat_desc("index_positions", c)),
+        let n = size as i64;
+        checks.push(match c {
+            Some(c) => expect(Check::new("index_positions", c, -n, n, None)),
             None => None,
-        };
-        checks.push(desc.map(|d| Check {
-            index: d,
-            low: -(size as i64),
-            high: size as i64,
-            exempt: None,
-        }));
+        });
     }
     // The positions: one pass per index over the broadcast shape.
     let strides = crate::shape::contiguous_strides(sizes);
@@ -811,12 +851,7 @@ pub(crate) fn out_of_range(
     high: i64,
     exempt: Option<i64>,
 ) -> Option<i64> {
-    let check = expect(flat_desc("out_of_range", index)).map(|d| Check {
-        index: d,
-        low,
-        high,
-        exempt,
-    });
+    let check = expect(Check::new("out_of_range", index, low, high, exempt));
     let slots = status(1, index.device());
     let reads = [BufferAccess::from_tensor("out_of_range", index)];
     expect(checked(

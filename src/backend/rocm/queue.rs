@@ -23,6 +23,7 @@ use super::jit::{
     JitKernel, KernelCache, KernelSpec, default_cache_dir, fusion_log_enabled, hiprtc_version,
     jit_enabled,
 };
+use super::memory::ValueRange;
 use super::{Failure, ffi};
 use crate::backend::locks;
 use crate::storage::Storage;
@@ -1179,6 +1180,14 @@ fn apply_bumps(bumps: &[(&Storage, usize)]) {
     }
 }
 
+/// Forgets what the host knew of the values in the buffers of `writes`, before the work that
+/// writes them (which may record what it writes, see `ValueRange`).
+fn forget_values(writes: &[BufferAccess]) {
+    for w in writes {
+        w.buf.set_values(ValueRange::UNKNOWN);
+    }
+}
+
 /// Top-level coordinator: records a fusible primitive node on `device`, atomically applying
 /// `bumps` inside the same `RocmExec` critical section once dependencies and capacity closures
 /// have been resolved (R224).
@@ -1709,6 +1718,7 @@ fn record_node(
                 q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
                 // The node is large: change it in place and move it once, into its group.
                 let n = node.as_mut().unwrap();
+                n.update_values();
                 if !jit_on && let NodePayload::Fusible(ref op) = n.payload {
                     if let Err(err) = submit_fusible(ctx, op) {
                         return Err(q.fail_device(ctx, err));
@@ -1829,6 +1839,7 @@ pub(crate) fn run_opaque<R>(
                 Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
                 q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
+                forget_values(writes);
                 let f = submit.take().unwrap();
                 match f(ctx) {
                     Ok(val) => {
@@ -1911,6 +1922,7 @@ pub(crate) fn run_immediate<R>(
                 Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
                 q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
+                forget_values(writes);
                 let f = op.take().unwrap();
                 out = Some(f(ctx)?);
                 Ok(StepAction::Done)

@@ -18,6 +18,7 @@ pub(crate) use cpu::{Branch, Fused};
 #[cfg(test)]
 mod dispatch_tests;
 
+use crate::autograd::formulas::loss::NllLoss;
 use crate::ops::{BinaryOp, Conv2dGeometry, Pool2d, ReduceOp, UnaryOp};
 use crate::storage::AllocError;
 use crate::tensor::{Tensor, TensorData};
@@ -620,6 +621,36 @@ pub(crate) fn out_of_range(
     exempt: Option<i64>,
 ) -> Option<i64> {
     dispatch_rocm!(index, out_of_range(index, low, high, exempt))
+}
+
+/// `nll_loss` in one or two kernels, on ROCm only (the other devices compose it): see `rocm::nll_loss`.
+/// Returns the first target that is neither a class nor ignored.
+#[track_caller]
+pub(crate) fn nll_loss(
+    out: &TensorData,
+    total: Option<&TensorData>,
+    input: &TensorData,
+    target: &TensorData,
+    weight: Option<&TensorData>,
+    args: &NllLoss,
+) -> Option<i64> {
+    dispatch_rocm_only!(out, nll_loss(out, total, input, target, weight, args))
+}
+
+/// The gradient of [`nll_loss`] with respect to its input, on ROCm only.
+#[track_caller]
+pub(crate) fn nll_loss_backward(
+    out: &TensorData,
+    grad: &TensorData,
+    total: Option<&TensorData>,
+    target: &TensorData,
+    weight: Option<&TensorData>,
+    args: &NllLoss,
+) {
+    dispatch_rocm_only!(
+        out,
+        nll_loss_backward(out, grad, total, target, weight, args)
+    )
 }
 
 #[track_caller]

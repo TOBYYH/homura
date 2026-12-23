@@ -23,7 +23,7 @@ fn panic_message<R>(f: impl FnOnce() -> R) -> String {
 
 /// The kernels that the ROCm backend implements: with the `rocm` feature they reach the
 /// placeholder storage and panic there.
-const IMPLEMENTED: [&str; 48] = [
+const IMPLEMENTED: [&str; 49] = [
     "write_host",
     "read_host",
     "copy",
@@ -57,6 +57,7 @@ const IMPLEMENTED: [&str; 48] = [
     "index_positions",
     "mask_coordinates",
     "out_of_range",
+    "nll_loss",
     "max_pool2d",
     "max_pool2d_backward",
     "adaptive_avg_pool2d",
@@ -266,8 +267,7 @@ fn indexing_and_pooling() {
     reaches("out_of_range", || {
         drop(F::embedding(&gpu_index(2), &gpu(&[3, 2]), None))
     });
-    // NLL first snapshots the target on its device, then checks the private values.
-    reaches("copy", || {
+    reaches("nll_loss", || {
         drop(F::nll_loss(
             &gpu(&[2, 3]),
             &gpu_index(2),

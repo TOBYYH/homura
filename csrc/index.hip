@@ -448,11 +448,16 @@ hmr_status hmr_index_check(hmr_context_t ctx, const hmr_tensor_desc *index, int6
                            int64_t high, int32_t has_exempt, int64_t exempt, uint64_t *slot) {
     return guarded([&] {
         int64_t n = 0;
-        if (hmr_status s = hmr::check_index_desc(*index, n)) return s;
+        if (index->dtype != HMR_U8) {
+            if (hmr_status s = hmr::check_index_desc(*index, n)) return s;
+        } else if (hmr_status s = hmr::check_desc(*index, n)) {
+            return s;
+        }
         return hmr::launch_on(ctx, "index check", [&](hipStream_t s) {
             hmr::launch(hmr::slot_init_kernel, dim3(1), dim3(1), 0, s, slot);
             if (n == 0) return true;
-            return hmr::select(index->dtype, hmr::IndexDtypes{}, [&](auto it) {
+            using Dtypes = std::integer_sequence<int, HMR_U8, HMR_I32, HMR_I64>;
+            return hmr::select(index->dtype, Dtypes{}, [&](auto it) {
                 using I = typename hmr::Elem<decltype(it)::v>::T;
                 hmr::launch(hmr::check_kernel<I>, hmr::blocks_for(n), dim3(hmr::kThreads), 0, s,
                             *index, n, low, high, has_exempt, exempt,

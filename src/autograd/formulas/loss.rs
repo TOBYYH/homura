@@ -3,11 +3,13 @@
 //! operations.
 
 use super::only;
+use crate::autograd::is_grad_enabled;
 use crate::autograd::node::{ApplyContext, Node};
 use crate::autograd::record::record;
 use crate::autograd::saved::SavedId;
+use crate::backend::{self, Bounds};
 use crate::nn::functional::Reduction;
-use crate::{Tensor, where_};
+use crate::{DType, Device, Tensor, where_};
 
 /// Records `out = mse_loss(input, target)` for an `input` and `target` of the same shape.
 #[track_caller]
@@ -55,28 +57,47 @@ pub(crate) struct NllLoss {
     /// Whether the input has more than two dimensions, which PyTorch computes with
     /// `nll_loss2d` (`NllLoss2DBackward0`).
     pub spatial: bool,
+    /// The target whose positions are left out.
+    pub ignore_index: i64,
+}
+
+impl NllLoss {
+    /// Whether a kernel computes the loss of `input`, or its gradient: on ROCm, unless there is
+    /// nothing to compute.
+    pub fn has_kernel(&self, input: &Tensor) -> bool {
+        matches!(input.device(), Device::Rocm(_)) && input.num_elements() > 0
+    }
+}
+
+/// What the forward pass of `nll_loss` computed for its gradient.
+pub(crate) struct NllSaved {
+    /// The divisor of the mean, of the input's dtype, or of its computation type if the loss has a
+    /// kernel, which only computes it for the mean.
+    pub total_weight: Option<Tensor>,
+    /// The class of each position (0 for the ignored ones), from a private copy of the target, and
+    /// whether the position counts; `None` if the loss has a kernel.
+    pub positions: Option<(Tensor, Tensor)>,
 }
 
 /// Records `out = nll_loss(input, target)`. `weight` has one element per class, in any shape
-/// (saved as the caller's tensor, so that its version is checked), and `total_weight` is the
-/// divisor of the mean, both of the input's dtype.
+/// (saved as the caller's tensor, so that its version is checked), and the input's dtype.
 #[track_caller]
 pub(crate) fn nll_loss(
     input: &Tensor,
     target: &Tensor,
     weight: Option<&Tensor>,
-    (index, valid): (&Tensor, &Tensor),
-    total_weight: &Tensor,
+    saved: NllSaved,
     args: NllLoss,
     out: &Tensor,
 ) {
     record(&[Some(input)], &[out], |b| NllLossBackward0 {
         input: b.save(input),
         target: b.save(target),
-        index: b.save(index),
-        valid: b.save(valid),
+        positions: saved
+            .positions
+            .map(|(index, valid)| (b.save(&index), b.save(&valid))),
         weight: weight.map(|w| b.save(w)),
-        total_weight: b.save(total_weight),
+        total_weight: saved.total_weight.map(|t| b.save(&t)),
         args,
     });
 }
@@ -86,14 +107,37 @@ pub(crate) fn nll_loss(
 /// whose target is `ignore_index`, get zero, even where `g` is infinite or NaN. The gradient is
 /// linear in `g`, through a scatter into zeros. As in PyTorch, it depends on the input with a zero
 /// derivative, instead of not at all.
+///
+/// On ROCm one kernel computes all of it, without the zeros and the scatter; with `create_graph`
+/// the general operations do, which record how the gradient depends on `g`.
 struct NllLossBackward0 {
     input: SavedId,
     target: SavedId,
-    index: SavedId,
-    valid: SavedId,
+    positions: Option<(SavedId, SavedId)>,
     weight: Option<SavedId>,
-    total_weight: SavedId,
+    total_weight: Option<SavedId>,
     args: NllLoss,
+}
+
+impl NllLossBackward0 {
+    /// The gradient of the input for `g`, from the ROCm kernel.
+    fn kernel_gradient(&self, ctx: &ApplyContext<'_>, g: &Tensor) -> Tensor {
+        // Not read, but its version is checked, as PyTorch's node does.
+        let input = ctx.unpack(self.input);
+        let target = ctx.unpack(self.target).data();
+        let weight = self.weight.map(|w| ctx.unpack(w).reshape([-1]).data());
+        let total = self.total_weight.map(|t| ctx.unpack(t).data());
+        let out = Tensor::uninit_on(input.shape(), input.dtype(), input.device());
+        backend::nll_loss_backward(
+            &out.data(),
+            &g.data(),
+            total.as_ref(),
+            &target,
+            weight.as_ref(),
+            &self.args,
+        );
+        out
+    }
 }
 
 impl Node for NllLossBackward0 {
@@ -110,8 +154,12 @@ impl Node for NllLossBackward0 {
         let NllLoss {
             reduction,
             class_dim,
+            ignore_index,
             ..
         } = self.args;
+        if self.positions.is_none() && !is_grad_enabled() {
+            return vec![Some(self.kernel_gradient(ctx, &g))];
+        }
         // Zeros that depend on the input with a zero derivative, PyTorch's
         // `self: zeros_like(grad)` for `nll_loss_backward`; never NaN, even where the input is.
         let input = ctx.unpack(self.input);
@@ -119,11 +167,14 @@ impl Node for NllLossBackward0 {
         let zeros = where_(&never, &input, 0.0);
         // Preserve the version check for the caller's target. The values below are owned by
         // this node and come from the forward pass that checked the bounds.
-        drop(ctx.unpack(self.target));
+        let target = ctx.unpack(self.target);
         let weight = self.weight.map(|w| ctx.unpack(w));
         // The gradient of each position, before the weight.
         let grad = match reduction {
-            Reduction::Mean => g.div(ctx.unpack(self.total_weight)).neg(),
+            Reduction::Mean => {
+                let total = ctx.unpack(self.total_weight.expect("the mean's total weight"));
+                g.to(total.dtype()).div(&total).neg().to(g.dtype())
+            }
             _ => g.neg(),
         };
         if input.shape()[class_dim] == 0 {
@@ -140,11 +191,19 @@ impl Node for NllLossBackward0 {
             };
             return vec![Some(zeros.add(grad.expand(input.shape())))];
         }
-        let (index, valid) = (ctx.unpack(self.index), ctx.unpack(self.valid));
+        let (index, valid, bounds) = match self.positions {
+            Some((index, valid)) => (ctx.unpack(index), ctx.unpack(valid), Bounds::Valid),
+            None => {
+                // From the caller's target, which another thread might be writing.
+                let target = target.to(DType::I64);
+                let valid = target.not_equal(ignore_index);
+                (where_(&valid, &target, 0i64), valid, Bounds::NonNegative)
+            }
+        };
         let grad = match weight {
             Some(w) => w
                 .reshape([-1])
-                .gather_with_bounds(0, &index.reshape([-1]), crate::backend::Bounds::Valid)
+                .gather_with_bounds(0, &index.reshape([-1]), bounds)
                 .reshape(index.shape())
                 .mul(&grad),
             None => grad.expand(index.shape()),
@@ -159,7 +218,7 @@ impl Node for NllLossBackward0 {
             class_dim as i64,
             &index,
             &grad,
-            crate::backend::Bounds::Valid,
+            bounds,
         ))]
     }
 }

@@ -398,13 +398,47 @@ hmr_status hmr_exclusive_cumprod(hmr_context_t ctx, const hmr_tensor_desc *out_l
                                  int64_t src_stride, int32_t reverse);
 
 /*
+ * nll_loss (csrc/loss.hip). `target` (I64 or U8) and `input`, the log-probabilities at class 0 with
+ * the classes `class_stride` elements apart, are described over the same positions, in their
+ * logical order; `weight` (may be NULL) has one element per class in at most one dimension. The
+ * targets other than `ignore_index` are classes: check them first (hmr_index_check, in the same
+ * execution lock).
+ */
+#define HMR_NLL_NONE 0
+#define HMR_NLL_SUM 1
+#define HMR_NLL_MEAN 2
+
+/* The workspace bytes of hmr_nll_loss with a reduction over `n` positions. */
+hmr_status hmr_nll_loss_workspace(int64_t n, int64_t *bytes);
+
+/* The loss of every position (HMR_NLL_NONE), or their sum or mean, into the contiguous `out` of the
+ * dtype of `input`. The mean also writes its divisor, the weights of the positions added up, to
+ * `total` (an f64 for F64, else an f32), which may be NULL otherwise. There is at least one
+ * position; the workspace is only read and written with a reduction. */
+hmr_status hmr_nll_loss(hmr_context_t ctx, const hmr_tensor_desc *out, void *total,
+                        const hmr_tensor_desc *input, int64_t classes, int64_t class_stride,
+                        const hmr_tensor_desc *target, const hmr_tensor_desc *weight,
+                        int64_t ignore_index, int32_t reduction, void *workspace,
+                        int64_t workspace_bytes);
+
+/* The gradient of the input into the contiguous `out`, [outer, classes, inner] with outer * inner
+ * positions: -weight * grad at the target class of each position and zero elsewhere, with
+ * grad / total for the mean (`total` not NULL). `grad` is described over the positions like
+ * `target`, with strides 0 for a reduced loss. Targets that are no classes give zeros. */
+hmr_status hmr_nll_loss_backward(hmr_context_t ctx, const hmr_tensor_desc *out, int64_t classes,
+                                 int64_t inner, const hmr_tensor_desc *grad, const void *total,
+                                 const hmr_tensor_desc *target, const hmr_tensor_desc *weight,
+                                 int64_t ignore_index);
+
+/*
  * Indexing (csrc/index.hip). Index tensors are I32 or I64; positions are checked before they
  * are used (hmr_index_check, in the same execution lock), so the kernels take them as valid.
  */
 
 /* The first element of `index`, in row-major order of its logical positions, that is outside
  * [low, high) and, if has_exempt, not equal to `exempt`: queues writing its position to slot[0]
- * (UINT64_MAX if there is none) and its value to slot[1]. `slot` is two words of device memory. */
+ * (UINT64_MAX if there is none) and its value to slot[1]. `slot` is two words of device memory.
+ * `index` may also be U8 (the targets of nll_loss). */
 hmr_status hmr_index_check(hmr_context_t ctx, const hmr_tensor_desc *index, int64_t low,
                            int64_t high, int32_t has_exempt, int64_t exempt, uint64_t *slot);
 

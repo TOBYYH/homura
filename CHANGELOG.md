@@ -44,6 +44,19 @@ All notable changes to this project are documented in this file. The format is b
   for F32, F16 and BF16 tensors, as the other transcendental functions do, instead of the CPU's
   `f64` series: about 400x faster on large tensors, with F32 values of `erf` within 2 ulp
   of the CPU's. F64 tensors keep the series.
+- **Numeric contract (ROCm):** `nll_loss`, which `cross_entropy` applies to `log_softmax`, and its
+  gradient are one kernel each instead of about ten operations and a sort (the sum or mean of 8192
+  targets or more takes a second kernel; `create_graph`, label smoothing and probability targets
+  still use the general operations). F32 and F64 results keep their bits; F16 and
+  BF16 are computed in `f32` and rounded once, and a mean over more than 65504 F16 targets no
+  longer divides by infinity. Together they take a tenth of the time for a classifier's batch, and
+  a quarter to a half over a vocabulary of 32000 classes.
+- On ROCm, operations that check positions (`nll_loss`, `cross_entropy`, `embedding`,
+  `index_select`, `gather` and the other indexing) no longer wait for the device when the
+  positions came from the host in an upload of up to 4 MiB and are known to be in range: homura
+  remembers the range of uploaded integers, and that of their copies and conversions to other
+  integer dtypes, until they are written again. The training step of a small network takes a third
+  less time.
 - `rms_norm` is one autograd node (`FusedRmsNormBackward0`) that keeps the reciprocal root mean
   square from the forward pass, and the first-order gradient of `layer_norm` uses the forward
   pass's mean and deviation instead of computing them again. Gradients of `rms_norm` can differ

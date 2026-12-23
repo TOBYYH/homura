@@ -31,8 +31,8 @@ pub(super) use context::context;
 pub(crate) use context::exec;
 pub(crate) use conv::{conv2d, conv2d_backward_input, conv2d_backward_weight};
 pub(crate) use copy::{
-    download, read_bytes, read_host, try_concat, try_copy, try_copy_with_bump, try_fill,
-    try_fill_with_bump, upload, write_host,
+    download, read_bytes, read_host, try_concat, try_copy, try_copy_for, try_copy_with_bump,
+    try_fill, try_fill_with_bump, upload, write_host,
 };
 pub(crate) use elementwise::{
     addr, binary, binary_constant, binary_scalar, flip, fused, pointwise_layout_supported,

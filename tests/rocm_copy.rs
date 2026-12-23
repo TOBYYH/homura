@@ -144,6 +144,40 @@ fn nan_payloads_convert_like_the_cpu() {
     }
 }
 
+/// The device converts between floats with its own instructions: every f16 and bf16 value (their
+/// subnormals and NaNs included), and the f32 values around each of their rounding boundaries.
+#[test]
+fn all_halves_and_their_rounding_boundaries_convert_like_the_cpu() {
+    let n = 1 << 16;
+    let f16s: Vec<half::f16> = (0..n).map(|b| half::f16::from_bits(b as u16)).collect();
+    let bf16s: Vec<half::bf16> = (0..n).map(|b| half::bf16::from_bits(b as u16)).collect();
+    // The f32 bits halfway from each half to the next, and their neighbours.
+    let halfway: Vec<f32> = (0..n)
+        .flat_map(|b| {
+            let f = half::f16::from_bits(b as u16).to_f32();
+            let g = half::f16::from_bits((b as u16).wrapping_add(1)).to_f32();
+            let f16_mid = ((f as f64 + g as f64) / 2.0) as f32;
+            [f16_mid.to_bits(), ((b as u32) << 16) | 0x8000]
+        })
+        .flat_map(|bits| [bits.wrapping_sub(1), bits, bits.wrapping_add(1)])
+        .map(f32::from_bits)
+        .collect();
+    for cpu in [
+        Tensor::from_slice(&f16s, [n]),
+        Tensor::from_slice(&bf16s, [n]),
+        Tensor::from_slice(&halfway, [halfway.len()]),
+    ] {
+        let gpu = cpu.to(GPU);
+        for &to in &DTYPES {
+            assert_same(
+                &gpu.to(to),
+                &cpu.to(to),
+                &format!("{} -> {to}", cpu.dtype()),
+            );
+        }
+    }
+}
+
 #[test]
 fn conversions_of_large_tensors_take_several_grid_rounds() {
     for (from, to) in [

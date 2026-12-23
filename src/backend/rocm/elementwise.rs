@@ -104,12 +104,7 @@ fn record_one_out(
     writes.push(BufferAccess::from_tensor(kernel, out));
     let mut outputs = InlineVec::new();
     outputs.push(OutputSlot::from_tensor(kernel, out));
-    // Triangles index by row and column, which a fused kernel doesn't do (§21.3).
-    let pw = if matches!(op, FusibleOp::Triangle { .. }) {
-        None
-    } else {
-        PwInfo::new(kernel, out, inputs)
-    };
+    let pw = PwInfo::new(kernel, out, inputs);
     record_fusible(device_index(out), op, reads, writes, outputs, pw, &[])
 }
 
@@ -489,6 +484,7 @@ pub(crate) fn triangle(out: &TensorData, src: &TensorData, diagonal: i64, upper:
             src: CompactDesc::from_ffi(&s),
             diagonal,
             upper,
+            matrix: [ls.shape[nd - 2] as i64, ls.shape[nd - 1] as i64],
         },
     ));
 }

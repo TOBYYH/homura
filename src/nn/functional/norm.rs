@@ -1,4 +1,4 @@
-use crate::autograd::formulas::norm::{self as formulas, BatchNorm, LayerNorm, Running};
+use crate::autograd::formulas::norm::{self as formulas, BatchNorm, LayerNorm, RmsNorm, Running};
 use crate::ops::{check_no_overlap, check_writable};
 use crate::{DType, IntoShape, Tensor, no_grad};
 
@@ -112,10 +112,19 @@ pub fn layer_norm(
         opmath: opmath(dtype),
         param_dtype,
     };
-    let out = {
+    let (out, stats) = {
         let _guard = no_grad();
         let x = input.to(args.opmath);
         let (mean, rstd) = args.stats(&x);
+        // The weight and the bias in `opmath`; the operation reading a narrower one converts it, on
+        // ROCm in its own kernel.
+        let operand = |t: &Tensor| {
+            if crate::dtype::promote_types(args.opmath, t.dtype()) == args.opmath {
+                t.clone()
+            } else {
+                t.to(args.opmath)
+            }
+        };
         let normalized = if args.opmath == dtype {
             x.sub(&mean).mul(&rstd)
         } else {
@@ -123,17 +132,17 @@ pub fn layer_norm(
             x.mul(&rstd).add(rstd.neg().mul(&mean))
         };
         let scaled = match weight {
-            Some(w) => normalized.mul(w.to(args.opmath)),
+            Some(w) => normalized.mul(operand(w)),
             None => normalized,
         };
         // Without a bias, PyTorch adds zero, which turns -0 into 0.
         let shifted = match bias {
-            Some(b) => scaled.add(b.to(args.opmath)),
+            Some(b) => scaled.add(operand(b)),
             None => scaled.add(0.0),
         };
-        shifted.to(dtype)
+        (shifted.to(dtype), (mean, rstd))
     };
-    formulas::layer_norm(input, weight, bias, args, &out);
+    formulas::layer_norm(input, weight, bias, args, stats, &out);
     out
 }
 
@@ -143,9 +152,10 @@ pub fn layer_norm(
 /// it is the machine epsilon of the computation: [`f32::EPSILON`], or [`f64::EPSILON`] for `F64`
 /// inputs.
 ///
-/// It records the operations of PyTorch's CPU implementation, `x * rsqrt(mean(x²) + eps) *
-/// weight`, computed in `F32` for half precision inputs; the result has the dtype of `input`,
-/// also for a `weight` of another dtype (PyTorch warns about one).
+/// It computes PyTorch's CPU composite, `x * rsqrt(mean(x²) + eps) * weight`, in `F32` for half
+/// precision inputs; the result has the dtype of `input`, also for a `weight` of another dtype
+/// (PyTorch warns about one). Autograd records one node, `FusedRmsNormBackward0`, as for
+/// PyTorch's `_fused_rms_norm`, which keeps `rstd` for the backward pass.
 ///
 /// ```
 /// use homura::nn::functional::rms_norm;
@@ -186,15 +196,24 @@ pub fn rms_norm(
     } else {
         f32::EPSILON as f64
     });
-    let x = input.to(opmath);
-    let reduced: Vec<i64> = (0..k).map(|i| (dims - i - 1) as i64).collect();
-    let rstd = x.pow(2).mean_dim(reduced, true).add(eps).rsqrt();
-    let y = x.mul(&rstd);
-    let y = match weight {
-        Some(w) => y.mul(w),
-        None => y,
+    let args = RmsNorm {
+        normalized: k,
+        eps,
+        opmath,
     };
-    y.to(dtype)
+    let (out, rstd) = {
+        let _guard = no_grad();
+        let x = input.to(opmath);
+        let rstd = args.rstd(&x);
+        let y = x.mul(&rstd);
+        let y = match weight {
+            Some(w) => y.mul(w),
+            None => y,
+        };
+        (y.to(dtype), rstd)
+    };
+    formulas::rms_norm(input, weight, &rstd, args, &out);
+    out
 }
 
 /// The options of [`batch_norm`], with PyTorch's defaults.

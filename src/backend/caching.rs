@@ -13,6 +13,7 @@
 //! released to the device only after waiting for the stream.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 
 use crate::backend::locks::{self, Rank};
@@ -127,24 +128,48 @@ struct BlockInfo {
     next: Option<usize>,
 }
 
+/// The hash of a block address. Every tensor allocated and freed looks up about ten of them, which
+/// with the default hasher is a visible part of a small operation's time; the addresses come from
+/// the device's allocator, so no protection against chosen keys is needed.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("addresses hash as one usize");
+    }
+
+    fn write_usize(&mut self, addr: usize) {
+        self.0 = (addr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn finish(&self) -> u64 {
+        // The table takes its tag from the high bits and its bucket from the low ones, which a
+        // product of a rounded address leaves almost constant.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type AddressMap<V> = HashMap<usize, V, BuildHasherDefault<AddressHasher>>;
+
 /// The blocks of all segments, by address, and the free ones of each pool by (size, address).
 pub(crate) struct Pool<M> {
     memory: M,
-    blocks: HashMap<usize, BlockInfo>,
+    blocks: AddressMap<BlockInfo>,
     free_small: BTreeSet<(usize, usize)>,
     free_large: BTreeSet<(usize, usize)>,
     /// Segment sizes by address.
-    segments: HashMap<usize, usize>,
+    segments: AddressMap<usize>,
 }
 
 impl<M: Memory> Pool<M> {
     fn new(memory: M) -> Self {
         Pool {
             memory,
-            blocks: HashMap::new(),
+            blocks: AddressMap::default(),
             free_small: BTreeSet::new(),
             free_large: BTreeSet::new(),
-            segments: HashMap::new(),
+            segments: AddressMap::default(),
         }
     }
 

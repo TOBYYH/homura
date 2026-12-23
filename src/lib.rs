@@ -74,13 +74,18 @@
 //! - Data movement, casts, comparisons, arithmetic, indexing and pooling give the CPU's bits,
 //!   and so do random numbers, which come from the same generator ([`manual_seed`]), so that a
 //!   GPU draws the CPU's uniform numbers, dropout masks and integers. The exception is a chain
-//!   of `F16` or `BF16` elementwise operations fused into one kernel (next item).
+//!   of `F16` or `BF16` operations fused into one kernel (next item).
 //! - Elementwise operations (arithmetic, comparisons, `where`, casts and `concat`) that one
 //!   thread records one after another on the same elements run as one kernel, compiled at run
 //!   time with hipRTC and cached on disk, so the first run of a program spends some time
-//!   compiling. Inside such a kernel `F16` and `BF16` values stay in `F32` and are rounded
-//!   only where they are written to memory and where a cast reads them; the CPU rounds after
-//!   every operation. `F32`, `F64`, integer and `Bool` results keep the CPU's bits. Which
+//!   compiling. A floating point reduction (`sum`, `mean`, `prod`, `max`, `min`, `var`, `std`)
+//!   or softmax over those elements joins them, and so do the elementwise operations on a
+//!   reduction's result, broadcast back or not: `rms_norm` and `layer_norm` are one kernel each
+//!   (unless there are fewer than 512 rows, of 8192 elements or more: their sums are split
+//!   over several blocks, and nothing on the same elements joins a split sum's result).
+//!   Inside such a kernel `F16` and `BF16` values stay in `F32` and are rounded only where they
+//!   are written to memory and where a cast reads them; the CPU rounds after every operation.
+//!   `F32`, `F64`, integer and `Bool` results keep the bits of the separate operations. Which
 //!   operations share a kernel follows from the program alone (the operations, shapes, dtypes,
 //!   layouts and a per-thread limit of open chains), so the results are the same in every run
 //!   and process. With several threads this holds as long as no thread reads a tensor whose

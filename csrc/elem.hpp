@@ -7,8 +7,10 @@
 // - an integer source is converted to i64, then wraps to integers, rounds to f32 or f64, goes
 //   through f32 to f16 and bf16, or becomes `!= 0`;
 // - a bool source is 0 or 1.
-// Equal dtypes copy the bytes. The f16 and bf16 roundings from f32 are those of the `half`
-// crate's software conversions, which equal its hardware ones on every f32 input.
+// Equal dtypes copy the bytes. The conversions between floats are the device's instructions, which
+// equal the `half` crate's software conversions and Rust's casts on every input, NaN payloads and
+// subnormals included (compared exhaustively over all f32, f16 and bf16 values on gfx1201;
+// denormals are kept, the compiler's default for these devices).
 #pragma once
 
 #ifndef __HIPCC_RTC__
@@ -85,43 +87,26 @@ __device__ inline double from_bits64(uint64_t b) {
     return __longlong_as_double(static_cast<long long>(b));
 }
 
-// 2^e as a double, for -1022 <= e <= 1023.
-__device__ inline double pow2(int e) { return from_bits64(static_cast<uint64_t>(e + 1023) << 52); }
-
-// An IEEE binary format with `man` mantissa bits and exponent bias `bias`, as f64: exact, with
-// the arithmetic done on integers and powers of two so that no denormal mode matters. A NaN
-// becomes a quiet f64 NaN with the payload shifted to the top (`half`'s f16_to_f64,
-// bf16_to_f64, and Rust's f32 as f64).
-__device__ inline double decode(uint64_t sign, uint32_t exp, uint64_t mantissa, int man,
-                                int bias, uint32_t exp_max) {
-    uint64_t s = sign << 63;
-    if (exp == exp_max) {
-        if (mantissa == 0) return from_bits64(s | 0x7FF0000000000000ull);
-        return from_bits64(s | 0x7FF8000000000000ull | (mantissa << (52 - man)));
-    }
-    double mag;
-    if (exp == 0) {
-        // Subnormal (or zero): mantissa * 2^(1 - bias - man), split so each factor is normal.
-        mag = static_cast<double>(mantissa) * pow2(1 - bias) * pow2(-man);
-    } else {
-        mag = static_cast<double>(mantissa | (1ull << man)) * pow2(static_cast<int>(exp) - bias) *
-              pow2(-man);
-    }
-    return from_bits64(bits64(mag) | s);
+// The float with the bits of the bf16 `v`; a NaN becomes quiet (`half`'s bf16 to f32).
+__device__ inline float bf16_to_f32(uint16_t v) {
+    uint32_t b = static_cast<uint32_t>(v) << 16;
+    if ((b & 0x7FFFFFFFu) > 0x7F800000u) b |= 0x00400000u;
+    return __uint_as_float(b);
 }
 
+// A float as f64: exact; a NaN becomes a quiet one with the payload shifted to the top (`half`'s
+// f16_to_f64, bf16_to_f64, and Rust's f32 as f64).
 template <int S>
 __device__ inline double to_f64(typename Elem<S>::T x) {
     if constexpr (S == HMR_F64) {
         return x;
     } else if constexpr (S == HMR_F32) {
-        uint32_t b = __float_as_uint(x);
-        return decode(b >> 31, (b >> 23) & 0xFF, b & 0x7FFFFF, 23, 127, 0xFF);
+        return static_cast<double>(x);
     } else if constexpr (S == HMR_F16) {
-        return decode(x >> 15, (x >> 10) & 0x1F, x & 0x3FF, 10, 15, 0x1F);
+        return static_cast<double>(__builtin_bit_cast(_Float16, x));
     } else {
         static_assert(S == HMR_BF16);
-        return decode(x >> 15, (x >> 7) & 0xFF, x & 0x7F, 7, 127, 0xFF);
+        return static_cast<double>(bf16_to_f32(x));
     }
 }
 
@@ -130,32 +115,17 @@ __device__ inline double to_f64(typename Elem<S>::T x) {
 // does the same (tests/rocm_copy.rs, nan_payloads_convert_like_the_cpu).
 __device__ inline float f64_to_f32(double v) { return __double2float_rn(v); }
 
-// `half`'s f32_to_f16_fallback: round to nearest even; a NaN keeps the top 10 bits of its
-// mantissa and becomes quiet.
+// `half`'s f32_to_f16: round to nearest even; a NaN keeps the top 10 bits of its mantissa and
+// becomes quiet.
 __device__ inline uint16_t f32_to_f16(float f) {
-    uint32_t x = __float_as_uint(f);
-    uint32_t sign = x & 0x80000000u;
-    uint32_t exp = x & 0x7F800000u;
-    uint32_t man = x & 0x007FFFFFu;
-    if (exp == 0x7F800000u) {
-        uint32_t nan_bit = man == 0 ? 0 : 0x0200u;
-        return static_cast<uint16_t>((sign >> 16) | 0x7C00u | nan_bit | (man >> 13));
-    }
-    uint32_t half_sign = sign >> 16;
-    int32_t half_exp = static_cast<int32_t>(exp >> 23) - 127 + 15;
-    if (half_exp >= 0x1F) return static_cast<uint16_t>(half_sign | 0x7C00u);
-    if (half_exp <= 0) {
-        if (14 - half_exp > 24) return static_cast<uint16_t>(half_sign);
-        uint32_t m = man | 0x00800000u;
-        uint32_t half_man = m >> (14 - half_exp);
-        uint32_t round_bit = 1u << (13 - half_exp);
-        if ((m & round_bit) != 0 && (m & (3 * round_bit - 1)) != 0) half_man += 1;
-        return static_cast<uint16_t>(half_sign | half_man);
-    }
-    uint32_t h = half_sign | (static_cast<uint32_t>(half_exp) << 10) | (man >> 13);
-    uint32_t round_bit = 0x00001000u;
-    if ((man & round_bit) != 0 && (man & (3 * round_bit - 1)) != 0) h += 1;
-    return static_cast<uint16_t>(h);
+    uint32_t bits = __float_as_uint(f);
+#ifdef __HIP_DEVICE_COMPILE__
+    // No instruction, but the compiler loses sight of where `f` comes from: it would merge a
+    // product into the conversion (v_fma_mixlo_f16, whatever -ffp-contract says), which rounds
+    // the exact product once, not to f32 first as the CPU and an f32 result stored on its own.
+    asm("" : "+v"(bits));
+#endif
+    return __builtin_bit_cast(uint16_t, static_cast<_Float16>(__uint_as_float(bits)));
 }
 
 // `half`'s f32_to_bf16: round to nearest even; a NaN keeps the top 7 bits of its mantissa and
@@ -279,6 +249,22 @@ template <int D, int S>
 __device__ inline typename Elem<D>::T convert(typename Elem<S>::T x) {
     if constexpr (D == S) {
         return x;
+    } else if constexpr (S == HMR_F32 && (D == HMR_F16 || D == HMR_BF16)) {
+        // Through f64 the value would be the same: every f32 is an f64, and back.
+        return from_f32<D>(x);
+    } else if constexpr (S == HMR_F16 && (D == HMR_F32 || D == HMR_BF16)) {
+        float v = static_cast<float>(__builtin_bit_cast(_Float16, x));
+        if constexpr (D == HMR_F32) {
+            return v;
+        } else {
+            return from_f32<D>(v);
+        }
+    } else if constexpr (S == HMR_BF16 && (D == HMR_F32 || D == HMR_F16)) {
+        if constexpr (D == HMR_F32) {
+            return bf16_to_f32(x);
+        } else {
+            return from_f32<D>(bf16_to_f32(x));
+        }
     } else if constexpr (Elem<S>::kind == kFloat) {
         return from_f64<D>(to_f64<S>(x));
     } else if constexpr (Elem<S>::kind == kInt) {

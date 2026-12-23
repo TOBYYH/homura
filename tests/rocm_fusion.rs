@@ -26,7 +26,7 @@ mod fusion_graph;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use fusion_graph::{Mode, Program, digest, generate, run};
+use fusion_graph::{Mode, Program, digest, generate, generate_reductions, run};
 use homura::{DType, Device, GeluApproximate, Tensor};
 use rocm::{GPU, Words, bits, values};
 
@@ -76,7 +76,8 @@ fn fused_groups(stderr: &str) -> usize {
 // ---------------------------------------------------------------------------------------------
 // Random programs.
 
-/// 360 programs on random bits and 160 exact-integer programs (F16 / BF16 lanes).
+/// 360 programs on random bits and 160 exact-integer programs (F16 / BF16 lanes), then 160 and
+/// 80 with reductions (seeds from 1,000,000 and 2,000,000).
 /// `HOMURA_FUSION_TEST_SEEDS=58,1003` restricts them to the given seeds (for debugging);
 /// `HOMURA_FUSION_TEST_SCALE=k` runs k times as many (bits seeds from 0, exact from 100000).
 fn programs() -> Vec<Program> {
@@ -89,7 +90,11 @@ fn programs() -> Vec<Program> {
     let only: Option<Vec<u64>> = std::env::var("HOMURA_FUSION_TEST_SEEDS")
         .ok()
         .map(|v| v.split(',').map(|s| s.trim().parse().unwrap()).collect());
+    let red_bits = 1_000_000..1_000_000 + 160 * scale;
+    let red_exact = 2_000_000..2_000_000 + 80 * scale;
     bits.chain(exact)
+        .chain(red_bits.map(|s| generate_reductions(s, Mode::Bits)))
+        .chain(red_exact.map(|s| generate_reductions(s, Mode::Exact)))
         .filter(|p| only.as_ref().is_none_or(|o| o.contains(&p.seed)))
         .collect()
 }
@@ -227,11 +232,16 @@ fn random_programs_match_jit0_and_the_cpu() {
         }
     }
     let fused = fused_groups(&err1);
+    let reduced = err1
+        .lines()
+        .filter(|l| l.starts_with("homura: queue close") && l.contains(" reduce "))
+        .count();
     println!(
-        "{} programs, {} outputs, {} fused groups, {} programs checked against the CPU",
+        "{} programs, {} outputs, {} fused groups, {} reduction groups, {} programs checked against the CPU",
         ps.len(),
         gpu0.len(),
         fused,
+        reduced,
         ps.iter()
             .filter(|p| p.mode == Mode::Exact || p.cpu_bitwise)
             .count()
@@ -243,6 +253,11 @@ fn random_programs_match_jit0_and_the_cpu() {
         failures[..failures.len().min(5)].join("\n")
     );
     assert!(fused >= ps.len() / 2, "only {fused} fused groups");
+    let with_reductions = ps.iter().filter(|p| p.seed >= 1_000_000).count();
+    assert!(
+        reduced >= with_reductions / 2,
+        "only {reduced} reduction groups"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -669,6 +684,76 @@ fn liveness_never_decides_fusion() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Conversions in a fused kernel.
+
+/// A conversion rounds once whatever form its code takes: read from memory, from a value that
+/// is rounded already, only stored, or stored and read. Every F16 and BF16 value, and F32 and F64
+/// values between two of theirs.
+#[test]
+fn conversions_in_a_kernel_match_the_cpu() {
+    const NAME: &str = "conversions_in_a_kernel_match_the_cpu";
+    if !is_child() {
+        let (_, err) = child(NAME, &[("HOMURA_JIT", "1"), ("HOMURA_FUSION_LOG", "1")]);
+        assert!(err.contains(" fused Cast#0"), "{err}");
+        return;
+    }
+    let run = |d: Device| -> Vec<Tensor> {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let f16s: Vec<half::f16> = all.iter().map(|&b| half::f16::from_bits(b)).collect();
+        let bf16s: Vec<half::bf16> = all.iter().map(|&b| half::bf16::from_bits(b)).collect();
+        // Next to the midpoints of F16 and BF16 values, where rounding to F32 first (of the F64
+        // values) or not at all shows.
+        let wide: Vec<f64> = (0..8192u32)
+            .map(|i| {
+                let base = 1.0 + f64::from(i % 1024) / 1024.0;
+                let half_ulp = if i % 2 == 0 {
+                    1.0 / 2048.0
+                } else {
+                    1.0 / 256.0
+                };
+                let off = [0.0, 1e-12, -1e-12, 1e-5][(i / 1024 % 4) as usize];
+                base + half_ulp + off
+            })
+            .collect();
+        let narrow: Vec<f32> = wide.iter().map(|&v| v as f32).collect();
+        let n = wide.len();
+        let mut out = Vec::new();
+        for x in [
+            Tensor::from_slice(&f16s, [65536]).to(d),
+            Tensor::from_slice(&bf16s, [65536]).to(d),
+        ] {
+            out.push(x.to(DType::F32).mul(1.0));
+            out.push(x.to(DType::F64).mul(1.0));
+        }
+        let (f, w) = (
+            Tensor::from_slice(&narrow, [n]).to(d),
+            Tensor::from_slice(&wide, [n]).to(d),
+        );
+        for half in [DType::F16, DType::BF16] {
+            out.push(f.mul(1.0).to(half));
+            out.push(w.mul(1.0).to(half));
+            for s in [&f, &w] {
+                let t = s.mul(1.0).to(half);
+                let back = t.to(DType::F32).add(0.5);
+                out.extend([t, back]);
+                // Read by the next conversion only.
+                out.push(s.mul(1.0).to(half).to(DType::F64).add(0.5));
+            }
+        }
+        out
+    };
+    // The values as F64 (exact), every NaN alike.
+    let value = |t: &Tensor| -> Vec<u64> {
+        let v = t.to(Device::Cpu).to(DType::F64).to_vec::<f64>();
+        let bits = |v: f64| if v.is_nan() { u64::MAX } else { v.to_bits() };
+        v.into_iter().map(bits).collect()
+    };
+    for (k, (g, c)) in run(GPU).iter().zip(&run(Device::Cpu)).enumerate() {
+        assert!(value(g) == value(c), "tensor {k} ({})", g.dtype());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Compile count.
 
 #[test]
@@ -743,10 +828,82 @@ fn finite(n: usize, seed: u64) -> Tensor {
     values(DType::I32, n, seed).to(DType::F32)
 }
 
+/// An F32 result cast to a half in the same kernel rounds twice, to F32 and then to the half, as
+/// the two operations on the CPU: the device compiler may not merge the product into the
+/// conversion (`f32_to_f16` in `csrc/elem.hpp`). About one product in 16,000 shows the difference.
+#[test]
+fn f32_results_cast_to_halves_round_twice() {
+    let n = 1 << 20;
+    // Magnitudes up to 2, so that the results are normal halves.
+    let scale = 1.0 / (1u64 << 30) as f64;
+    let (x, y) = (finite(n, 71) * scale, finite(n, 72) * scale);
+    let (gx, gy) = (x.to(Device::Rocm(0)), y.to(Device::Rocm(0)));
+    for to in [DType::F16, DType::BF16] {
+        for (what, f) in [
+            ("product", (|x, y| x * y) as fn(&Tensor, &Tensor) -> Tensor),
+            ("scaled product", |x, y| x * y * 0.75),
+            ("sum", |x, y| x + y),
+        ] {
+            let (cpu, gpu) = (f(&x, &y).to(to), f(&gx, &gy).to(to));
+            let differing = canonical(&cpu)
+                .iter()
+                .zip(&canonical(&gpu))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differing, 0, "{what} to {to}");
+        }
+    }
+}
+
 /// An in-place write through another view of what a group reads closes the group (§21.3,
 /// rule 5): fused, thread `(r, c)` would overwrite `a[c, r]` before thread `(c, r)` reads it.
 /// In-place writes to the two halves of one buffer join one group and both store: a later write
 /// supersedes only the elements it writes.
+/// An in-place product that saves its first factor computes into a new tensor and copies it. The
+/// other factor, converted from its dtype for the product alone, is released before the copy
+/// submits the kernel, which then doesn't store it (R252).
+#[test]
+fn converted_operands_of_saved_products_are_not_stored() {
+    const NAME: &str = "converted_operands_of_saved_products_are_not_stored";
+    if !is_child() {
+        let (_, err) = child(NAME, &[("HOMURA_JIT", "1"), ("HOMURA_FUSION_LOG", "1")]);
+        let closes: Vec<&str> = err
+            .lines()
+            .filter(|l| l.starts_with("homura: queue close") && l.contains("Cast"))
+            .collect();
+        assert_eq!(closes.len(), 4, "{err}");
+        for c in closes {
+            // The product and the factor it overwrites.
+            assert!(c.contains(" stores=2 "), "{c}");
+        }
+        child(NAME, &[("HOMURA_JIT", "0")]);
+        return;
+    }
+    for n in [3usize, 64, 256, 4099] {
+        // Small tensors in the blocks around those the conversion can take.
+        let blocks: Vec<Tensor> = (0..64)
+            .map(|i| Tensor::from_slice(&[i as f32; 4], [4]).to(GPU))
+            .collect();
+        let kept: Vec<(usize, Tensor)> = blocks
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 1)
+            .collect();
+        let s = f16_scalar(2.0);
+        let x = Tensor::from_slice(&vec![1.0f32; n], [n]).to(GPU);
+        s.requires_grad_(true);
+        x.requires_grad_(true);
+        GPU.synchronize();
+        let h = x.add(1.0);
+        h.mul_(&s);
+        GPU.synchronize();
+        assert_eq!(h.detach().to_vec::<f32>(), vec![4.0; n]);
+        for (i, t) in &kept {
+            assert_eq!(t.to_vec::<f32>(), [*i as f32; 4], "n = {n}, tensor {i}");
+        }
+    }
+}
+
 #[test]
 fn in_place_writes_through_views_match_the_cpu() {
     const NAME: &str = "in_place_writes_through_views_match_the_cpu";

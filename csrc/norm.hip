@@ -246,7 +246,7 @@ void launch_stats(const ReduceArgs &a, const Finish<DT, PD> &f, const Val<kOpmat
     } else if (p.splits == 1) {
         with_group(p.group, [&](auto g) {
             constexpr int G = decltype(g)::v;
-            launch(stats_kernel<G, DT, PD>, plan_grid(p, G), dim3(kThreads), 0, s, a, f);
+            launch(stats_kernel<G, DT, PD>, plan_grid<G>(p), dim3(kThreads), 0, s, a, f);
         });
     } else {
         launch_reduce(a, InputFold<DT>{}, MeanInto<DT>{means}, s);
@@ -418,7 +418,7 @@ struct GradSums {
     int64_t x_offset;
     const O *mean;
     __device__ Acc init() const { return Acc{O(0), O(0)}; }
-    __device__ Acc load_at(int64_t at, int64_t o, int64_t) const {
+    __device__ Acc load_at(int64_t at, int64_t o) const {
         O go = load_op<DT>(g[at - x_offset]);
         O centered = load_op<DT>(x[at]) - mean[o];
         return Acc{go, centered * go};

@@ -2,13 +2,19 @@
 //! protocol (R224), whole-device failure cancellation (R231), per-thread open-group cap (R225),
 //! and no-panic thread-exit teardown (R229).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 
 use super::context::{Context, context_ref, holds_exec, lock_queue, touch_tls, try_context_ref};
-use super::fusion::{ConcatInfo, MAX_FUSED_INPUTS, Plan, PwInfo, is_pointwise, plan_group};
+use super::fusion::{
+    ConcatInfo, MAX_FUSED_INPUTS, MAX_PW_INPUTS, MAX_REDUCTIONS, POINTWISE_KERNEL_NAME, Plan,
+    PwInfo, REDUCE_COMBINE_KERNEL_NAME, REDUCE_KERNEL_NAME, RedShape, is_costly, is_pointwise,
+    is_reduction, is_triangle, plan_group,
+};
 use super::ir::{
     BufferAccess, FusibleOp, Group, GroupId, GroupKind, GroupState, InlineVec, IrNode, NodeId,
     NodePayload, OutputSlot, submit_fusible,
@@ -74,6 +80,8 @@ pub(crate) struct QueueStats {
     pub(crate) capacity_closures: u64,
     /// Groups submitted as one fused kernel (M5 step 3).
     pub(crate) fused_launches: u64,
+    /// Of those, reduction groups (M5 step 4).
+    pub(crate) reduce_launches: u64,
     /// Nodes of pointwise groups that were neither stored nor read by a stored node.
     pub(crate) dead_nodes: u64,
     /// Pointwise groups submitted node by node (outside the fused kernel's limits).
@@ -163,6 +171,28 @@ impl<'a> AccessView<'a> {
     }
 }
 
+/// The hash of a plan signature (tens of bytes made by this process, so no protection against
+/// crafted keys is needed): every fused submission looks its kernel up twice, which with the
+/// default hasher takes a visible part of a short chain's host time (R246).
+#[derive(Default)]
+struct SignatureHasher(u64);
+
+impl Hasher for SignatureHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        // The table takes its tag from the high bits and its bucket from the low ones.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
 /// Per-device pending IR queue, protected by `Context`'s `RocmExec` mutex.
 #[derive(Debug)]
 pub(crate) struct DeviceQueue {
@@ -179,7 +209,7 @@ pub(crate) struct DeviceQueue {
     active_batches: HashMap<u64, Arc<WaitTicket>>,
     /// Loaded fused kernels by plan signature (§21.4): found under `RocmExec` without generating
     /// a source or hashing it.
-    fused_kernels: HashMap<Box<[u8]>, Arc<JitKernel>>,
+    fused_kernels: HashMap<Box<[u8]>, Arc<JitKernel>, BuildHasherDefault<SignatureHasher>>,
     stats: QueueStats,
 }
 
@@ -192,7 +222,7 @@ impl DeviceQueue {
             next_group_id: 1,
             next_batch_id: 1,
             active_batches: HashMap::new(),
-            fused_kernels: HashMap::new(),
+            fused_kernels: HashMap::default(),
             stats: QueueStats::default(),
         }
     }
@@ -295,7 +325,7 @@ impl DeviceQueue {
 
     /// Expands `marked` to the full transitive dependency cone in `self.groups`.
     fn expand_dependency_cone(&self, marked: &mut [bool]) {
-        if self.groups.len() <= 1 {
+        if self.groups.len() <= 1 || !marked.contains(&true) {
             return;
         }
         loop {
@@ -406,7 +436,7 @@ impl DeviceQueue {
         self.stats.groups_closed += 1;
         self.stats.live_outputs_closed += live as u64;
         self.stats.dead_outputs_closed += dead as u64;
-        let fused = matches!(group.kind, GroupKind::Pointwise(_)) && group.nodes.len() >= 2;
+        let fused = group.kind.is_fused() && group.nodes.len() >= 2;
         let plan = if fused {
             Some(
                 group
@@ -424,6 +454,7 @@ impl DeviceQueue {
                 Some(Plan::Single(i)) => format!("single node {i}"),
                 Some(Plan::PerNode) => "node by node".to_string(),
                 Some(Plan::Fused(p)) => format!("fused {}", p.describe()),
+                Some(Plan::Reduce(p)) => format!("reduce {}", p.describe()),
             };
             eprintln!(
                 "homura: queue close device=rocm:{} group={} nodes={} live_out={} dead_out={} {}",
@@ -458,6 +489,34 @@ impl DeviceQueue {
                 self.stats.dead_nodes += group.nodes.len() as u64 - 1;
                 submit_node(ctx, &mut group.nodes[i])
             }
+            Some(Plan::Reduce(p)) => match (
+                self.fused_kernels.get(&p.signature),
+                p.combine_signature
+                    .as_ref()
+                    .map(|c| self.fused_kernels.get(c)),
+            ) {
+                (Some(kernel), None) | (Some(kernel), Some(Some(_))) => {
+                    self.stats.fused_launches += 1;
+                    self.stats.reduce_launches += 1;
+                    self.stats.dead_nodes += (group.nodes.len() - p.node_count()) as u64;
+                    let combine = p
+                        .combine_signature
+                        .as_ref()
+                        .and_then(|c| self.fused_kernels.get(c));
+                    p.launch(ctx, kernel, combine.map(|k| &**k))
+                }
+                _ => {
+                    debug_assert!(false, "internal error: fused kernel missing at submission");
+                    let mut result = Ok(());
+                    for node in group.nodes.iter_mut() {
+                        if let Err(err) = submit_node(ctx, node) {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    result
+                }
+            },
             Some(Plan::Fused(p)) => match self.fused_kernels.get(&p.signature) {
                 Some(kernel) => {
                     self.stats.fused_launches += 1;
@@ -515,18 +574,34 @@ impl DeviceQueue {
                     }
                 }
             }
-            if matches!(group.kind, GroupKind::Pointwise(_))
-                && group.nodes.len() >= 2
-                && group.plan.is_none()
-            {
+            if group.kind.is_fused() && group.nodes.len() >= 2 && group.plan.is_none() {
                 let plan = plan_group(group, |n| stored_outside(n, external_reads));
-                if let Plan::Fused(p) = &plan
-                    && !kernels.contains_key(&p.signature)
-                    && !jobs.iter().any(|j| j.signature() == Some(&*p.signature))
-                {
+                // Every kernel of the plan (a split reduction has two) that isn't loaded yet.
+                let wanted = match &plan {
+                    Plan::Fused(p) => [Some((&p.signature, POINTWISE_KERNEL_NAME)), None],
+                    Plan::Reduce(p) => [
+                        Some((&p.signature, REDUCE_KERNEL_NAME)),
+                        p.combine_signature
+                            .as_ref()
+                            .map(|c| (c, REDUCE_COMBINE_KERNEL_NAME)),
+                    ],
+                    _ => [None, None],
+                };
+                for (signature, name) in wanted.into_iter().flatten() {
+                    if kernels.contains_key(signature)
+                        || jobs.iter().any(|j| j.signature() == Some(&**signature))
+                    {
+                        continue;
+                    }
+                    let source = match &plan {
+                        Plan::Fused(p) => p.source(),
+                        Plan::Reduce(p) => p.source(),
+                        _ => unreachable!("a plan without kernels"),
+                    };
                     jobs.push(CompileJob::Fused {
-                        signature: p.signature.clone(),
-                        source: p.source(),
+                        signature: signature.clone(),
+                        source,
+                        name,
                     });
                 }
                 group.plan = Some(plan);
@@ -617,6 +692,13 @@ impl DeviceQueue {
         self.active_batches.remove(&batch_id);
         ticket.finish();
         Ok(())
+    }
+
+    /// Sets the kind of the open groups `targets` (pointwise groups a reduction absorbs, §24.3).
+    fn set_kind(&mut self, targets: &[GroupId], kind: GroupKind) {
+        for g in self.groups.iter_mut().filter(|g| targets.contains(&g.id)) {
+            g.kind = kind;
+        }
     }
 
     /// Merges the open groups `targets` (which include `first`, the oldest) into `first` and
@@ -747,6 +829,8 @@ enum CompileJob {
     Fused {
         signature: Box<[u8]>,
         source: String,
+        /// The kernel's symbol.
+        name: &'static str,
     },
     #[cfg(test)]
     Test {
@@ -773,12 +857,12 @@ enum Compiled {
 }
 
 /// Compiles (or loads from the disk cache) one fused kernel for `device`, off `RocmExec`.
-fn compile_fused(device: u32, source: String) -> Result<Arc<JitKernel>, Failure> {
+fn compile_fused(device: u32, source: String, name: &str) -> Result<Arc<JitKernel>, Failure> {
     let arch = super::try_properties(device)?.arch;
     let spec = KernelSpec {
         arch,
         source,
-        kernel_name: "homura_fused_pointwise".to_string(),
+        kernel_name: name.to_string(),
         name_expr: None,
         options: Vec::new(),
     };
@@ -790,9 +874,11 @@ fn compile_fused(device: u32, source: String) -> Result<Arc<JitKernel>, Failure>
 
 fn run_compile_job(device: u32, job: CompileJob) -> Result<Compiled, Failure> {
     match job {
-        CompileJob::Fused { signature, source } => {
-            compile_fused(device, source).map(|k| Compiled::Fused(signature, k))
-        }
+        CompileJob::Fused {
+            signature,
+            source,
+            name,
+        } => compile_fused(device, source, name).map(|k| Compiled::Fused(signature, k)),
         #[cfg(test)]
         CompileJob::Test {
             group_id,
@@ -1140,19 +1226,113 @@ pub(crate) fn record_test_jit(
     )
 }
 
-/// Whether the pointwise node `n` may join the open pointwise group `g` (§21.3, rules 3–5): same
-/// domain; every read of something `g` wrote has the exact layout of each such write (the
-/// value comes from a register of the same thread); every write overlapping an access of `g`
-/// has that access's exact layout (in place, element by element).
-fn can_join(g: &Group, n: &IrNode) -> bool {
-    let GroupKind::Pointwise(domain) = g.kind else {
-        return false;
+/// Node `n`'s layouts as seen in the open group `g` (§21.3, §24.3), `None` when its kind and
+/// domain don't let it join: a pointwise node joins a pointwise group of its domain, and a
+/// reduction group at element level (over the full domain) or at row level (over the kept
+/// dimensions, its layouts lifted; not with a softmax); a reduction absorbs a pointwise group
+/// over its full domain as its prologue, or joins a reduction group of the same shape (neither
+/// split nor a softmax).
+fn join_view<'a>(g: &Group, n: &'a IrNode) -> Option<Cow<'a, PwInfo>> {
+    let pw = n.pw.as_ref()?;
+    match (g.kind, pw.red.as_deref()) {
+        (GroupKind::Single, _) => None,
+        (GroupKind::Pointwise(d), None) => (pw.domain == d).then_some(Cow::Borrowed(pw)),
+        (GroupKind::Pointwise(d), Some(r)) => (r.shape.full == d).then_some(Cow::Borrowed(pw)),
+        (GroupKind::Reduction(s), Some(r)) => {
+            (r.shape == s && shares(&s)).then_some(Cow::Borrowed(pw))
+        }
+        (GroupKind::Reduction(_), None) if is_triangle(n) => None,
+        (GroupKind::Reduction(s), None) if pw.domain == s.full => Some(Cow::Borrowed(pw)),
+        (GroupKind::Reduction(s), None) if pw.domain == s.kept() && !s.softmax => {
+            Some(Cow::Owned(pw.lifted(&s)))
+        }
+        (GroupKind::Reduction(_), None) => None,
+    }
+}
+
+/// Whether a reduction group of shape `s` may hold several reductions (§24.3 rule 4).
+fn shares(s: &RedShape) -> bool {
+    !s.split && !s.softmax
+}
+
+/// The reductions in group `g`.
+fn reductions(g: &Group) -> usize {
+    let reduces = |n: &&IrNode| n.pw.as_ref().is_some_and(|p| p.red.is_some());
+    g.nodes.iter().filter(reduces).count()
+}
+
+/// Whether node `n` writes what group `g` or `n` itself reads or what `g` writes.
+fn writes_over(g: &Group, n: &IrNode) -> bool {
+    n.writes.iter().any(|w| {
+        let wr = w.range();
+        g.reads
+            .iter()
+            .chain(g.writes.iter())
+            .any(|x| x.overlaps(wr))
+            || n.reads.iter().any(|r| r.range().overlaps(wr))
+    })
+}
+
+/// Whether pointwise group `g` may become (part of) a reduction group (§24.3): no concat or
+/// triangle, and no node writing what the group already read or wrote, since a reduction group
+/// evaluates its element-level nodes in more than one pass (the last one stores).
+fn reducible(g: &Group) -> bool {
+    !g.has_concat()
+        && g.nodes.iter().enumerate().all(|(i, n)| {
+            n.place.is_none()
+                && !is_triangle(n)
+                && !n.writes.iter().any(|w| {
+                    let wr = w.range();
+                    n.reads.iter().any(|r| r.range().overlaps(wr))
+                        || g.nodes[..i].iter().any(|e| {
+                            e.reads
+                                .iter()
+                                .chain(e.writes.iter())
+                                .any(|x| x.range().overlaps(wr))
+                        })
+                })
+        })
+}
+
+/// Whether a reduction may join group `g` or absorb it as its prologue as far as speed goes
+/// (§27, R253): not when `g` computes something costly per element, which the reduction's folds
+/// and the pass that stores would evaluate again. Row-level nodes are evaluated once.
+fn can_reduce_over(g: &Group) -> bool {
+    let per_element = |n: &&IrNode| n.pw.as_ref().is_some_and(|p| !p.row);
+    !g.nodes.iter().filter(per_element).any(is_costly)
+}
+
+/// The rules a node joining reduction group `g` with layouts `view` must also meet (§24.3): no
+/// in-place write, and in a group whose reduction splits, no element-level node reading a
+/// row-level value (that would need every chunk folded first).
+fn reduction_rules(g: &Group, n: &IrNode, view: &PwInfo) -> bool {
+    let GroupKind::Reduction(s) = g.kind else {
+        return true;
     };
-    let Some(pw) = n.pw.as_ref() else {
+    if writes_over(g, n) {
         return false;
-    };
+    }
+    if s.split && !view.row && view.red.is_none() {
+        let reads_row = g.nodes.iter().any(|gn| {
+            gn.pw.as_ref().is_some_and(|p| {
+                (p.row || p.red.is_some())
+                    && (0..MAX_PW_INPUTS).any(|k| view.input(k) == Some(&p.out))
+            })
+        });
+        if reads_row {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether node `n`, with layouts `pw` in the open group `g` ([`join_view`]), may join it
+/// (§21.3, rules 3–5): every read of something `g` wrote has the exact layout of each such
+/// write (the value comes from a register of the same thread); every write overlapping an
+/// access of `g` has that access's exact layout (in place, element by element).
+fn can_join(g: &Group, n: &IrNode, pw: &PwInfo) -> bool {
     // A concat joins only by absorbing the groups of its parts (`concat_sources`).
-    if pw.domain != domain || pw.concat.is_some() {
+    if pw.concat.is_some() {
         return false;
     }
     // A node absorbed into a concat's group computes only in its part's elements, so nothing
@@ -1211,14 +1391,11 @@ fn can_join(g: &Group, n: &IrNode) -> bool {
     true
 }
 
-/// The distinct inputs of pointwise node `n` that would be new external inputs of the group
-/// made of the groups `chosen` and `extra` and `n` (§21.3 rule 6, R244): written by none of
-/// their nodes over the whole domain and read by none of them from outside. `n` is not a
-/// concat, so it reads every input in every element (no part).
-fn new_inputs(n: &IrNode, groups: &[Group], chosen: &[GroupId], extra: GroupId) -> usize {
-    let Some(pw) = n.pw.as_ref() else {
-        return 0;
-    };
+/// The distinct inputs of a node with layouts `pw` that would be new external inputs of the
+/// group made of the groups `chosen` and `extra` and the node (§21.3 rule 6, R244): written by
+/// none of their nodes over the whole domain and read by none of them from outside. The node
+/// is not a concat, so it reads every input in every element (no part).
+fn new_inputs(pw: &PwInfo, groups: &[Group], chosen: &[GroupId], extra: GroupId) -> usize {
     let members = || {
         groups
             .iter()
@@ -1287,6 +1464,7 @@ fn concat_sources(groups: &[Group], tid: ThreadId, n: &IrNode) -> InlineVec<(Gro
                 && !out.iter().any(|&(id, _)| id == g.id)
                 && g.nodes.iter().all(|gn| {
                     gn.place.is_none()
+                        && !is_triangle(gn)
                         && gn.pw.as_ref().is_some_and(|p| {
                             p.concat.is_none()
                                 && (!gn.writes.iter().any(|w| w.range().overlaps(r))
@@ -1343,11 +1521,13 @@ fn record_node(
         pw,
         place: None,
     });
-    // A P1 node with layouts joins or starts a pointwise group; every other node is single.
+    // A P1 node with layouts joins or starts a pointwise group, a fusible reduction a reduction
+    // group; every other node is single.
     let pointwise = jit_on
         && node
             .as_ref()
             .is_some_and(|n| n.pw.is_some() && is_pointwise(n));
+    let reduction = jit_on && node.as_ref().is_some_and(is_reduction);
 
     loop {
         let action: Result<StepAction, Failure> = {
@@ -1375,7 +1555,15 @@ fn record_node(
                 targets[n_targets] = id;
                 n_targets += 1;
             }
-            if pointwise && !is_concat {
+            // The shape of the reduction group the node joins or starts, and its layouts there
+            // when they differ from its own (a row-level node's, lifted; §24.3).
+            let mut red_shape =
+                n.pw.as_ref()
+                    .and_then(|p| p.red.as_ref())
+                    .map(|r| r.shape)
+                    .filter(|_| reduction);
+            let mut lifted: Option<PwInfo> = None;
+            if (pointwise && !is_concat) || reduction {
                 let mut nodes_total = 1usize;
                 // External inputs of the merged group, bounded from above: the targets' own plus
                 // the node's new ones, so a group never has more than `MAX_FUSED_INPUTS` and its
@@ -1383,23 +1571,73 @@ fn record_node(
                 // still alive (R244). Counting the new ones exactly is needed only near the limit.
                 let mut ext_total = 0usize;
                 let n_inputs = n.pw.as_ref().map_or(0, |p| p.input_count());
+                let fits = |g: &Group, view: &PwInfo, chosen: &[GroupId], nodes, ext| {
+                    nodes + g.nodes.len() <= MAX_GROUP_NODES
+                        && (ext + g.ext.len() + n_inputs <= MAX_FUSED_INPUTS
+                            || ext + g.ext.len() + new_inputs(view, &q.groups, chosen, g.id)
+                                <= MAX_FUSED_INPUTS)
+                };
+                let open = |g: &Group| {
+                    g.owner == tid && g.state == GroupState::Open && r_view.group_produces_for(g)
+                };
+                // The reduction groups the node joins, newest first: the first that fits gives the
+                // merged group its shape, and the others must have the same one and room for
+                // their reductions (layer_norm's mean and variance of one input, which meet in
+                // the scaling of the centered elements).
+                let mut reductions_total = usize::from(reduction);
+                for g in q.groups.iter().rev() {
+                    let GroupKind::Reduction(s) = g.kind else {
+                        continue;
+                    };
+                    let count = reductions(g);
+                    let first = n_targets == 0;
+                    if n_targets == MAX_MERGE_TARGETS
+                        || !open(g)
+                        || reductions_total + count > MAX_REDUCTIONS
+                        || !(first || (red_shape == Some(s) && shares(&s)))
+                    {
+                        continue;
+                    }
+                    let Some(view) = join_view(g, n) else {
+                        continue;
+                    };
+                    if can_join(g, n, &view)
+                        && reduction_rules(g, n, &view)
+                        && (!reduction || can_reduce_over(g))
+                        && fits(g, &view, &targets[..n_targets], nodes_total, ext_total)
+                    {
+                        targets[n_targets] = g.id;
+                        n_targets += 1;
+                        reductions_total += count;
+                        nodes_total += g.nodes.len();
+                        ext_total += g.ext.len();
+                        red_shape = Some(s);
+                        if let Cow::Owned(v) = view {
+                            lifted = Some(v);
+                        }
+                    }
+                }
+                // Pointwise groups merge in at the node's domain; into a reduction group only
+                // at its full domain (as element-level nodes) and only if reducible.
+                let row_level = lifted.as_ref().is_some_and(|v| v.row);
                 // A group has one concat at most (its parts decide where nodes compute).
                 let mut has_concat = false;
                 for g in q.groups.iter().rev() {
-                    if n_targets == MAX_MERGE_TARGETS {
+                    if n_targets == MAX_MERGE_TARGETS || row_level {
                         break;
                     }
-                    if g.owner == tid
-                        && g.state == GroupState::Open
-                        && r_view.group_produces_for(g)
-                        && can_join(g, n)
-                        && nodes_total + g.nodes.len() <= MAX_GROUP_NODES
+                    if !matches!(g.kind, GroupKind::Pointwise(_)) || !open(g) {
+                        continue;
+                    }
+                    let Some(view) = join_view(g, n) else {
+                        continue;
+                    };
+                    let into_reduction = red_shape.is_some();
+                    if can_join(g, n, &view)
                         && !(has_concat && g.has_concat())
-                        && (ext_total + g.ext.len() + n_inputs <= MAX_FUSED_INPUTS
-                            || ext_total
-                                + g.ext.len()
-                                + new_inputs(n, &q.groups, &targets[..n_targets], g.id)
-                                <= MAX_FUSED_INPUTS)
+                        && (!into_reduction || (reducible(g) && !writes_over(g, n)))
+                        && (!reduction || can_reduce_over(g))
+                        && fits(g, &view, &targets[..n_targets], nodes_total, ext_total)
                     {
                         targets[n_targets] = g.id;
                         n_targets += 1;
@@ -1469,7 +1707,8 @@ fn record_node(
                 Ok(StepAction::Compile(batch_id, ticket, jobs))
             } else {
                 q.submit_marked_precompiled(ctx, marked.as_slice(), r_view)?;
-                let mut n = node.take().unwrap();
+                // The node is large: change it in place and move it once, into its group.
+                let n = node.as_mut().unwrap();
                 if !jit_on && let NodePayload::Fusible(ref op) = n.payload {
                     if let Err(err) = submit_fusible(ctx, op) {
                         return Err(q.fail_device(ctx, err));
@@ -1485,24 +1724,31 @@ fn record_node(
                     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
                     let touched = if !jit_on {
                         let gid = q.alloc_group_id();
-                        let g = q.make_group(gid, tid, GroupKind::Single, n);
+                        let g = q.make_group(gid, tid, GroupKind::Single, node.take().unwrap());
                         if let Err(err) = q.submit_group(ctx, g, AccessView::Slice(&[])) {
                             return Err(q.fail_device(ctx, err));
                         }
                         None
                     } else if is_concat && let Some(&first) = targets.iter().min() {
-                        q.absorb_parts(first, &sources, n);
+                        q.absorb_parts(first, &sources, node.take().unwrap());
                         Some(first)
                     } else if let Some(&first) = targets.iter().min() {
-                        q.merge_into(first, targets, n);
+                        if let Some(view) = lifted.take() {
+                            n.pw = Some(view);
+                        }
+                        if let Some(shape) = red_shape {
+                            q.set_kind(targets, GroupKind::Reduction(shape));
+                        }
+                        q.merge_into(first, targets, node.take().unwrap());
                         Some(first)
                     } else {
-                        let kind = match (&n.pw, pointwise) {
-                            (Some(pw), true) => GroupKind::Pointwise(pw.domain),
+                        let kind = match (&n.pw, pointwise, red_shape) {
+                            (_, _, Some(shape)) => GroupKind::Reduction(shape),
+                            (Some(pw), true, None) => GroupKind::Pointwise(pw.domain),
                             _ => GroupKind::Single,
                         };
                         let gid = q.alloc_group_id();
-                        let g = q.make_group(gid, tid, kind, n);
+                        let g = q.make_group(gid, tid, kind, node.take().unwrap());
                         q.groups.push(g);
                         None
                     };

@@ -1021,6 +1021,35 @@ fn pointwise_in_place_handles_exact_and_shifted_aliases() {
     assert_eq!(flat.to_vec::<f32>(), expected.to_vec::<f32>());
 }
 
+/// An operand converted for a broadcast reader (`try_copy_for`) is one element of memory: a
+/// kernel that stores it, because something outside the group still holds it, writes nothing
+/// after it (R252). Called directly, since the operations release the conversions they make.
+#[test]
+fn a_stored_broadcast_conversion_writes_one_element() {
+    use crate::{DType, Device};
+    if !runs_with_jit("backend::rocm::tests::a_stored_broadcast_conversion_writes_one_element") {
+        return;
+    }
+    let _lock = memory_lock();
+    let gpu = Device::Rocm(0);
+    let src = crate::full_with([1], 2.0, (DType::F16, gpu));
+    // Whole vectors of 4 elements, a tail alone, and both; one element read by many blocks.
+    for n in [3usize, 4, 6, 256, 4099] {
+        let x = crate::arange_with(n, (DType::F32, gpu));
+        let block = crate::full_with([n + 64], 7.0, (DType::F32, gpu));
+        gpu.synchronize();
+        let dst = block.narrow(0, 32, 1);
+        super::try_copy_for(&dst.data(), &src.data(), &x.shape()).unwrap();
+        let y = dst.expand([n as i64]).add(&x);
+        gpu.synchronize();
+        let mut expected = vec![7.0; n + 64];
+        expected[32] = 2.0;
+        assert_eq!(block.to_vec::<f32>(), expected, "{n} elements");
+        let sums: Vec<f32> = (0..n).map(|i| i as f32 + 2.0).collect();
+        assert_eq!(y.to_vec::<f32>(), sums);
+    }
+}
+
 #[test]
 fn pointwise_in_place_keeps_the_value_saved_for_backward() {
     use crate::Device;

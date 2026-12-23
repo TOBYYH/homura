@@ -476,6 +476,12 @@ unsafe extern "C" {
         var: i32,
         bytes: *mut i64,
     ) -> hmr_status;
+    pub fn hmr_reduce_plan(
+        kept: *const hmr_tensor_desc,
+        red: *const hmr_tensor_desc,
+        var: i32,
+        plan: *mut i64,
+    ) -> hmr_status;
     pub fn hmr_reduce(
         ctx: hmr_context_t,
         op: i32,
@@ -510,6 +516,12 @@ unsafe extern "C" {
         n: i64,
         src_stride: i64,
         bytes: *mut i64,
+    ) -> hmr_status;
+    pub fn hmr_softmax_plan(
+        src_rows: *const hmr_tensor_desc,
+        n: i64,
+        src_stride: i64,
+        plan: *mut i64,
     ) -> hmr_status;
     pub fn hmr_softmax(
         ctx: hmr_context_t,
@@ -762,21 +774,6 @@ unsafe extern "C" {
     pub fn hmr_test_fail_after_probe(n: i32);
     pub fn hmr_test_fail_properties(n: i32);
     pub fn hmr_test_fail_data(n: i32, out_of_memory: i32);
-    pub fn hmr_test_reduce_plan(
-        kept: *const hmr_tensor_desc,
-        red: *const hmr_tensor_desc,
-        group: *mut i64,
-        splits: *mut i64,
-        chunk: *mut i64,
-    ) -> hmr_status;
-    pub fn hmr_test_softmax_plan(
-        src_rows: *const hmr_tensor_desc,
-        n: i64,
-        src_stride: i64,
-        split: *mut i32,
-        group: *mut i32,
-        cache: *mut i32,
-    ) -> hmr_status;
     pub fn hmr_test_index_value(
         ctx: hmr_context_t,
         index: *const hmr_tensor_desc,

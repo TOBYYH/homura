@@ -12,7 +12,8 @@
 
 use std::sync::Arc;
 
-use super::copy::{buffer_arc, descs_with_dims, device_index, merge_dims};
+use super::copy::{buffer_arc, descs_with_dims, device_index, dtype_code, merge_dims};
+use super::fusion::{PwInfo, RedOp, is_float};
 use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
 use super::memory::DeviceBuffer;
 use super::queue::{record_fusible, run_opaque};
@@ -80,15 +81,55 @@ pub(super) fn describe(kernel: &str, src: &TensorData, mask: &[bool]) -> Option<
     Some(Reduction { dims, kept, red })
 }
 
-/// The plan of a reduction (`csrc/reduce.hpp`): lanes per output, chunks, elements per chunk.
+/// The plan of a reduction (`csrc/reduce.hpp`): workspace bytes (for a variance with `var`),
+/// lanes per output, chunks of the reduced range, elements per chunk, fold row.
+#[track_caller]
+fn reduce_plan(r: &Reduction, var: bool) -> [i64; 5] {
+    let mut plan = [0i64; 5];
+    // SAFETY: the descriptions are valid; the call only reads their sizes and strides and
+    // writes the five plan entries.
+    expect(call(unsafe {
+        ffi::hmr_reduce_plan(&r.kept, &r.red, var as i32, plan.as_mut_ptr())
+    }));
+    plan
+}
+
+/// The plan of a reduction: lanes per output, chunks, elements per chunk.
 #[cfg(test)]
 pub(super) fn plan(r: &Reduction) -> (i64, i64, i64) {
-    let (mut group, mut splits, mut chunk) = (0, 0, 0);
-    // SAFETY: the descriptions are valid; the call only reads their sizes and strides.
-    expect(call(unsafe {
-        ffi::hmr_test_reduce_plan(&r.kept, &r.red, &mut group, &mut splits, &mut chunk)
-    }));
-    (group, splits, chunk)
+    let p = reduce_plan(r, false);
+    (p[1], p[2], p[3])
+}
+
+/// The layouts of a reduction a fused kernel may compute (§24.3): float source and result, and
+/// no split for a variance (whose split plan needs the precompiled kernel's mean pass).
+/// `plan` is [`reduce_plan`]'s.
+#[track_caller]
+fn red_layouts(
+    kernel: &str,
+    out: &TensorData,
+    src: &TensorData,
+    mask: &[bool],
+    op: RedOp,
+    plan: [i64; 5],
+) -> Option<PwInfo> {
+    let [_, group, splits, chunk, row] = plan;
+    let float = is_float(dtype_code(src.dtype)) && is_float(dtype_code(out.dtype));
+    if !float || (splits > 1 && matches!(op, RedOp::Var { .. })) {
+        return None;
+    }
+    PwInfo::new_reduction(kernel, out, src, mask, op, [group, row, splits, chunk, 0])
+}
+
+fn red_op(op: ReduceOp) -> Option<RedOp> {
+    match op {
+        ReduceOp::Sum => Some(RedOp::Sum),
+        ReduceOp::Prod => Some(RedOp::Prod),
+        ReduceOp::Mean => Some(RedOp::Mean),
+        ReduceOp::Max => Some(RedOp::Max),
+        ReduceOp::Min => Some(RedOp::Min),
+        ReduceOp::All | ReduceOp::Any => None,
+    }
 }
 
 /// The description of a contiguous output of `r`.
@@ -108,15 +149,11 @@ fn output(kernel: &str, r: &Reduction, out: &TensorData) -> ffi::hmr_tensor_desc
     d
 }
 
-/// The workspace of a reduction's plan on the device of `src`, if it needs one.
+/// The workspace of a reduction's plan (from [`reduce_plan`]) on the device of `src`, if it
+/// needs one.
 #[track_caller]
-fn plan_workspace(r: &Reduction, src: &TensorData, var: bool) -> Option<Tensor> {
-    let mut bytes = 0i64;
-    // SAFETY: the descriptions are valid; the call only reads their sizes and strides.
-    expect(call(unsafe {
-        ffi::hmr_reduce_workspace(&r.kept, &r.red, var as i32, &mut bytes)
-    }));
-    workspace(bytes, src.device())
+fn plan_workspace(plan: &[i64; 5], src: &TensorData) -> Option<Tensor> {
+    workspace(plan[0], src.device())
 }
 
 /// Extracts the owned `Arc<DeviceBuffer>` and byte count from an optional workspace tensor.
@@ -140,7 +177,9 @@ pub(crate) fn reduce(op: ReduceOp, out: &TensorData, src: &TensorData, mask: &[b
         return;
     };
     let o = output("reduce", &r, out);
-    let (ws, ws_bytes) = workspace_buf("reduce", plan_workspace(&r, src, false));
+    let plan = reduce_plan(&r, false);
+    let pw = red_op(op).and_then(|f| red_layouts("reduce", out, src, mask, f, plan));
+    let (ws, ws_bytes) = workspace_buf("reduce", plan_workspace(&plan, src));
     let mut reads = InlineVec::new();
     reads.push(BufferAccess::from_tensor("reduce", src));
     let mut writes = InlineVec::new();
@@ -161,7 +200,7 @@ pub(crate) fn reduce(op: ReduceOp, out: &TensorData, src: &TensorData, mask: &[b
         reads,
         writes,
         outputs,
-        None,
+        pw,
         &[],
     ));
 }
@@ -179,7 +218,13 @@ pub(crate) fn var(
         return;
     };
     let o = output("var", &r, out);
-    let (ws, ws_bytes) = workspace_buf("var", plan_workspace(&r, src, true));
+    let plan = reduce_plan(&r, true);
+    let op = RedOp::Var {
+        correction,
+        take_sqrt,
+    };
+    let pw = red_layouts("var", out, src, mask, op, plan);
+    let (ws, ws_bytes) = workspace_buf("var", plan_workspace(&plan, src));
     let mut reads = InlineVec::new();
     reads.push(BufferAccess::from_tensor("var", src));
     let mut writes = InlineVec::new();
@@ -200,7 +245,7 @@ pub(crate) fn var(
         reads,
         writes,
         outputs,
-        None,
+        pw,
         &[],
     ));
 }
@@ -227,7 +272,8 @@ pub(crate) fn arg_reduce(
     };
     let i = output("arg_reduce", &r, indices);
     let v = values.map(|v| CompactDesc::from_ffi(&output("arg_reduce", &r, v)));
-    let (ws, ws_bytes) = workspace_buf("arg_reduce", plan_workspace(&r, src, false));
+    let plan = reduce_plan(&r, false);
+    let (ws, ws_bytes) = workspace_buf("arg_reduce", plan_workspace(&plan, src));
     let mut reads = InlineVec::new();
     reads.push(BufferAccess::from_tensor("arg_reduce", src));
     let mut writes = InlineVec::new();
@@ -310,11 +356,14 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
     let Some(([o, s], n, so, si)) = lines("softmax", out, src, dim, &out_strides) else {
         return;
     };
-    let mut bytes = 0i64;
-    // SAFETY: the description is valid; the call only reads its sizes and strides.
-    expect(call(unsafe {
-        ffi::hmr_softmax_workspace(&s, n as i64, si as i64, &mut bytes)
-    }));
+    let [bytes, split, group, cache] = softmax_lines_plan(&s, n, si);
+    let mask: Vec<bool> = (0..src.layout.shape.len()).map(|d| d == dim).collect();
+    let float = is_float(dtype_code(src.dtype)) && is_float(dtype_code(out.dtype));
+    // A split plan needs the precompiled kernel's passes over its workspace.
+    let pw = (float && split == 0).then(|| {
+        let plan = [group, n as i64, 1, n as i64, cache];
+        PwInfo::new_reduction("softmax", out, src, &mask, RedOp::Softmax { log }, plan)
+    });
     let (ws, ws_bytes) = workspace_buf("softmax", workspace(bytes, src.device()));
     let mut reads = InlineVec::new();
     reads.push(BufferAccess::from_tensor("softmax", src));
@@ -337,23 +386,33 @@ pub(crate) fn softmax(out: &TensorData, src: &TensorData, dim: usize, log: bool)
         reads,
         writes,
         outputs,
-        None,
+        pw.flatten(),
         &[],
     ));
 }
 
-/// The plan of a softmax of `src` along `dim` (`csrc/reduce.hip`): whether it splits its rows,
-/// the lanes per row, and the elements a lane keeps in registers (0: none).
+/// The plan of a softmax over the lines `s` of `n` elements `si` apart (`csrc/reduce.hip`):
+/// workspace bytes, whether it splits its rows, the lanes per row, and the elements a lane
+/// keeps in registers (0: none).
+#[track_caller]
+fn softmax_lines_plan(s: &ffi::hmr_tensor_desc, n: usize, si: usize) -> [i64; 4] {
+    let mut plan = [0i64; 4];
+    // SAFETY: the description is valid; the call only reads its sizes and strides and writes
+    // the four plan entries.
+    expect(call(unsafe {
+        ffi::hmr_softmax_plan(s, n as i64, si as i64, plan.as_mut_ptr())
+    }));
+    plan
+}
+
+/// The plan of a softmax of `src` along `dim`: whether it splits its rows, the lanes per row,
+/// and the elements a lane keeps in registers (0: none).
 #[cfg(test)]
 pub(super) fn softmax_plan(src: &TensorData, dim: usize) -> (bool, i32, i32) {
     let strides = src.layout.strides.clone();
     let ([_, s], n, _, si) = lines("test", src, src, dim, &strides).expect("elements");
-    let (mut split, mut group, mut cache) = (0, 0, 0);
-    // SAFETY: the description is valid; the call only reads its sizes and strides.
-    expect(call(unsafe {
-        ffi::hmr_test_softmax_plan(&s, n as i64, si as i64, &mut split, &mut group, &mut cache)
-    }));
-    (split != 0, group, cache)
+    let [_, split, group, cache] = softmax_lines_plan(&s, n, si);
+    (split != 0, group as i32, cache as i32)
 }
 
 /// The exclusive cumulative product of `src` along `dim` into the contiguous `out`, as

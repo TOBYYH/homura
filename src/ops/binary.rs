@@ -1,7 +1,8 @@
 //! Elementwise binary and ternary operations, and in-place writes.
 
 use super::{
-    BinaryOp, Operand, cast_data, clone_data, common_device, fill_value, scalar_data, scalar_value,
+    BinaryOp, Operand, cast_and_expand_data, clone_data, common_device, fill_value, scalar_data,
+    scalar_value,
 };
 use crate::backend;
 use crate::dtype::ResultType;
@@ -55,7 +56,7 @@ impl Resolved {
     #[track_caller]
     fn materialize(&self, dtype: DType, device: Device, shape: &Shape) -> TensorData {
         match self {
-            Resolved::Tensor(t) => cast_data(t, dtype).expand_to(shape),
+            Resolved::Tensor(t) => cast_and_expand_data(t, dtype, shape),
             Resolved::Scalar(s) => scalar_data(*s, dtype, device).expand_to(shape),
         }
     }
@@ -70,7 +71,7 @@ impl Resolved {
     #[track_caller]
     fn cast_and_expand(self, dtype: DType, shape: &Shape) -> Self {
         match self {
-            Self::Tensor(t) => Self::Tensor(cast_data(&t, dtype).expand_to(shape)),
+            Self::Tensor(t) => Self::Tensor(cast_and_expand_data(&t, dtype, shape)),
             scalar => scalar,
         }
     }
@@ -363,7 +364,11 @@ impl Tensor {
     ) -> &Self {
         let dst = self.data();
         if (begun.recorded && saves_self) || !computed.can_write_into(&dst) {
-            return self.finish_in_place(begun, (computed.to_tensor(), ()), saves_self, |t, ()| {
+            let result = computed.to_tensor();
+            // Before the write below, whose copy may submit pending work: operands converted for
+            // the computation alone need not be stored then.
+            drop(computed);
+            return self.finish_in_place(begun, (result, ()), saves_self, |t, ()| {
                 record(t);
             });
         }

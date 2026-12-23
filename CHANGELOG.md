@@ -32,6 +32,31 @@ All notable changes to this project are documented in this file. The format is b
   from the program alone, so results stay the same in every run, provided no thread reads a
   tensor whose computation another thread recorded and hasn't waited for, and
   `Device::synchronize` isn't called while other threads record.
+- **Numeric contract (ROCm):** floating point reductions (`sum`, `mean`, `prod`, `max`, `min`,
+  `var`, `std`) and `softmax` / `log_softmax` run in the same kernel as the elementwise
+  operations before them and, for reductions, the ones on their result, so `rms_norm` and
+  `layer_norm` take one kernel each (more for fewer than 512 rows of 8192 elements or more,
+  whose sums are split over several blocks) and an attention's scaling, mask and softmax one.
+  F32 and F64 results have the bits of the separate operations; F16 and BF16 values stay in
+  `f32` inside the kernel, as above. F64 divisions, roots and transcendental functions before a
+  reduction keep a kernel of their own, as the reduction would compute them several times.
+- **Numeric contract (ROCm):** `erf`, the exact `gelu` and its gradient use the device's `erff`
+  for F32, F16 and BF16 tensors, as the other transcendental functions do, instead of the CPU's
+  `f64` series: about 400x faster on large tensors, with F32 values of `erf` within 2 ulp
+  of the CPU's. F64 tensors keep the series.
+- `rms_norm` is one autograd node (`FusedRmsNormBackward0`) that keeps the reciprocal root mean
+  square from the forward pass, and the first-order gradient of `layer_norm` uses the forward
+  pass's mean and deviation instead of computing them again. Gradients of `rms_norm` can differ
+  from 0.5.x in the last bits, on the CPU too; those of `layer_norm` keep their bits on the CPU.
+- On ROCm, `sum`, `mean`, `var`, `softmax`, batch normalization and the other reductions read
+  several elements ahead, and conversions between F16, BF16, F32 and F64 use the device's
+  instructions, with the same bits: up to 1.5x faster reductions of rows.
+- On ROCm, reductions of long columns into up to 128 outputs (a sum over the rows of an `[n, 8]`
+  tensor) use every thread of a block and combine their partial results faster, with the same
+  bits: two to three times faster sums of `[4000000, 8]` and `[100000, 8]`.
+- On ROCm, `pow(2)` of F32 and F64 tensors (and of F16 and BF16 ones, computed in `f32`) is
+  `x * x`, correctly rounded: about a fifth of the F32 results change in the last bit, towards
+  the CPU's, and so do the results of `rms_norm`, which squares its input.
 - **Numeric contract (ROCm):** the fused SGD, Adam and AdamW steps compute each element in `f32`
   (`f64` for F64) and round every written value (parameter, moments, momentum buffer) to the
   dtype once, like PyTorch's `fused=True`. F32 and F64 results keep their bits; F16 and BF16

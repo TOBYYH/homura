@@ -31,8 +31,10 @@ __device__ inline float m_cos(float x) { return cosf(x); }
 __device__ inline double m_cos(double x) { return cos(x); }
 __device__ inline float m_tanh(float x) { return tanhf(x); }
 __device__ inline double m_tanh(double x) { return tanh(x); }
-__device__ inline float m_pow(float x, float y) { return powf(x, y); }
-__device__ inline double m_pow(double x, double y) { return pow(x, y); }
+// A square is a product, as in PyTorch's kernels: the library's pow takes over a hundred
+// instructions, and `x * x` is the correctly rounded square (norms compute one per element).
+__device__ inline float m_pow(float x, float y) { return y == 2.0f ? x * x : powf(x, y); }
+__device__ inline double m_pow(double x, double y) { return y == 2.0 ? x * x : pow(x, y); }
 __device__ inline float m_fma(float a, float b, float c) { return fmaf(a, b, c); }
 __device__ inline double m_fma(double a, double b, double c) { return fma(a, b, c); }
 __device__ inline float m_abs(float x) { return fabsf(x); }
@@ -69,8 +71,9 @@ __device__ inline double erf_f64(double x) {
     return copysign(r, x);
 }
 
-// Float::erf: f32 goes through f64.
-__device__ inline float m_erf(float x) { return static_cast<float>(erf_f64(x)); }
+// Float::erf. The CPU's f32 goes through f64; here that takes hundreds of times as long as the
+// device library's f32 function (within 2 ulp), as with the other transcendental functions.
+__device__ inline float m_erf(float x) { return erff(x); }
 __device__ inline double m_erf(double x) { return erf_f64(x); }
 
 template <int>

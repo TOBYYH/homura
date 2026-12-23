@@ -27,7 +27,7 @@
 //   Acc load(T x, int64_t o, int64_t j) const;     element j of output o
 // or, for an op that reads more than the source (BatchNorm's backward sums read the output
 // gradient at the source's positions), instead of load:
-//   Acc load_at(int64_t at, int64_t o, int64_t j) const;   `at`: the element's source offset
+//   Acc load_at(int64_t at, int64_t o) const;   `at`: the element's source offset
 //   Acc combine(Acc a, Acc b) const;               a's elements come before b's
 // and a sink writes the result of output o:
 //   void put(int64_t o, Acc a, int64_t count) const;   count = nred
@@ -42,6 +42,7 @@
 
 #include "elem.hpp"
 #include "kernel.hpp"
+#include "reduce_ops.hpp"
 
 namespace hmr {
 namespace {
@@ -131,29 +132,6 @@ __device__ inline int64_t row_offset(const hmr_tensor_desc &red, int64_t q) {
     return off;
 }
 
-// Combines the accumulators of each group of G lanes of the block (all threads call it) and
-// returns the group's result in its lane 0.
-template <int G, class Op>
-__device__ inline typename Op::Acc group_combine(const Op &op, typename Op::Acc acc) {
-    if constexpr (G == 1) {
-        return acc;
-    } else {
-        using Acc = typename Op::Acc;
-        __shared__ Acc buf[kThreads];
-        int t = threadIdx.x;
-        int lane = t % G;
-        buf[t] = acc;
-        __syncthreads();
-        for (int s = G / 2; s > 0; s >>= 1) {
-            if (lane < s) buf[t] = op.combine(buf[t], buf[t + s]);
-            __syncthreads();
-        }
-        Acc result = buf[t - lane];
-        __syncthreads();
-        return result;
-    }
-}
-
 // Whether Op reads its elements with load_at (from the source offset) rather than load.
 template <class Op, class = void>
 struct LoadsAt : std::false_type {};
@@ -161,47 +139,39 @@ template <class Op>
 struct LoadsAt<Op, std::void_t<decltype(&Op::load_at)>> : std::true_type {};
 
 // Folds the elements [j0, j1) of output o (at source offset `base`) for lane `lane` of a group
-// of G. When G > 1, make_plan guarantees step == 1.
+// of G, in fold_lane's order. When G > 1, make_plan guarantees step == 1.
 template <int G, class Op>
 __device__ inline typename Op::Acc fold_range(const Op &op, const ReduceArgs &a, int64_t o,
                                               int64_t base, int64_t j0, int64_t j1, int lane) {
     using T = typename Op::T;
+    using Acc = typename Op::Acc;
     const T *src = static_cast<const T *>(a.kept.data);
-    const int64_t row = a.plan.row;
     const bool simple_1d = a.red.ndim <= 1;
     const bool simple_2d = a.red.ndim == 2;
     const int64_t s0 = simple_2d ? a.red.strides[0] : 0;
-    typename Op::Acc acc = op.init();
-    for (int64_t q = j0 / row; q * row < j1; ++q) {
-        int64_t first = q * row;
-        int64_t lo = j0 > first ? j0 - first : 0;
-        int64_t hi = j1 - first < row ? j1 - first : row;
-        int64_t r = base + (simple_1d ? 0 : (simple_2d ? q * s0 : row_offset(a.red, q)));
-        if constexpr (G > 1) {
-            for (int64_t i = lo + lane; i < hi; i += G) {
-                if constexpr (LoadsAt<Op>::value) {
-                    acc = op.combine(acc, op.load_at(r + i, o, first + i));
-                } else {
-                    acc = op.combine(acc, op.load(src[r + i], o, first + i));
-                }
-            }
-        } else {
-            const int64_t step = a.plan.step;
-            for (int64_t i = lo + lane; i < hi; i += G) {
-                if constexpr (LoadsAt<Op>::value) {
-                    acc = op.combine(acc, op.load_at(r + i * step, o, first + i));
-                } else {
-                    acc = op.combine(acc, op.load(src[r + i * step], o, first + i));
-                }
-            }
-        }
+    const int64_t step = G > 1 ? 1 : a.plan.step;
+    auto row_at = [&](int64_t q) {
+        return base + (simple_1d ? 0 : (simple_2d ? q * s0 : row_offset(a.red, q)));
+    };
+    if constexpr (LoadsAt<Op>::value) {
+        return fold_lane<G>(
+            op, a.plan.row, j0, j1, lane, row_at,
+            [&](int64_t r, int64_t i) { return op.load_at(r + i * step, o); },
+            [&](Acc acc, int64_t) { return acc; });
+    } else {
+        return fold_lane<G>(
+            op, a.plan.row, j0, j1, lane, row_at,
+            [&](int64_t r, int64_t i) { return src[r + i * step]; },
+            [&](T x, int64_t j) { return op.load(x, o, j); });
     }
-    return acc;
 }
 
-// One block holds kThreads / G groups, one output each; blockIdx.y is the chunk. Without a
-// split the sink gets the result, else it goes to the partials (chunk-major).
-template <int G, class Op, class Sink>
+// One block holds kThreads / G groups, one output each; blockIdx.y is the chunk, or with MANY
+// (only for few outputs) selects several chunks (block_part). Without a split the sink gets the
+// result, else it goes to the partials (chunk-major). MANY is a kernel of its own because the
+// chunk then differs between threads, and the fold's index arithmetic takes vector registers:
+// 10 to 19 % slower for the plans that don't need it.
+template <int G, bool MANY, class Op, class Sink>
 __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a, Op op, Sink sink) {
     using Acc = typename Op::Acc;
     constexpr int P = kThreads / G;
@@ -209,15 +179,25 @@ __global__ void __launch_bounds__(kThreads) reduce_kernel(ReduceArgs a, Op op, S
     int lane = threadIdx.x % G;
     int slot = threadIdx.x / G;
     int64_t c = blockIdx.y;
-    if (c >= p.splits) return;
+    bool used = true;
+    if constexpr (MANY) {
+        if (c * chunks_per_block<P>(p.nout) >= p.splits) return;  // a padded block
+        BlockPart part = block_part<P>(c, slot, p.nout);
+        c = part.c;
+        slot = part.slot;
+        used = part.used && c < p.splits;
+    } else {
+        if (c >= p.splits) return;
+    }
     int64_t j0 = c * p.chunk;
     int64_t j1 = j0 + p.chunk < p.nred ? j0 + p.chunk : p.nred;
     for (int64_t tile = blockIdx.x; tile * P < p.nout; tile += gridDim.x) {
         int64_t o = tile * P + slot;
+        bool valid = used && o < p.nout;
         Acc acc = op.init();
-        if (o < p.nout) acc = fold_range<G>(op, a, o, kept_offset(a.kept, o), j0, j1, lane);
+        if (valid) acc = fold_range<G>(op, a, o, kept_offset(a.kept, o), j0, j1, lane);
         acc = group_combine<G>(op, acc);
-        if (lane == 0 && o < p.nout) {
+        if (lane == 0 && valid) {
             if (p.splits == 1) {
                 sink.put(o, acc, p.nred);
             } else {
@@ -235,9 +215,7 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(ReduceArgs a, Op op, 
     const Acc *partials = static_cast<const Acc *>(a.partials);
     for (int64_t o = blockIdx.x * int64_t{kThreads} + threadIdx.x; o < p.nout;
          o += int64_t{gridDim.x} * kThreads) {
-        Acc acc = op.init();
-        for (int64_t c = 0; c < p.splits; ++c) acc = op.combine(acc, partials[c * p.nout + o]);
-        sink.put(o, acc, p.nred);
+        sink.put(o, combine_chunks(op, partials, p.nout, p.splits, o), p.nred);
     }
 }
 
@@ -253,12 +231,15 @@ void with_group(int group, B &&body) {
     }
 }
 
-// The grid of reduce_kernel: tiles of kThreads / G outputs (at most kMaxBlocks, the kernel loops
-// over the rest), times the chunks.
-inline dim3 plan_grid(const ReducePlan &p, int group) {
-    int64_t tiles = (p.nout + kThreads / group - 1) / (kThreads / group);
+// The grid of reduce_kernel<G>: tiles of kThreads / G outputs (at most kMaxBlocks, the kernel
+// loops over the rest), times the blocks of the chunks.
+template <int G>
+dim3 plan_grid(const ReducePlan &p) {
+    constexpr int P = kThreads / G;
+    int64_t tiles = (p.nout + P - 1) / P;
+    int64_t chunks = p.splits > 1 ? ceil_div(p.splits, chunks_per_block<P>(p.nout)) : 1;
     return dim3(static_cast<unsigned>(tiles < kMaxBlocks ? tiles : kMaxBlocks),
-                static_cast<unsigned>(p.splits));
+                static_cast<unsigned>(chunks));
 }
 
 // Queues the reduction `a` (with a.plan set and a.partials holding plan_workspace bytes) on `s`.
@@ -269,7 +250,15 @@ void launch_reduce(const ReduceArgs &a, const Op &op, const Sink &sink, hipStrea
     if (p.nout == 0) return;
     with_group(p.group, [&](auto g) {
         constexpr int G = decltype(g)::v;
-        launch(reduce_kernel<G, Op, Sink>, plan_grid(p, G), dim3(kThreads), 0, s, a, op, sink);
+        if constexpr (kThreads / G > 1) {
+            if (p.splits > 1 && chunks_per_block<kThreads / G>(p.nout) > 1) {
+                launch(reduce_kernel<G, true, Op, Sink>, plan_grid<G>(p), dim3(kThreads), 0, s, a,
+                       op, sink);
+                return;
+            }
+        }
+        launch(reduce_kernel<G, false, Op, Sink>, plan_grid<G>(p), dim3(kThreads), 0, s, a, op,
+               sink);
     });
     if (p.splits > 1) {
         launch(combine_kernel<Op, Sink>, blocks_for(p.nout), dim3(kThreads), 0, s, a, op, sink);
@@ -289,128 +278,12 @@ __device__ inline double widen(typename Elem<DT>::T x) {
     }
 }
 
-// The value an element compares by: its computation type for floats (exact), the element itself
-// otherwise.
-template <int DT>
-__device__ inline auto key(typename Elem<DT>::T x) {
-    if constexpr (Elem<DT>::kind == kFloat) {
-        return up<DT>(x);
-    } else {
-        return x;
-    }
-}
-
-// The mean of a float fold's sum `a` of `count` elements, divided in the accumulator's type.
-template <class A>
-__device__ inline A mean_of_sum(A a, int64_t count) {
-    return a / static_cast<A>(count);
-}
-
-// The accumulator's exp, log and square root: the correctly rounded-to-within-1-ulp library
-// functions of its precision (expf and logf for f32, never the fast approximations).
-__device__ inline float acc_exp(float x) { return expf(x); }
-__device__ inline double acc_exp(double x) { return exp(x); }
-__device__ inline float acc_log(float x) { return logf(x); }
-__device__ inline double acc_log(double x) { return log(x); }
-__device__ inline float acc_sqrt(float x) { return sqrtf(x); }
-__device__ inline double acc_sqrt(double x) { return sqrt(x); }
-
-// Sum (or product) of float elements in their computation type (D34; the CPU folds in f64).
-template <int DT, bool PROD>
-struct FloatFold {
-    using T = typename Elem<DT>::T;
-    using Acc = typename Comp<DT>::C;
-    __device__ Acc init() const { return PROD ? Acc(1) : Acc(0); }
-    __device__ Acc load(T x, int64_t, int64_t) const { return up<DT>(x); }
-    __device__ Acc combine(Acc a, Acc b) const { return PROD ? a * b : a + b; }
-};
-
-// Wrapping sum (or product) in i64 of integer and bool elements.
-template <int DT, bool PROD>
-struct IntFold {
-    using T = typename Elem<DT>::T;
-    using Acc = int64_t;
-    __device__ Acc init() const { return PROD ? 1 : 0; }
-    __device__ Acc load(T x, int64_t, int64_t) const { return static_cast<int64_t>(x); }
-    __device__ Acc combine(Acc a, Acc b) const {
-        uint64_t ua = static_cast<uint64_t>(a), ub = static_cast<uint64_t>(b);
-        return static_cast<int64_t>(PROD ? ua * ub : ua + ub);
-    }
-};
-
-// all / any of the elements' truth values (a float NaN is true).
-template <int DT, bool ALL>
-struct Truth {
-    using T = typename Elem<DT>::T;
-    using Acc = uint32_t;
-    __device__ Acc init() const { return ALL ? 1 : 0; }
-    __device__ Acc load(T x, int64_t, int64_t) const {
-        if constexpr (DT == HMR_F16 || DT == HMR_BF16) {
-            return (x & 0x7FFF) != 0;
-        } else {
-            return x != 0;
-        }
-    }
-    __device__ Acc combine(Acc a, Acc b) const { return ALL ? (a & b) : (a | b); }
-};
-
-// The maximum (or minimum) and its index: the larger (smaller) value wins, the first NaN wins
-// over everything, and of equal values (+0 and -0 included) the first wins, as the CPU's
-// `replaces`. An index below 0 marks the empty fold.
-template <int DT>
-struct Best {
-    typename Elem<DT>::T v;
-    int64_t i;
-};
-
-template <int DT, bool MAX>
-struct Extreme {
-    using T = typename Elem<DT>::T;
-    using Acc = Best<DT>;
-    __device__ static bool is_nan(T x) {
-        if constexpr (Elem<DT>::kind == kFloat) {
-            auto k = up<DT>(x);
-            return k != k;
-        } else {
-            return false;
-        }
-    }
-    __device__ Acc init() const { return Acc{T{}, -1}; }
-    __device__ Acc load(T x, int64_t, int64_t j) const { return Acc{x, j}; }
-    __device__ Acc combine(Acc a, Acc b) const {
-        if (a.i < 0) return b;
-        if (b.i < 0) return a;
-        bool an = is_nan(a.v), bn = is_nan(b.v);
-        if (an || bn) return an && (!bn || a.i < b.i) ? a : b;
-        auto ka = key<DT>(a.v), kb = key<DT>(b.v);
-        if (MAX ? kb > ka : kb < ka) return b;
-        if (MAX ? ka > kb : ka < kb) return a;
-        return a.i < b.i ? a : b;
-    }
-};
-
 // The mean of each output in the accumulator's type (its sum divided by the count), into
 // `means`: the first pass of var.
 template <class A>
 struct MeanSink {
     A *means;
     __device__ void put(int64_t o, A a, int64_t count) const { means[o] = mean_of_sum(a, count); }
-};
-
-// The squared deviations of the elements from the mean of their output, `means[o]`, or `mean`
-// when `means` is null: (x - mean)^2 in the computation type.
-template <int DT>
-struct SquaredDeviations {
-    using T = typename Elem<DT>::T;
-    using Acc = typename Comp<DT>::C;
-    const Acc *means;
-    Acc mean;
-    __device__ Acc init() const { return Acc(0); }
-    __device__ Acc load(T x, int64_t o, int64_t) const {
-        Acc d = up<DT>(x) - (means != nullptr ? means[o] : mean);
-        return d * d;
-    }
-    __device__ Acc combine(Acc a, Acc b) const { return a + b; }
 };
 
 // A plan without chunks in one kernel: each group folds its output's sum, divides it into the
@@ -450,7 +323,7 @@ void launch_deviations(const ReduceArgs &a, const Sink &sink, typename Comp<DT>:
     if (p.splits == 1) {
         with_group(p.group, [&](auto g) {
             constexpr int G = decltype(g)::v;
-            launch(deviations_kernel<G, DT, Sink>, plan_grid(p, G), dim3(kThreads), 0, s, a, sink);
+            launch(deviations_kernel<G, DT, Sink>, plan_grid<G>(p), dim3(kThreads), 0, s, a, sink);
         });
     } else {
         launch_reduce(a, FloatFold<DT, false>{}, MeanSink<typename Comp<DT>::C>{means}, s);

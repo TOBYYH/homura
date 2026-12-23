@@ -12,7 +12,7 @@ use crate::backend::cpu::dispatch_all;
 use crate::dtype::sealed::Sealed;
 use crate::storage::Storage;
 use crate::tensor::TensorData;
-use crate::{DType, Device, Element, Scalar};
+use crate::{DType, Device, Element, Scalar, Shape};
 
 /// The most dimensions of a kernel operand, after merging (`HMR_MAX_DIMS`, PyTorch's limit too).
 pub(crate) const MAX_DIMS: usize = ffi::HMR_MAX_DIMS as usize;
@@ -76,6 +76,16 @@ pub(super) fn descs<const N: usize>(
     operands: [&TensorData; N],
 ) -> Result<Option<[ffi::hmr_tensor_desc; N]>, Failure> {
     let shape = &operands[0].layout.shape;
+    let offsets = operands.map(|d| d.layout.offset as i64);
+    // Contiguous operands, the common case, merge to one dimension without the general walk (and
+    // its allocation).
+    if operands.iter().all(|d| d.layout.is_contiguous()) {
+        return match operands[0].layout.num_elements() {
+            0 => Ok(None),
+            1 => descs_with_dims(kernel, operands, offsets, &[]).map(Some),
+            n => descs_with_dims(kernel, operands, offsets, &[(n, [1; N])]).map(Some),
+        };
+    }
     let strides: [&[usize]; N] = std::array::from_fn(|k| &operands[k].layout.strides[..]);
     let Some(dims) = merge_dims(shape, strides) else {
         return Ok(None);
@@ -84,7 +94,6 @@ pub(super) fn descs<const N: usize>(
         .into_iter()
         .map(|(size, st)| (size, st.map(|s| s as i64)))
         .collect();
-    let offsets = operands.map(|d| d.layout.offset as i64);
     descs_with_dims(kernel, operands, offsets, &dims).map(Some)
 }
 
@@ -250,6 +259,29 @@ pub(crate) fn try_copy_with_bump(
     src: &TensorData,
     bumps: &[(&Storage, usize)],
 ) -> Result<(), Failure> {
+    record_copy(dst, src, bumps, None)
+}
+
+/// [`try_copy`] into a `dst` that an elementwise operation reads expanded to `shape`. The copy
+/// itself has `dst`'s shape, but its fusion layouts are those of the expanded views, so that it
+/// can join the group of its reader (§24.13): a register of the reader's thread holds each
+/// element, and `dst` is written only if something outside the group reads it.
+#[track_caller]
+pub(crate) fn try_copy_for(
+    dst: &TensorData,
+    src: &TensorData,
+    shape: &Shape,
+) -> Result<(), Failure> {
+    record_copy(dst, src, &[], Some(shape))
+}
+
+#[track_caller]
+fn record_copy(
+    dst: &TensorData,
+    src: &TensorData,
+    bumps: &[(&Storage, usize)],
+    read_as: Option<&Shape>,
+) -> Result<(), Failure> {
     assert_eq!(
         dst.device(),
         src.device(),
@@ -297,7 +329,10 @@ pub(crate) fn try_copy_with_bump(
             reads,
             writes,
             outputs,
-            PwInfo::new("copy", dst, &[&src]),
+            match read_as {
+                Some(shape) => PwInfo::new("copy", &dst.expand_to(shape), &[&src.expand_to(shape)]),
+                None => PwInfo::new("copy", dst, &[&src]),
+            },
             bumps,
         )
     }

@@ -197,6 +197,19 @@ pub(crate) fn try_cast_data(data: &TensorData, dtype: DType) -> Result<TensorDat
     Ok(out)
 }
 
+/// `cast_data(data, dtype)` as a view expanded to `shape`, for an elementwise operation over
+/// `shape` that reads it. Only `data`'s own elements are converted, but ROCm's fusion may
+/// convert them in the kernel of that operation, element by element of `shape`.
+#[track_caller]
+pub(crate) fn cast_and_expand_data(data: &TensorData, dtype: DType, shape: &Shape) -> TensorData {
+    if data.dtype == dtype || data.device() == Device::Meta || data.layout.shape == *shape {
+        return cast_data(data, dtype).expand_to(shape);
+    }
+    let out = Tensor::uninit_on(data.layout.shape.clone(), dtype, data.device()).data();
+    backend::copy_for(&out, data, shape);
+    out.expand_to(shape)
+}
+
 /// A contiguous copy of `data` in new storage, like [`Tensor::deep_clone`] but for operations
 /// to use internally: it is never recorded for autograd.
 #[track_caller]

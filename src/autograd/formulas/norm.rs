@@ -1,6 +1,7 @@
-//! The nodes of `nn::functional::layer_norm` and `batch_norm`, which are single nodes in
-//! PyTorch.
+//! The nodes of `nn::functional::layer_norm`, `rms_norm` and `batch_norm`, which are single
+//! nodes in PyTorch.
 
+use crate::autograd::is_grad_enabled;
 use crate::autograd::node::{ApplyContext, Node};
 use crate::autograd::record::record;
 use crate::autograd::saved::SavedId;
@@ -36,34 +37,165 @@ impl LayerNorm {
         (mean, rstd)
     }
 
-    /// [`stats`](LayerNorm::stats) as PyTorch saves them for the backward pass: rounded to
+    /// The statistics `(mean, rstd)` as PyTorch saves them for the backward pass: rounded to
     /// `param_dtype` (and converted back to `opmath`), which changes them for half precision
     /// parameters.
-    fn saved_stats(&self, x: &Tensor) -> (Tensor, Tensor) {
+    fn rounded(&self, (mean, rstd): (Tensor, Tensor)) -> (Tensor, Tensor) {
         let round = |t: Tensor| t.to(self.param_dtype).to(self.opmath);
-        let (mean, rstd) = self.stats(x);
         (round(mean), round(rstd))
+    }
+
+    /// [`stats`](LayerNorm::stats) of `x` as PyTorch saves them ([`rounded`](Self::rounded)).
+    fn saved_stats(&self, x: &Tensor) -> (Tensor, Tensor) {
+        self.rounded(self.stats(x))
     }
 }
 
-/// Records `out = layer_norm(input, weight, bias)`. `weight` and `bias` are saved, as in
-/// PyTorch, so that changing them before the backward pass is an error.
+/// Records `out = layer_norm(input, weight, bias)`, whose forward pass computed the statistics
+/// `stats` (`LayerNorm::stats` of the input in `opmath`). `weight` and `bias` are saved, as in
+/// PyTorch, so that changing them before the backward pass is an error, and the statistics
+/// rounded as PyTorch saves them.
 #[track_caller]
 pub(crate) fn layer_norm(
     input: &Tensor,
     weight: Option<&Tensor>,
     bias: Option<&Tensor>,
     args: LayerNorm,
+    stats: (Tensor, Tensor),
     out: &Tensor,
 ) {
     record(&[Some(input), weight, bias], &[out], |b| {
+        let (mean, rstd) = {
+            let _guard = crate::no_grad();
+            args.rounded(stats)
+        };
         NativeLayerNormBackward0 {
             input: b.save(input),
             weight: weight.map(|w| b.save(w)),
             bias: bias.map(|t| b.save(t)),
+            stats: (b.save(&mean), b.save(&rstd)),
             args,
         }
     });
+}
+
+/// What an RMS norm computes with besides its tensors.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RmsNorm {
+    /// The number of normalized dimensions (the last ones).
+    pub normalized: usize,
+    pub eps: f64,
+    /// The dtype the statistic and the result are computed in: `F32` for half precision
+    /// inputs.
+    pub opmath: DType,
+}
+
+impl RmsNorm {
+    /// The normalized dimensions of a tensor with `dims` dimensions, last first.
+    #[track_caller]
+    pub fn dims(&self, dims: usize) -> Vec<i64> {
+        (0..self.normalized)
+            .map(|i| (dims - i - 1) as i64)
+            .collect()
+    }
+
+    /// `rstd = 1 / √(mean(x²) + eps)` of `x`, which has the dtype `opmath`, over the normalized
+    /// dimensions, which are kept: PyTorch's CPU composite.
+    #[track_caller]
+    pub fn rstd(&self, x: &Tensor) -> Tensor {
+        x.pow(2)
+            .mean_dim(self.dims(x.num_dims()), true)
+            .add(self.eps)
+            .rsqrt()
+    }
+}
+
+/// Records `out = rms_norm(input, weight)`, whose forward pass computed `rstd`
+/// ([`RmsNorm::rstd`]), as PyTorch's `_fused_rms_norm` (decision 4-1, `review/M5.md` §24.5):
+/// one node, saving the input, the weight and `rstd`.
+#[track_caller]
+pub(crate) fn rms_norm(
+    input: &Tensor,
+    weight: Option<&Tensor>,
+    rstd: &Tensor,
+    args: RmsNorm,
+    out: &Tensor,
+) {
+    record(&[Some(input), weight], &[out], |b| FusedRmsNormBackward0 {
+        input: b.save(input),
+        weight: weight.map(|w| b.save(w)),
+        rstd: b.save(rstd),
+        args,
+    });
+}
+
+/// `rms_norm`, in `opmath`: with `x̂ = x·rstd` and `gw = g·w` (`g` without a weight), the input
+/// gets `rstd·(gw − x̂·mean(gw·x̂))` (the mean over the normalized elements of a row), the weight
+/// the sum over the rows of `g·x̂`. As in the forward composite, `x̂·w` is computed in the
+/// promotion of `opmath` and the weight's dtype, and so are `gw` and the weight's gradient
+/// (`F64` for an `F32` input with an `F64` weight).
+///
+/// With `create_graph`, `rstd` is computed again from the saved input and the computation is
+/// recorded, so that the gradients depend on the input through it too, as PyTorch's
+/// `infinitely_differentiable_native_rms_norm_backward` does.
+struct FusedRmsNormBackward0 {
+    input: SavedId,
+    weight: Option<SavedId>,
+    rstd: SavedId,
+    args: RmsNorm,
+}
+
+impl Node for FusedRmsNormBackward0 {
+    fn name(&self) -> &'static str {
+        "FusedRmsNormBackward0"
+    }
+
+    fn apply(&self, ctx: &ApplyContext<'_>, grads: Vec<Option<Tensor>>) -> Vec<Option<Tensor>> {
+        let g = super::only(grads);
+        let args = self.args;
+        let input = ctx.unpack(self.input);
+        let weight = self.weight.map(|w| ctx.unpack(w));
+        let saved = ctx.unpack(self.rstd);
+        let needs_weight = ctx.needs_input_grad(1) && weight.is_some();
+        if !ctx.needs_input_grad(0) && !needs_weight {
+            return vec![None, None];
+        }
+        let (dtype, opmath) = (input.dtype(), args.opmath);
+        let g = g.to(opmath);
+        let x = input.to(opmath);
+        let rstd = if is_grad_enabled() {
+            args.rstd(&x)
+        } else {
+            saved
+        };
+        let xhat = x.mul(&rstd);
+        // The dtype of `x̂·w` in the forward pass.
+        let promoted = weight
+            .as_ref()
+            .map_or(opmath, |w| crate::dtype::promote_types(opmath, w.dtype()));
+        let rows: Vec<i64> = (0..(x.num_dims() - args.normalized) as i64).collect();
+        // The input's gradient first: on ROCm the weight's then joins its fused kernel.
+        let grad_input = ctx.needs_input_grad(0).then(|| {
+            let gw = match &weight {
+                Some(w) => g.to(promoted).mul(w).to(opmath),
+                None => g.clone(),
+            };
+            let dot = gw.mul(&xhat).mean_dim(args.dims(x.num_dims()), true);
+            rstd.mul(gw.sub(xhat.mul(&dot))).to(dtype)
+        });
+        let grad_weight = needs_weight.then(|| {
+            let gx = g.to(promoted).mul(xhat.to(promoted));
+            // The sum closes the fused kernel, which writes every value still held here.
+            drop((g, x, xhat));
+            let sum = if rows.is_empty() {
+                gx
+            } else {
+                gx.sum_dim(rows, false)
+            };
+            sum.to(weight.as_ref().unwrap().dtype())
+        });
+        vec![grad_input, grad_weight]
+    }
 }
 
 /// `layer_norm`: PyTorch's CPU `layer_norm_backward_frame`, in its order of operations, in
@@ -72,13 +204,16 @@ pub(crate) fn layer_norm(
 /// `a·g·w + b·x + c`; the weight gets the sum over the rows of `g·(a·x − a·mean)`, and the bias
 /// that of `g`.
 ///
-/// The statistics are computed again from the saved input, as the forward pass did, instead of
-/// being saved: with `create_graph` the computation is recorded, so that the gradients depend on
-/// the input through them too, as PyTorch's `layer_norm_double_backward` describes.
+/// The statistics are the forward pass's, rounded as PyTorch saves them. With `create_graph`
+/// they are computed again from the saved input, as the forward pass did, and the computation
+/// is recorded, so that the gradients depend on the input through them too, as PyTorch's
+/// `layer_norm_double_backward` describes.
 struct NativeLayerNormBackward0 {
     input: SavedId,
     weight: Option<SavedId>,
     bias: Option<SavedId>,
+    /// The forward pass's `(mean, rstd)`, rounded as `LayerNorm::saved_stats` rounds them.
+    stats: (SavedId, SavedId),
     args: LayerNorm,
 }
 
@@ -115,7 +250,11 @@ impl Node for NativeLayerNormBackward0 {
         }
         let x = input.to(opmath);
         let w = weight.as_ref().map(|w| w.to(opmath));
-        let (mean, rstd) = args.saved_stats(&x);
+        let (mean, rstd) = if is_grad_enabled() {
+            args.saved_stats(&x)
+        } else {
+            (ctx.unpack(self.stats.0), ctx.unpack(self.stats.1))
+        };
         let dims = args.dims(x.num_dims());
         let n: usize = x.shape()[args.axis..].iter().product();
         let scale = 1.0 / n as f64;

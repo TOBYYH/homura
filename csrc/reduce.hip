@@ -18,33 +18,6 @@ using hmr::guarded;
 namespace hmr {
 namespace {
 
-// Rounds a float fold's result (in the computation type) to the dtype; with MEAN, divides it by
-// the count first.
-template <int DT, bool MEAN>
-struct RoundAcc {
-    using T = typename Elem<DT>::T;
-    using C = typename Comp<DT>::C;
-    __device__ T operator()(C a, int64_t count) const {
-        return down<DT>(MEAN ? mean_of_sum(a, count) : a);
-    }
-};
-
-struct I64Result {
-    using T = int64_t;
-    __device__ T operator()(int64_t a, int64_t) const { return a; }
-};
-
-struct TruthResult {
-    using T = uint8_t;
-    __device__ T operator()(uint32_t a, int64_t) const { return a != 0; }
-};
-
-template <int DT>
-struct BestValue {
-    using T = typename Elem<DT>::T;
-    __device__ T operator()(Best<DT> a, int64_t) const { return a.v; }
-};
-
 // The result of the arg reductions: the index and, if `values` is given, the value.
 template <int DT>
 struct ArgSink {
@@ -54,21 +27,6 @@ struct ArgSink {
     __device__ void put(int64_t o, Best<DT> a, int64_t) const {
         static_cast<int64_t *>(indices.data)[indices.offset + o] = a.i;
         if (has_values) static_cast<typename Elem<DT>::T *>(values.data)[values.offset + o] = a.v;
-    }
-};
-
-// The variance (or standard deviation) from the sum of squared deviations, in the computation
-// type: sq / divisor, the divisor (count - correction, at least 0) rounded to that type.
-template <int DT>
-struct VarResult {
-    using T = typename Elem<DT>::T;
-    using C = typename Comp<DT>::C;
-    C divisor;
-    bool take_sqrt;
-    __device__ T operator()(C sq, int64_t count) const {
-        // An empty reduction has no mean, whatever the correction.
-        C v = count == 0 ? C(NAN) : sq / divisor;
-        return down<DT>(take_sqrt ? acc_sqrt(v) : v);
     }
 };
 
@@ -191,17 +149,6 @@ hmr_status take_workspace(ReduceArgs &a, bool var, void *workspace, int64_t byte
 //   once per element, with the same operations in the same order (the same bits) as without;
 // - split: few long rows, whose maximum and sum are reductions of reduce.hpp (with chunks),
 //   then one thread per element writes the output (exp computed again).
-template <class A>
-struct RowMaxOp {
-    using Acc = A;
-    __device__ Acc combine(Acc a, Acc b) const { return b > a ? b : a; }
-};
-template <class A>
-struct RowSumOp {
-    using Acc = A;
-    __device__ Acc combine(Acc a, Acc b) const { return a + b; }
-};
-
 template <int DT, int G, int CACHE, bool LOG>
 __global__ void __launch_bounds__(kThreads)
     softmax_kernel(Operands<2> rows, int64_t nrows, int64_t n, int64_t so, int64_t si) {
@@ -217,50 +164,9 @@ __global__ void __launch_bounds__(kThreads)
         bool valid = r < nrows;
         int64_t o[2] = {0, 0};
         if (valid) offsets_n(rows, r, o);
-        int64_t len = valid ? n : 0;
-        C max = -INFINITY;
-        C sum = 0;
-        if constexpr (CACHE > 0) {
-            C v[CACHE];
-#pragma unroll
-            for (int j = 0; j < CACHE; ++j) {
-                int64_t k = lane + int64_t{j} * G;
-                v[j] = k < len ? up<DT>(src[o[1] + k * si]) : C(-INFINITY);
-                if (k < len) max = v[j] > max ? v[j] : max;
-            }
-            max = group_combine<G>(RowMaxOp<C>{}, max);
-#pragma unroll
-            for (int j = 0; j < CACHE; ++j) {
-                int64_t k = lane + int64_t{j} * G;
-                if (k < len) {
-                    C e = acc_exp(v[j] - max);
-                    sum += e;
-                    if constexpr (!LOG) v[j] = e;
-                }
-            }
-            sum = group_combine<G>(RowSumOp<C>{}, sum);
-            C log_sum = acc_log(sum);
-#pragma unroll
-            for (int j = 0; j < CACHE; ++j) {
-                int64_t k = lane + int64_t{j} * G;
-                if (k < len) {
-                    out[o[0] + k * so] = down<DT>(LOG ? v[j] - max - log_sum : v[j] / sum);
-                }
-            }
-        } else {
-            for (int64_t k = lane; k < len; k += G) {
-                C v = up<DT>(src[o[1] + k * si]);
-                max = v > max ? v : max;
-            }
-            max = group_combine<G>(RowMaxOp<C>{}, max);
-            for (int64_t k = lane; k < len; k += G) sum += acc_exp(up<DT>(src[o[1] + k * si]) - max);
-            sum = group_combine<G>(RowSumOp<C>{}, sum);
-            C log_sum = acc_log(sum);
-            for (int64_t k = lane; k < len; k += G) {
-                C x = up<DT>(src[o[1] + k * si]);
-                out[o[0] + k * so] = down<DT>(LOG ? x - max - log_sum : acc_exp(x - max) / sum);
-            }
-        }
+        softmax_row<G, CACHE, LOG, C>(
+            valid ? n : 0, lane, [=](int64_t k) { return up<DT>(src[o[1] + k * si]); },
+            [=](int64_t k, C y) { out[o[0] + k * so] = down<DT>(y); });
     }
 }
 
@@ -450,14 +356,16 @@ hmr_status hmr_reduce_workspace(const hmr_tensor_desc *kept, const hmr_tensor_de
     });
 }
 
-hmr_status hmr_test_reduce_plan(const hmr_tensor_desc *kept, const hmr_tensor_desc *red,
-                                int64_t *group, int64_t *splits, int64_t *chunk) {
+hmr_status hmr_reduce_plan(const hmr_tensor_desc *kept, const hmr_tensor_desc *red, int32_t var,
+                           int64_t *plan) {
     return guarded([&] {
         hmr::ReduceArgs a;
         if (hmr_status s = hmr::reduce_args(nullptr, *kept, *red, a)) return s;
-        *group = a.plan.group;
-        *splits = a.plan.splits;
-        *chunk = a.plan.chunk;
+        plan[0] = hmr::means_bytes(a.plan, var != 0) + hmr::plan_workspace(a.plan);
+        plan[1] = a.plan.group;
+        plan[2] = a.plan.splits;
+        plan[3] = a.plan.chunk;
+        plan[4] = a.plan.row;
         return HMR_OK;
     });
 }
@@ -554,16 +462,18 @@ hmr_status hmr_softmax_workspace(const hmr_tensor_desc *src_rows, int64_t n, int
     });
 }
 
-hmr_status hmr_test_softmax_plan(const hmr_tensor_desc *src_rows, int64_t n, int64_t src_stride,
-                                 int32_t *split, int32_t *group, int32_t *cache) {
+hmr_status hmr_softmax_plan(const hmr_tensor_desc *src_rows, int64_t n, int64_t src_stride,
+                            int64_t *plan) {
     return guarded([&] {
         hmr::Operands<2> rows{{*src_rows, *src_rows}};
         int64_t nrows = 0;
         if (hmr_status s = softmax_rows(rows, n, 0, src_stride, nrows)) return s;
+        bool empty = nrows == 0 || n == 0;
         hmr::SoftmaxPlan p = hmr::softmax_plan(*src_rows, n, src_stride);
-        *split = p.split;
-        *group = p.group;
-        *cache = p.cache;
+        plan[0] = empty ? 0 : hmr::softmax_workspace(p);
+        plan[1] = p.split;
+        plan[2] = p.group;
+        plan[3] = p.cache;
         return HMR_OK;
     });
 }

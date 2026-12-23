@@ -17,6 +17,12 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
+mod reduce;
+
+pub(crate) use reduce::{
+    COMBINE_KERNEL_NAME as REDUCE_COMBINE_KERNEL_NAME, KERNEL_NAME as REDUCE_KERNEL_NAME, RedPlan,
+};
+
 use super::context::Context;
 use super::copy::{buffer, dtype_code};
 use super::ir::{FusibleOp, Group, IrNode, NodePayload};
@@ -94,6 +100,92 @@ pub(crate) struct PwInfo {
     ins: [Option<PwLayout>; MAX_PW_INPUTS],
     /// The parts of a `concat` node (§21.5).
     pub(crate) concat: Option<Box<ConcatInfo>>,
+    /// The reduction a reduction or softmax node computes (§24.3).
+    pub(crate) red: Option<Box<RedInfo>>,
+    /// A row-level node in a reduction group: its layouts, recorded over the group's kept
+    /// dimensions, are lifted to the full domain with stride 0 along the reduced dimensions.
+    pub(crate) row: bool,
+}
+
+/// The shape of a reduction group (§24.3): the full domain (the reduced source's shape without
+/// size-1 dimensions), which of its dimensions are reduced, and the parts of the plan of its
+/// first reduction that every other one must share (the lanes per output and the fold row), or
+/// that restrict what joins (splitting, softmax).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RedShape {
+    pub(crate) full: Domain,
+    /// Bit `k`: dimension `k` of `full` is reduced (never 0).
+    pub(crate) mask: u8,
+    /// Lanes per output: 1, 32 or 256.
+    pub(crate) group: u16,
+    /// Elements per fold row (the last merged reduced dimension of the source; a softmax's
+    /// line length).
+    pub(crate) row: i64,
+    /// The reduced range is cut into chunks folded by separate blocks.
+    pub(crate) split: bool,
+    /// The group's reduction is a softmax (its only one).
+    pub(crate) softmax: bool,
+}
+
+impl RedShape {
+    /// The domain of the group's row-level values: the kept dimensions of `full`.
+    pub(crate) fn kept(&self) -> Domain {
+        let mut d = Domain {
+            ndim: 0,
+            sizes: [0; MAX_PW_DIMS],
+        };
+        for k in 0..self.full.ndim as usize {
+            if self.mask & (1 << k) == 0 {
+                d.sizes[d.ndim as usize] = self.full.sizes[k];
+                d.ndim += 1;
+            }
+        }
+        d
+    }
+
+    /// Layout `l` over the kept domain, lifted to the full domain (stride 0 where reduced).
+    pub(crate) fn lift(&self, l: &PwLayout) -> PwLayout {
+        let mut strides = [0i64; MAX_PW_DIMS];
+        let mut m = 0;
+        for (k, st) in strides.iter_mut().enumerate().take(self.full.ndim as usize) {
+            if self.mask & (1 << k) == 0 {
+                *st = l.strides[m];
+                m += 1;
+            }
+        }
+        PwLayout { strides, ..*l }
+    }
+}
+
+/// What a reduction node folds (float sources and results only, §24.3).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum RedOp {
+    Sum,
+    Mean,
+    Prod,
+    Max,
+    Min,
+    /// Variance with `correction` subtracted from the count, square-rooted for `std`.
+    Var {
+        correction: f64,
+        take_sqrt: bool,
+    },
+    Softmax {
+        log: bool,
+    },
+}
+
+/// The reduction of a reduction node: its group shape, op and the rest of the plan the
+/// precompiled kernel would use for it (`csrc/reduce.hpp`), which the fused kernel follows.
+#[derive(Clone, Debug)]
+pub(crate) struct RedInfo {
+    pub(crate) shape: RedShape,
+    pub(crate) op: RedOp,
+    /// Chunks of the reduced range and elements per chunk (1 and the range without a split).
+    pub(crate) splits: i64,
+    pub(crate) chunk: i64,
+    /// A softmax's elements per lane kept in registers (0: none).
+    pub(crate) cache: u8,
 }
 
 /// Where the parts of a `concat` node lie in its output. Its input `j` is part `j` in the
@@ -171,7 +263,107 @@ impl PwInfo {
             out: layout(out),
             ins,
             concat: None,
+            red: None,
+            row: false,
         })
+    }
+
+    /// The layouts of reduction `out = op(src)` over the dimensions of `src` selected by `mask`,
+    /// over the full domain (`src`'s shape without size-1 dimensions): `src` and, for a
+    /// reduction, `out` lifted (stride 0 along the reduced dimensions; `out` has the kept
+    /// dimensions, with or without the reduced ones as size 1), for a softmax `out` itself.
+    /// `plan` is the precompiled kernel's: lanes per output, fold row, chunks, chunk size and
+    /// the softmax cache. `None` like [`PwInfo::new`], or when no dimension of size above 1 is
+    /// reduced.
+    #[track_caller]
+    pub(crate) fn new_reduction(
+        kernel: &str,
+        out: &TensorData,
+        src: &TensorData,
+        mask: &[bool],
+        op: RedOp,
+        plan: [i64; 5],
+    ) -> Option<PwInfo> {
+        let mut info = PwInfo::new(kernel, src, &[src])?;
+        let shape = &src.layout.shape;
+        let softmax = matches!(op, RedOp::Softmax { .. });
+        let mut bits = 0u8;
+        let mut k = 0;
+        for (d, &size) in shape.iter().enumerate() {
+            if size != 1 {
+                if mask[d] {
+                    bits |= 1 << k;
+                }
+                k += 1;
+            }
+        }
+        if bits == 0 {
+            return None;
+        }
+        let b = buffer(kernel, out);
+        let ol = &out.layout;
+        let mut strides = [0i64; MAX_PW_DIMS];
+        let keepdim = ol.shape.len() == shape.len();
+        let (mut k, mut kept) = (0, 0);
+        for (d, &size) in shape.iter().enumerate() {
+            let od = if keepdim {
+                Some(d)
+            } else {
+                (!mask[d]).then_some(kept)
+            };
+            if !mask[d] {
+                kept += 1;
+            }
+            if size == 1 {
+                continue;
+            }
+            if softmax || !mask[d] {
+                strides[k] = ol.strides[od.expect("kept dimension")] as i64;
+            }
+            k += 1;
+        }
+        info.out = PwLayout {
+            id: b.id(),
+            offset: ol.offset as i64,
+            dtype: dtype_code(out.dtype),
+            strides,
+            ptr: b.ptr() as usize,
+        };
+        let [group, row, splits, chunk, cache] = plan;
+        info.red = Some(Box::new(RedInfo {
+            shape: RedShape {
+                full: info.domain,
+                mask: bits,
+                group: group as u16,
+                row,
+                split: splits > 1,
+                softmax,
+            },
+            op,
+            splits,
+            chunk,
+            cache: cache as u8,
+        }));
+        Some(info)
+    }
+
+    /// These layouts (of a pointwise node over the kept domain of `s`) lifted to its full
+    /// domain, for a row-level node of a reduction group (§24.3 rule 2).
+    pub(crate) fn lifted(&self, s: &RedShape) -> PwInfo {
+        debug_assert_eq!(self.domain, s.kept());
+        debug_assert!(self.concat.is_none() && self.red.is_none());
+        let mut ins = [None; MAX_PW_INPUTS];
+        for (slot, l) in ins.iter_mut().zip(&self.ins) {
+            *slot = l.as_ref().map(|l| s.lift(l));
+        }
+        PwInfo {
+            domain: s.full,
+            out: s.lift(&self.out),
+            ins,
+            concat: None,
+            red: None,
+            row: true,
+        }
     }
 
     /// The layouts of `out = concat(parts, dim)` (every part of `out`'s dtype, with `out`'s
@@ -255,6 +447,8 @@ impl PwInfo {
             out: map(&self.out),
             ins,
             concat: None,
+            red: None,
+            row: false,
         }
     }
 
@@ -303,6 +497,7 @@ enum Kind {
     Cast = 9,
     Fill = 10,
     Concat = 11,
+    Triangle = 12,
 }
 
 /// What code generation needs of one node: its kind, op code, operand and output dtypes, a flag
@@ -317,7 +512,8 @@ struct Op {
     imm: [u64; 2],
 }
 
-fn is_float(dt: i32) -> bool {
+#[track_caller]
+pub(crate) fn is_float(dt: i32) -> bool {
     matches!(
         dt,
         ffi::HMR_F16 | ffi::HMR_BF16 | ffi::HMR_F32 | ffi::HMR_F64
@@ -546,6 +742,25 @@ fn classify(node: &IrNode) -> Option<Op> {
             flag: 0,
             imm: [bits, 0],
         },
+        FusibleOp::Triangle {
+            diagonal,
+            upper,
+            matrix: [rows, cols],
+            ..
+        } => {
+            let dt_in = dt(0)?;
+            // The kernel finds the row and column from the element's index (§24.3 rule 6), with
+            // both sizes packed in one immediate.
+            let fits = rows < 1 << 31 && cols < 1 << 31 && dt_in == dt_out;
+            fits.then_some(Op {
+                kind: Kind::Triangle,
+                code: 0,
+                dt_in,
+                dt_out,
+                flag: u8::from(upper),
+                imm: [diagonal as u64, ((rows as u64) << 32) | cols as u64],
+            })?
+        }
         FusibleOp::Concat { .. } => {
             let c = pw.concat.as_ref()?;
             let ok = (0..c.parts as usize).all(|k| dt(k) == Some(dt_out));
@@ -567,6 +782,56 @@ fn classify(node: &IrNode) -> Option<Op> {
 #[track_caller]
 pub(crate) fn is_pointwise(node: &IrNode) -> bool {
     classify(node).is_some()
+}
+
+/// Reductions (counting a variance and a softmax as one) in one reduction group (§24.3 rule 4).
+pub(crate) const MAX_REDUCTIONS: usize = 4;
+
+/// Whether evaluating a recorded pointwise node again costs more than storing its value and
+/// loading it: F64 divisions, roots and transcendental functions, for which the device has no
+/// fast instructions. A reduction leaves a group that computes one per element to the store
+/// (`can_reduce_over` in the queue): it would evaluate it in each of its folds and once more
+/// for the elements that are stored. `pow(2)` is a product.
+#[track_caller]
+pub(crate) fn is_costly(node: &IrNode) -> bool {
+    let Some(op) = classify(node).filter(|op| op.dt_in == ffi::HMR_F64) else {
+        return false;
+    };
+    match op.kind {
+        Kind::Unary => (ffi::HMR_UNARY_EXP..=ffi::HMR_UNARY_GELU_TANH).contains(&op.code),
+        Kind::Binary | Kind::Constant | Kind::Scalar => match op.code {
+            ffi::HMR_BINARY_DIV => true,
+            ffi::HMR_BINARY_POW => op.kind != Kind::Constant || f64::from_bits(op.imm[0]) != 2.0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a recorded node is a `triu` / `tril`, whose fused code finds the row and column from
+/// the element's index in a pointwise domain: it stays out of reduction groups and of the parts
+/// a concat absorbs (§24.3 rule 6).
+#[track_caller]
+pub(crate) fn is_triangle(node: &IrNode) -> bool {
+    matches!(
+        node.payload,
+        NodePayload::Fusible(FusibleOp::Triangle { .. })
+    )
+}
+
+/// Whether a recorded node is a reduction a reduction group may hold (§24.3): layouts with a
+/// reduction recorded by `reduce`, `var` or `softmax`.
+#[track_caller]
+pub(crate) fn is_reduction(node: &IrNode) -> bool {
+    #[allow(irrefutable_let_patterns)] // `TestJit` exists in test builds only.
+    let NodePayload::Fusible(op) = &node.payload else {
+        return false;
+    };
+    node.pw.as_ref().is_some_and(|p| p.red.is_some())
+        && matches!(
+            op,
+            FusibleOp::Reduce { .. } | FusibleOp::Var { .. } | FusibleOp::Softmax { .. }
+        )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,19 +918,41 @@ pub(crate) enum Plan {
     /// limits).
     PerNode,
     Fused(Box<FusedPlan>),
+    /// A reduction group's kernel (§24.4).
+    Reduce(Box<RedPlan>),
 }
+
+/// The symbol of a pointwise plan's kernel.
+pub(crate) const POINTWISE_KERNEL_NAME: &str = "homura_fused_pointwise";
 
 /// Plans the submission of a pointwise group of two or more nodes. `stored_outside(n)` tells
 /// whether node `n`'s output is held by user code or autograd, or read by the operation that
 /// closes the group (R215).
 #[track_caller]
 pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Plan {
+    if let super::ir::GroupKind::Reduction(_) = group.kind {
+        return reduce::plan_reduction(group, stored_outside);
+    }
+    plan_pointwise(group, stored_outside)
+}
+
+/// The elementwise plan of a group: of a pointwise group, or of a reduction group whose
+/// reductions are all dead (what is left are nodes over its full domain).
+#[track_caller]
+fn plan_pointwise(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Plan {
+    // Every group of two or more nodes passes here, so the working sets of a group's size are
+    // arrays: each allocation avoided is about 1 % of a two-operation chain's host time (R246).
     let nodes = &group.nodes;
     let count = nodes.len();
+    if count > MAX_FUSED_STORES {
+        debug_assert!(false, "internal error: group over its node limit");
+        return Plan::PerNode;
+    }
     let mut ops = Vec::with_capacity(count);
     for node in nodes {
         match classify(node) {
-            Some(op) => ops.push(op),
+            Some(op) => ops.push(Some(op)),
+            None if is_reduction(node) => ops.push(None),
             None => return Plan::PerNode,
         }
     }
@@ -715,7 +1002,7 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
     }
 
     // Stores: outputs needed after the group, unless a later node overwrites them in place.
-    let mut stored = vec![false; count];
+    let mut stored = [false; MAX_FUSED_STORES];
     for i in 0..count {
         let out = pw(i).out;
         let superseded = (i + 1..count).any(|j| {
@@ -731,7 +1018,7 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
         stored[i] = !superseded && stored_outside(&nodes[i]);
     }
     // Needed nodes: stored ones and everything they read, transitively.
-    let mut needed = stored.clone();
+    let mut needed = stored;
     for i in (0..count).rev() {
         if !needed[i] {
             continue;
@@ -749,12 +1036,19 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
         _ => {}
     }
 
-    let mut index = vec![u8::MAX; count];
+    let mut index = [u8::MAX; MAX_FUSED_STORES];
     let mut plan_nodes = Vec::with_capacity(live.len());
     // External inputs, distinct by layout and by the elements that read them.
-    let mut ext_layouts: Vec<(PwLayout, Option<u8>)> = Vec::new();
+    let mut ext_layouts: Vec<(PwLayout, Option<u8>)> = Vec::with_capacity(group.ext.len());
     for (p, &i) in live.iter().enumerate() {
         index[i] = p as u8;
+        let Some(op) = ops[i] else {
+            debug_assert!(
+                false,
+                "internal error: live reduction in an elementwise plan"
+            );
+            return Plan::PerNode;
+        };
         let mut args = [Arg::Ext(0); MAX_PW_INPUTS];
         let mut nargs = 0u8;
         for s in srcs[i].iter().flatten() {
@@ -774,17 +1068,12 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
             nargs += 1;
         }
         plan_nodes.push(PlanNode {
-            op: ops[i],
+            op,
             args,
             nargs,
             place: place(i),
         });
     }
-    let store_list: Vec<(u8, (PwLayout, Option<u8>))> = live
-        .iter()
-        .filter(|&&i| stored[i])
-        .map(|&i| (index[i], (pw(i).out, place(i))))
-        .collect();
     // Concat parts, when a live node computes on some of them only.
     let regions = concat_node
         .filter(|&c| live.iter().any(|&i| i == c || place(i).is_some()))
@@ -796,21 +1085,30 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
         ext_layouts.len() <= group.ext.len() && group.ext.len() <= MAX_FUSED_INPUTS,
         "internal error: fused group over its input limit"
     );
-    if ext_layouts.len() > MAX_FUSED_INPUTS || store_list.len() > MAX_FUSED_STORES {
+    if ext_layouts.len() > MAX_FUSED_INPUTS {
         return Plan::PerNode;
     }
+
+    // The tensors, with the strides of their merged dimensions and their kinds set below.
+    let tensor = |l: &PwLayout, at: Option<u8>| Tensor {
+        dtype: l.dtype,
+        kind: TensorKind::Strided,
+        ptr: l.element_ptr(),
+        strides: [0; MAX_PW_DIMS],
+        place: at,
+    };
+    let mut ext: Vec<Tensor> = ext_layouts.iter().map(|(l, at)| tensor(l, *at)).collect();
+    let store_nodes = || live.iter().copied().filter(|&i| stored[i]);
+    let mut stores: Vec<(u8, Tensor)> = Vec::with_capacity(live.len());
+    stores.extend(store_nodes().map(|i| (index[i], tensor(&pw(i).out, place(i)))));
 
     // Merge neighbouring dimensions that are contiguous with each other in every tensor; a
     // concat's dimension stays alone (its coordinate picks the part).
     let nd = domain.ndim as usize;
-    let all: Vec<&(PwLayout, Option<u8>)> = ext_layouts
-        .iter()
-        .chain(store_list.iter().map(|(_, l)| l))
-        .collect();
+    let layouts = || (ext_layouts.iter().map(|(l, _)| l)).chain(store_nodes().map(|i| &pw(i).out));
     let axis = regions.map(|c| c.axis as usize);
     let mut maxis = 0usize;
     let mut sizes = [0i64; MAX_PW_DIMS];
-    let mut strides = vec![[0i64; MAX_PW_DIMS]; all.len()];
     let mut mnd = 0usize;
     for d in 0..nd {
         let size = domain.sizes[d];
@@ -818,24 +1116,20 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
         if axis == Some(d) {
             maxis = mnd;
         }
-        if mnd > 0
+        let joins = mnd > 0
             && !alone
-            && all
-                .iter()
-                .enumerate()
-                .all(|(t, (l, _))| l.strides[d].checked_mul(size) == Some(strides[t][mnd - 1]))
-        {
+            && layouts()
+                .zip(ext.iter().chain(stores.iter().map(|(_, t)| t)))
+                .all(|(l, t)| l.strides[d].checked_mul(size) == Some(t.strides[mnd - 1]));
+        if joins {
             sizes[mnd - 1] *= size;
-            for (t, (l, _)) in all.iter().enumerate() {
-                strides[t][mnd - 1] = l.strides[d];
-            }
-            continue;
+        } else {
+            sizes[mnd] = size;
+            mnd += 1;
         }
-        sizes[mnd] = size;
-        for (t, (l, _)) in all.iter().enumerate() {
-            strides[t][mnd] = l.strides[d];
+        for (l, t) in layouts().zip(ext.iter_mut().chain(stores.iter_mut().map(|(_, t)| t))) {
+            t.strides[mnd - 1] = l.strides[d];
         }
-        mnd += 1;
     }
     let mut contiguous = [0i64; MAX_PW_DIMS];
     let mut acc = 1i64;
@@ -852,24 +1146,11 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
             TensorKind::Strided
         }
     };
-    let tensors: Vec<Tensor> = all
-        .iter()
-        .zip(&strides)
-        .map(|((l, at), st)| Tensor {
-            dtype: l.dtype,
-            kind: kind_of(st),
-            ptr: l.element_ptr(),
-            strides: *st,
-            place: *at,
-        })
-        .collect();
-    let (ext, store_tensors) = tensors.split_at(ext_layouts.len());
-    let stores: Vec<(u8, Tensor)> = store_list
-        .iter()
-        .zip(store_tensors)
-        .map(|((p, _), t)| (*p, t.clone()))
-        .collect();
-    let strided = tensors.iter().any(|t| t.kind == TensorKind::Strided);
+    for t in ext.iter_mut().chain(stores.iter_mut().map(|(_, t)| t)) {
+        t.kind = kind_of(&t.strides);
+    }
+    let tensors = || ext.iter().chain(stores.iter().map(|(_, t)| t));
+    let strided = tensors().any(|t| t.kind == TensorKind::Strided);
     // No vector path with arithmetic on 8- and 16-bit integers: the device compiler (ROCm 10.2
     // hipRTC, gfx1201) combines the four lanes of `x + x` on I16 into 64-bit shifts and leaves
     // two stray bits of a neighbouring lane in the result (§22, found by the random programs of
@@ -881,12 +1162,11 @@ pub(crate) fn plan_group(group: &Group, stored_outside: impl Fn(&IrNode) -> bool
     let vec4 = !strided
         && regions.is_none()
         && !narrow_math
-        && tensors
-            .iter()
+        && tensors()
             .all(|t| t.kind == TensorKind::Uniform || t.ptr % (4 * elem_bytes(t.dtype)) == 0);
     let mut plan = FusedPlan {
         nodes: plan_nodes,
-        ext: ext.to_vec(),
+        ext,
         stores,
         ndim: if strided || regions.is_some() { mnd } else { 0 },
         sizes,
@@ -918,9 +1198,10 @@ impl FusedPlan {
     }
 
     fn encode_signature(&self) -> Box<[u8]> {
-        let mut s = Vec::with_capacity(
-            8 + 2 * self.ext.len() + 3 * self.stores.len() + 9 * self.nodes.len(),
-        );
+        // Exact, so that the box takes the buffer as it is.
+        let args: usize = self.nodes.iter().map(|n| n.nargs as usize).sum();
+        let len = 8 + 3 * self.ext.len() + 4 * self.stores.len() + 7 * self.nodes.len() + args;
+        let mut s = Vec::with_capacity(len);
         s.extend_from_slice(&[
             SIGNATURE_VERSION,
             u8::from(self.vec4),
@@ -953,6 +1234,7 @@ impl FusedPlan {
                 s.push(arg_code(*a));
             }
         }
+        debug_assert_eq!(s.len(), len);
         s.into_boxed_slice()
     }
 
@@ -1091,45 +1373,8 @@ impl FusedPlan {
         }
         // Immediates, converted once.
         for (j, n) in self.nodes.iter().enumerate() {
-            let op = &n.op;
-            match op.kind {
-                Kind::Constant => {
-                    let _ = writeln!(
-                        s,
-                        "  const {} k{j} = g_reg<{}>(g_bits<{}>(a.w[{w}]));",
-                        reg_type(op.dt_in),
-                        op.dt_in,
-                        op.dt_in
-                    );
-                }
-                Kind::Scalar | Kind::Fused2 | Kind::Fused3 => {
-                    let _ = writeln!(
-                        s,
-                        "  const {} k{j} = static_cast<{}>(__longlong_as_double((long long)a.w[{w}]));",
-                        reg_type(op.dt_in),
-                        reg_type(op.dt_in)
-                    );
-                }
-                Kind::WhereConstant => {
-                    let t = op.dt_out;
-                    let _ = writeln!(
-                        s,
-                        "  const {r} kx{j} = g_reg<{t}>(g_bits<{t}>(a.w[{w}]));\n  const {r} ky{j} = g_reg<{t}>(g_bits<{t}>(a.w[{}]));",
-                        w + 1,
-                        r = reg_type(t)
-                    );
-                }
-                Kind::Fill => {
-                    let t = op.dt_out;
-                    let _ = writeln!(
-                        s,
-                        "  const {} k{j} = g_reg<{t}>(g_bits<{t}>(a.w[{w}]));",
-                        reg_type(t)
-                    );
-                }
-                _ => {}
-            }
-            w += imm_words(op.kind);
+            emit_immediates(s, j, &n.op, w);
+            w += imm_words(n.op.kind);
         }
         debug_assert_eq!(w, nw);
         // Uniform inputs are read once.
@@ -1158,6 +1403,9 @@ impl FusedPlan {
                 let _ = writeln!(s, "      V4<{}> o{k};", storage_type(t.dtype));
             }
             s.push_str("#pragma unroll\n      for (int e = 0; e < 4; ++e) {\n");
+            if self.nodes.iter().any(|n| n.op.kind == Kind::Triangle) {
+                s.push_str("        const long i = i0 + e;\n");
+            }
             self.emit_body(s, "        ", |k, t| match t.kind {
                 TensorKind::Uniform => format!("u{k}"),
                 _ => format!("l{k}.v[e]"),
@@ -1168,7 +1416,13 @@ impl FusedPlan {
             s.push_str("      }\n");
             for (k, (_, t)) in self.stores.iter().enumerate() {
                 let ty = storage_type(t.dtype);
-                let _ = writeln!(s, "      *reinterpret_cast<V4<{ty}> *>(q{k} + i0) = o{k};");
+                // One element of memory, whatever the domain (the value read broadcast): the
+                // others lie outside the tensor (R252).
+                if t.kind == TensorKind::Uniform {
+                    let _ = writeln!(s, "      if (g == 0) q{k}[0] = o{k}.v[0];");
+                } else {
+                    let _ = writeln!(s, "      *reinterpret_cast<V4<{ty}> *>(q{k} + i0) = o{k};");
+                }
             }
             s.push_str("    } else {\n      for (int e = 0; e < 4; ++e) {\n");
             s.push_str("        const long i = i0 + e < n ? i0 + e : n - 1;\n");
@@ -1177,9 +1431,14 @@ impl FusedPlan {
                 _ => format!("p{k}[i]"),
             });
             for (k, (p, t)) in self.stores.iter().enumerate() {
+                let end = if t.kind == TensorKind::Uniform {
+                    "1"
+                } else {
+                    "n"
+                };
                 let _ = writeln!(
                     s,
-                    "        if (i0 + e < n) q{k}[i0 + e] = g_raw<{}>(v{p});",
+                    "        if (i0 + e < {end}) q{k}[i0 + e] = g_raw<{}>(v{p});",
                     t.dtype
                 );
             }
@@ -1299,40 +1558,157 @@ impl FusedPlan {
             if n.place != at {
                 continue;
             }
-            let a = |i: usize| arg_expr(n.args[i]);
-            let op = &n.op;
-            let (dt, c) = (op.dt_in, op.code);
-            let expr = match op.kind {
-                Kind::Unary => format!("g_un<{c}, {dt}>({})", a(0)),
-                Kind::Binary => format!("g_bin<{c}, {dt}>({}, {})", a(0), a(1)),
-                Kind::Constant if op.flag != 0 => format!("g_bin<{c}, {dt}>(k{j}, {})", a(0)),
-                Kind::Constant => format!("g_bin<{c}, {dt}>({}, k{j})", a(0)),
-                Kind::Scalar => format!("ScalarOp<{dt}>::f({}, k{j}, {})", a(0), op.flag),
-                Kind::Fused2 => format!(
-                    "Fused2<{c}, {dt}>::f({}, {}, k{j}, {})",
-                    a(0),
-                    a(1),
-                    if op.flag != 0 { "true" } else { "false" }
-                ),
-                Kind::Fused3 => format!("Fused3<{c}, {dt}>::f({}, {}, {}, k{j})", a(0), a(1), a(2)),
-                Kind::Where => format!("({} != 0 ? {} : {})", a(0), a(1), a(2)),
-                Kind::WhereConstant => match op.flag {
-                    1 => format!("({} != 0 ? kx{j} : {})", a(0), a(1)),
-                    2 => format!("({} != 0 ? {} : ky{j})", a(0), a(1)),
-                    _ => format!("({} != 0 ? kx{j} : ky{j})", a(0)),
-                },
-                Kind::Cast => format!(
-                    "g_reg<{o}>(convert<{o}, {i}>(g_raw<{i}>({})))",
-                    a(0),
-                    o = op.dt_out,
-                    i = op.dt_in
-                ),
-                Kind::Fill => format!("k{j}"),
-                // Computed per part (`emit_kernel`).
-                Kind::Concat => "vc".to_string(),
-            };
-            let _ = writeln!(s, "{ind}const {} v{j} = {expr};", reg_type(op.dt_out));
+            let cast = cast_form(
+                &n.op,
+                n.args[0],
+                j,
+                |p| Some(self.nodes[p].op),
+                || self.nodes.iter().map(|m| &m.args[..m.nargs as usize]),
+            );
+            let expr = node_expr(j, &n.op, cast, |i| arg_expr(n.args[i]));
+            let _ = writeln!(s, "{ind}const {} v{j} = {expr};", reg_type(n.op.dt_out));
         }
+    }
+}
+
+/// Declares the immediates of plan node `j` (op `op`), read from argument word `w` on.
+fn emit_immediates(s: &mut String, j: usize, op: &Op, w: usize) {
+    match op.kind {
+        Kind::Constant => {
+            let _ = writeln!(
+                s,
+                "  const {} k{j} = g_reg<{}>(g_bits<{}>(a.w[{w}]));",
+                reg_type(op.dt_in),
+                op.dt_in,
+                op.dt_in
+            );
+        }
+        Kind::Scalar | Kind::Fused2 | Kind::Fused3 => {
+            let _ = writeln!(
+                s,
+                "  const {} k{j} = static_cast<{}>(__longlong_as_double((long long)a.w[{w}]));",
+                reg_type(op.dt_in),
+                reg_type(op.dt_in)
+            );
+        }
+        Kind::WhereConstant => {
+            let t = op.dt_out;
+            let _ = writeln!(
+                s,
+                "  const {r} kx{j} = g_reg<{t}>(g_bits<{t}>(a.w[{w}]));\n  const {r} ky{j} = g_reg<{t}>(g_bits<{t}>(a.w[{}]));",
+                w + 1,
+                r = reg_type(t)
+            );
+        }
+        Kind::Fill => {
+            let t = op.dt_out;
+            let _ = writeln!(
+                s,
+                "  const {} k{j} = g_reg<{t}>(g_bits<{t}>(a.w[{w}]));",
+                reg_type(t)
+            );
+        }
+        Kind::Triangle => {
+            let _ = writeln!(
+                s,
+                "  const long kd{j} = (long)a.w[{w}];\n  const long kc{j} = (long)(a.w[{v}] & 0xffffffffUL);\n  const long kr{j} = (long)(a.w[{v}] >> 32);",
+                v = w + 1
+            );
+        }
+        _ => {}
+    }
+}
+
+/// How a conversion is written. The registers of F16 and BF16 values are `float`s that may hold
+/// more than the dtype does, so a conversion rounds what it reads and what it gives; the device
+/// compiler can't drop a rounding that changes nothing (`f32_to_f16` hides its operand).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CastForm {
+    /// Both roundings.
+    Full,
+    /// To F32 or F64 from a half precision value that its register holds rounded: the register.
+    Widen,
+    /// From F32 to half precision, read by no node: the stores round it, once.
+    Stored,
+}
+
+/// The form of plan node `j` (op `op` with first operand `arg`), among nodes with the ops
+/// `node_op(p)` (`None` for a reduction) and the operands `operands()`.
+fn cast_form<'a, I: Iterator<Item = &'a [Arg]>>(
+    op: &Op,
+    arg: Arg,
+    j: usize,
+    node_op: impl Fn(usize) -> Option<Op>,
+    operands: impl Fn() -> I,
+) -> CastForm {
+    let half = |dt: i32| matches!(dt, ffi::HMR_F16 | ffi::HMR_BF16);
+    if op.kind != Kind::Cast {
+        return CastForm::Full;
+    }
+    if half(op.dt_in) && matches!(op.dt_out, ffi::HMR_F32 | ffi::HMR_F64) {
+        // A loaded element is exact, and so is a conversion's result: another node reads it here.
+        let exact = match arg {
+            Arg::Ext(_) => true,
+            Arg::Node(p) => node_op(p as usize).is_some_and(|o| o.kind == Kind::Cast),
+        };
+        if exact {
+            return CastForm::Widen;
+        }
+    }
+    let read = || {
+        operands()
+            .flatten()
+            .any(|a| matches!(*a, Arg::Node(p) if p as usize == j))
+    };
+    if op.dt_in == ffi::HMR_F32 && half(op.dt_out) && !read() {
+        return CastForm::Stored;
+    }
+    CastForm::Full
+}
+
+/// The expression of plan node `j` (op `op`, a conversion in the form `cast`) over its operands
+/// (`a(i)` gives operand `i`).
+fn node_expr(j: usize, op: &Op, cast: CastForm, a: impl Fn(usize) -> String) -> String {
+    let (dt, c) = (op.dt_in, op.code);
+    match op.kind {
+        Kind::Unary => format!("g_un<{c}, {dt}>({})", a(0)),
+        Kind::Binary => format!("g_bin<{c}, {dt}>({}, {})", a(0), a(1)),
+        Kind::Constant if op.flag != 0 => format!("g_bin<{c}, {dt}>(k{j}, {})", a(0)),
+        Kind::Constant => format!("g_bin<{c}, {dt}>({}, k{j})", a(0)),
+        Kind::Scalar => format!("ScalarOp<{dt}>::f({}, k{j}, {})", a(0), op.flag),
+        Kind::Fused2 => format!(
+            "Fused2<{c}, {dt}>::f({}, {}, k{j}, {})",
+            a(0),
+            a(1),
+            if op.flag != 0 { "true" } else { "false" }
+        ),
+        Kind::Fused3 => format!("Fused3<{c}, {dt}>::f({}, {}, {}, k{j})", a(0), a(1), a(2)),
+        Kind::Where => format!("({} != 0 ? {} : {})", a(0), a(1), a(2)),
+        Kind::WhereConstant => match op.flag {
+            1 => format!("({} != 0 ? kx{j} : {})", a(0), a(1)),
+            2 => format!("({} != 0 ? {} : ky{j})", a(0), a(1)),
+            _ => format!("({} != 0 ? kx{j} : ky{j})", a(0)),
+        },
+        Kind::Cast if cast != CastForm::Full => {
+            format!("static_cast<{}>({})", reg_type(op.dt_out), a(0))
+        }
+        Kind::Cast => format!(
+            "g_reg<{o}>(convert<{o}, {i}>(g_raw<{i}>({})))",
+            a(0),
+            o = op.dt_out,
+            i = op.dt_in
+        ),
+        Kind::Fill => format!("k{j}"),
+        // Row `(i / cols) % rows` and column `i % cols` of element `i` (the domain is
+        // the output's shape without size-1 dimensions, in the same order).
+        Kind::Triangle => format!(
+            "((i % kc{j}) - (i / kc{j}) % kr{j} {} kd{j} ? {} : ({})0)",
+            if op.flag != 0 { ">=" } else { "<=" },
+            a(0),
+            reg_type(op.dt_out)
+        ),
+        // Computed per part (`emit_kernel`).
+        Kind::Concat => "vc".to_string(),
     }
 }
 
@@ -1346,7 +1722,7 @@ fn arg_expr(a: Arg) -> String {
 fn imm_words(kind: Kind) -> usize {
     match kind {
         Kind::Constant | Kind::Scalar | Kind::Fused2 | Kind::Fused3 | Kind::Fill => 1,
-        Kind::WhereConstant => 2,
+        Kind::WhereConstant | Kind::Triangle => 2,
         _ => 0,
     }
 }

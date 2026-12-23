@@ -12,7 +12,7 @@ use std::thread::ThreadId;
 use super::context::Context;
 use super::copy::{MAX_DIMS, buffer_arc};
 use super::ffi;
-use super::fusion::{Domain, Plan, PwInfo, PwLayout};
+use super::fusion::{Domain, Plan, PwInfo, PwLayout, RedShape};
 use super::memory::{BufferId, DeviceBuffer};
 use crate::backend::Fused;
 use crate::ops::{BinaryOp, ReduceOp, UnaryOp};
@@ -333,6 +333,8 @@ pub(crate) enum FusibleOp {
         src: CompactDesc,
         diagonal: i64,
         upper: bool,
+        /// The sizes of the last two dimensions (the fused kernel's row and column).
+        matrix: [i64; 2],
     },
     Fill {
         dst: CompactDesc,
@@ -430,8 +432,9 @@ pub(crate) struct IrNode {
     pub(crate) reads: InlineVec<BufferAccess, 4>,
     pub(crate) writes: InlineVec<BufferAccess, 2>,
     pub(crate) outputs: InlineVec<OutputSlot, 2>,
-    /// Logical layouts of a P1 elementwise node, `None` for every other node and with fusion
-    /// off (M5 step 3, §21.3): `reads[k]` is the access of input `k`, `writes[0]` of the output.
+    /// Logical layouts of a P1 elementwise node or a fusible reduction, `None` for every other
+    /// node and with fusion off (M5 step 3, §21.3; step 4, §24.3): `reads[k]` is the access of
+    /// input `k`, `writes[0]` of the output.
     pub(crate) pw: Option<PwInfo>,
     /// The part of its group's concat this node computes (absorbed with its group, §21.5).
     pub(crate) place: Option<u8>,
@@ -466,6 +469,17 @@ pub(crate) enum GroupKind {
     Single,
     /// P1 elementwise nodes over one domain, submitted as one fused kernel.
     Pointwise(Domain),
+    /// Reductions (or one softmax) over one shape with elementwise nodes over its full domain
+    /// (element level) or its kept dimensions (row level, layouts lifted), submitted as one
+    /// fused kernel (two for a split plan; §24.3).
+    Reduction(RedShape),
+}
+
+impl GroupKind {
+    /// Whether the group's nodes carry layouts and are planned as one fused kernel.
+    pub(crate) fn is_fused(self) -> bool {
+        !matches!(self, GroupKind::Single)
+    }
 }
 
 /// A group of nodes recorded by one thread (`owner`). Groups of different threads never merge
@@ -536,7 +550,7 @@ impl Group {
         for w in node.writes.iter() {
             self.writes.push(w.range());
         }
-        if let (GroupKind::Pointwise(_), Some(pw)) = (self.kind, &node.pw) {
+        if let (true, Some(pw)) = (self.kind.is_fused(), &node.pw) {
             let concat = pw.concat.is_some();
             for k in 0..super::fusion::MAX_PW_INPUTS {
                 let Some(l) = pw.input(k) else { continue };
@@ -704,6 +718,7 @@ pub(super) fn submit_fusible(ctx: &Context, op: &FusibleOp) -> Result<(), super:
             src,
             diagonal,
             upper,
+            ..
         } => {
             let o = out.to_ffi();
             let s = src.to_ffi();

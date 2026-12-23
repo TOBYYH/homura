@@ -350,6 +350,13 @@ hmr_status hmr_random_int(hmr_context_t ctx, const hmr_tensor_desc *out, uint64_
 hmr_status hmr_reduce_workspace(const hmr_tensor_desc *kept, const hmr_tensor_desc *red,
                                 int32_t var, int64_t *bytes);
 
+/* The plan hmr_reduce / hmr_var / hmr_arg_reduce choose for a reduction, for the fused reductions
+ * of M5 step 4, which fold in the same order: plan[0] the workspace bytes (as
+ * hmr_reduce_workspace), plan[1] the lanes per output (1, 32 or 256), plan[2] the chunks of the
+ * reduced range, plan[3] their size, plan[4] the size of the last (merged) reduced dimension. */
+hmr_status hmr_reduce_plan(const hmr_tensor_desc *kept, const hmr_tensor_desc *red, int32_t var,
+                           int64_t *plan);
+
 /* cpu::reduce: floats sum, multiply and average in f64; integers and bools sum and multiply
  * into I64 (wrapping); max and min keep the dtype (the first NaN wins, then the first of equal
  * values); all and any give BOOL (U8 for U8). Max and min need a nonempty reduction. */
@@ -375,6 +382,11 @@ hmr_status hmr_arg_reduce(hmr_context_t ctx, const hmr_tensor_desc *values,
  * need a workspace of hmr_softmax_workspace bytes (NULL when it is 0). */
 hmr_status hmr_softmax_workspace(const hmr_tensor_desc *src_rows, int64_t n, int64_t src_stride,
                                  int64_t *bytes);
+/* The plan hmr_softmax chooses: plan[0] the workspace bytes (as hmr_softmax_workspace), plan[1]
+ * whether it splits its rows, plan[2] the lanes per row, plan[3] the elements a lane keeps in
+ * registers (0: none). */
+hmr_status hmr_softmax_plan(const hmr_tensor_desc *src_rows, int64_t n, int64_t src_stride,
+                            int64_t *plan);
 hmr_status hmr_softmax(hmr_context_t ctx, const hmr_tensor_desc *out_rows,
                        const hmr_tensor_desc *src_rows, int64_t n, int64_t out_stride,
                        int64_t src_stride, int32_t log, void *workspace,
@@ -912,10 +924,6 @@ hmr_status hmr_jit_launch(hmr_context_t ctx, hmr_kernel_t kernel, const uint32_t
  * reductions, indexing, pooling, matrix product, convolution and batch norm entries above)
  * fail before queueing any work, as their HIP call would: with hipErrorOutOfMemory if
  * out_of_memory is nonzero, else with hipErrorInvalidHandle (review round 124, R148 and R149).
- * hmr_test_reduce_plan(): the plan hmr_reduce chooses for a reduction (csrc/reduce.hpp): the
- * lanes per output, the number of chunks of the reduced range and their size, to test that the
- * tests reach every path. hmr_test_softmax_plan(): the same for hmr_softmax: whether it splits
- * its rows, the lanes per row and the elements a lane keeps in registers (0: none).
  * hmr_test_index_value(): the second step of hmr_index_check alone: if slot[0] (a logical
  * position of `index`, set by the caller) isn't UINT64_MAX, writes the value there to slot[1], to
  * test positions far beyond what a check could reach in a test (2^60 and more, in views with
@@ -956,10 +964,6 @@ void hmr_test_fail_stream_create(int32_t n);
 void hmr_test_fail_after_probe(int32_t n);
 void hmr_test_fail_properties(int32_t n);
 void hmr_test_fail_data(int32_t n, int32_t out_of_memory);
-hmr_status hmr_test_reduce_plan(const hmr_tensor_desc *kept, const hmr_tensor_desc *red,
-                                int64_t *group, int64_t *splits, int64_t *chunk);
-hmr_status hmr_test_softmax_plan(const hmr_tensor_desc *src_rows, int64_t n, int64_t src_stride,
-                                 int32_t *split, int32_t *group, int32_t *cache);
 hmr_status hmr_test_index_value(hmr_context_t ctx, const hmr_tensor_desc *index,
                                 uint64_t *slot);
 void hmr_test_wide_pool(int32_t on);

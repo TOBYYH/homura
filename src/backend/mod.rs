@@ -21,7 +21,7 @@ mod dispatch_tests;
 use crate::ops::{BinaryOp, Conv2dGeometry, Pool2d, ReduceOp, UnaryOp};
 use crate::storage::AllocError;
 use crate::tensor::{Tensor, TensorData};
-use crate::{DType, Device, Element, Scalar};
+use crate::{DType, Device, Element, Scalar, Shape};
 
 /// Panics for a ROCm kernel in a build without the `rocm` feature (with it, every kernel has a
 /// ROCm implementation since M4 step 5b).
@@ -200,6 +200,24 @@ fn rocm_result(
 pub(crate) fn copy(dst: &TensorData, src: &TensorData) {
     if let Err(f) = copy_unreported(dst, src) {
         f.raise()
+    }
+}
+
+/// [`copy`] for an elementwise operation that reads `dst` expanded to `shape`: ROCm's fusion
+/// may do the copy in that operation's kernel.
+#[track_caller]
+pub(crate) fn copy_for(dst: &TensorData, src: &TensorData, shape: &Shape) {
+    match dst.device() {
+        #[cfg(feature = "rocm")]
+        Device::Rocm(_) => {
+            if let Err(f) = rocm_result(rocm::try_copy_for(dst, src, shape), dst) {
+                f.raise()
+            }
+        }
+        _ => {
+            let _ = shape;
+            copy(dst, src)
+        }
     }
 }
 

@@ -7,7 +7,8 @@
 //! The generator covers what decides grouping: view inputs (transposed, narrowed, broadcast,
 //! strided), transposed views of intermediates, in-place writes (also through views), scalars
 //! and constants, fills, casts, early drops of intermediates, several independent lanes
-//! (more than the per-thread limit of open groups) and lanes of one shape that later meet.
+//! (more than the per-thread limit of open groups), lanes of one shape that later meet, and
+//! operands of another dtype, converted for the operation, broadcast along either dimension.
 //!
 //! Two modes:
 //! - [`Mode::Bits`]: F32 / F64 / integer / Bool lanes on random bit patterns (special values
@@ -80,6 +81,20 @@ pub enum Bin {
     Min,
 }
 
+/// A reduction (of floats, or an extremum of integers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Red {
+    Sum,
+    Mean,
+    /// Over one dimension only.
+    Prod,
+    /// Over both dimensions only (over one it also returns indices, which never fuses).
+    Max,
+    Min,
+    Var,
+    Std,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ins {
     Input {
@@ -118,6 +133,10 @@ pub enum Ins {
     Concat([usize; 5], u8, u8),
     /// `slot.expand([rows, cols])` of a slot with a dimension of size 1 (a view).
     Expand(usize, usize, usize),
+    /// `slot` reduced over its rows (bit 0) and columns (bit 1), kept with size 1.
+    Reduce(Red, usize, u8),
+    /// `slot.softmax(dim)`, or `log_softmax`.
+    Softmax(usize, u8, bool),
     /// Releases the slot's tensor before the end of the program.
     Drop(usize),
 }
@@ -166,6 +185,20 @@ const SHAPES: [(usize, usize); 10] = [
     (256, 320),
 ];
 
+/// The shapes of programs with reductions: also long rows and long columns, whose sums split.
+const REDUCTION_SHAPES: [(usize, usize); 10] = [
+    (1, 7),
+    (5, 5),
+    (3, 17),
+    (37, 37),
+    (8, 64),
+    (64, 96),
+    (129, 129),
+    (300, 2),
+    (8192, 8),
+    (2, 20_000),
+];
+
 /// The exact-mode magnitude limit: integers up to 256 are exact in BF16.
 const EXACT_MAG: f64 = 128.0;
 
@@ -175,6 +208,7 @@ struct Gen {
     ins: Vec<Ins>,
     meta: Vec<Meta>,
     cpu_bitwise: bool,
+    reductions: bool,
 }
 
 impl Gen {
@@ -457,10 +491,198 @@ impl Gen {
         }
     }
 
+    /// A softmax of a lane slot, or a reduction of one, up to two operations on the reduced
+    /// values (row-level work of a reduction group), and usually their broadcast back to the
+    /// lane's shape for later operations; the reduced tensor is often dropped then.
+    fn reduce_step(&mut self, lane: usize, shape: (usize, usize)) {
+        let exact = self.mode == Mode::Exact;
+        let Some(a) = self.pick(lane, shape, |m| m.dtype != DType::Bool) else {
+            return;
+        };
+        let m = self.meta[a];
+        let is_float = m.dtype.is_floating_point();
+        let id = self.meta.len();
+        let out = Meta {
+            lane,
+            family: id,
+            writable: true,
+            alive: true,
+            ..m
+        };
+        if is_float && !exact && self.chance(25) {
+            let (dim, log) = (self.below(2) as u8, self.chance(40));
+            self.cpu_bitwise = false;
+            self.push(Ins::Softmax(a, dim, log), out);
+            return;
+        }
+        let mut dims = 1 + self.below(3) as u8;
+        let extent = |dims: u8| {
+            (if dims & 1 != 0 { shape.0 } else { 1 }) * (if dims & 2 != 0 { shape.1 } else { 1 })
+        };
+        let op = if !is_float || (exact && extent(dims) as f64 * m.mag > EXACT_MAG) {
+            [Red::Max, Red::Min][self.below(2)]
+        } else if exact {
+            Red::Sum
+        } else {
+            [
+                Red::Sum,
+                Red::Sum,
+                Red::Mean,
+                Red::Mean,
+                Red::Prod,
+                Red::Max,
+                Red::Min,
+                Red::Var,
+                Red::Std,
+            ][self.below(9)]
+        };
+        let mag = match op {
+            Red::Max | Red::Min => {
+                dims = 3;
+                m.mag
+            }
+            Red::Prod => {
+                dims = 1 + self.below(2) as u8;
+                f64::INFINITY
+            }
+            _ => extent(dims) as f64 * m.mag,
+        };
+        if !matches!(op, Red::Max | Red::Min) {
+            self.cpu_bitwise = false;
+        }
+        let reduced = Meta {
+            rows: if dims & 1 != 0 { 1 } else { shape.0 },
+            cols: if dims & 2 != 0 { 1 } else { shape.1 },
+            mag,
+            ..out
+        };
+        let mut slot = self.push(Ins::Reduce(op, a, dims), reduced);
+        for _ in 0..self.below(3) {
+            let m = self.meta[slot];
+            let next = Meta {
+                family: self.meta.len(),
+                ..m
+            };
+            let old = slot;
+            slot = if self.chance(50) {
+                let op = if m.dtype == DType::U8 {
+                    Un::Abs
+                } else {
+                    Un::Neg
+                };
+                self.push(Ins::Unary(op, slot), next)
+            } else {
+                let b = self.scalar(m.dtype);
+                let mag = m.mag + self.mag_of(b);
+                if exact && mag > EXACT_MAG {
+                    continue;
+                }
+                self.push(Ins::Binary(Bin::Add, slot, b), Meta { mag, ..next })
+            };
+            if self.chance(50) {
+                self.meta[old].alive = false;
+                self.ins.push(Ins::Drop(old));
+            }
+        }
+        if self.chance(75) {
+            let m = self.meta[slot];
+            let wide = self.push(
+                Ins::Expand(slot, shape.0, shape.1),
+                Meta {
+                    rows: shape.0,
+                    cols: shape.1,
+                    writable: false,
+                    ..m
+                },
+            );
+            // The deviations from the reduced values, as a norm computes them.
+            if self.chance(50) && (!exact || self.meta[a].mag + m.mag <= EXACT_MAG) {
+                let id = self.meta.len();
+                let mag = self.meta[a].mag + m.mag;
+                self.push(
+                    Ins::Binary(Bin::Sub, a, Arg::Slot(wide)),
+                    Meta {
+                        family: id,
+                        mag,
+                        ..out
+                    },
+                );
+            }
+            if self.chance(60) {
+                self.meta[slot].alive = false;
+                self.ins.push(Ins::Drop(slot));
+            }
+        }
+    }
+
+    /// An operation, half the time in place, of a lane slot with a new input of a dtype that
+    /// promotes to the slot's: usually one with a size-1 dimension, which the operation converts
+    /// and broadcasts. The input is dropped, so that half precision ones enter no other operation.
+    fn mixed_step(&mut self, lane: usize, shape: (usize, usize)) {
+        let exact = self.mode == Mode::Exact;
+        let Some(a) = self.pick(lane, shape, |m| m.dtype != DType::Bool) else {
+            return;
+        };
+        let m = self.meta[a];
+        let from: &[DType] = match (m.dtype, exact) {
+            (DType::F64, _) => &[DType::F32, DType::F16, DType::BF16, DType::I32],
+            (DType::F32, _) => &[DType::F16, DType::BF16, DType::I32, DType::U8],
+            (DType::F16 | DType::BF16, _) => &[DType::I32],
+            (DType::I64, _) => &[DType::I32, DType::I16, DType::I8, DType::U8],
+            (DType::I32, _) => &[DType::I16, DType::I8, DType::U8],
+            (DType::I16, _) => &[DType::I8, DType::U8],
+            _ => return,
+        };
+        // The values of an exact program are in [-8, 8].
+        let from: Vec<DType> = from
+            .iter()
+            .copied()
+            .filter(|&d| !(exact && d == DType::U8))
+            .collect();
+        let dtype = from[self.below(from.len())];
+        let (rows, cols) = [(1, 1), (1, shape.1), (shape.0, 1), shape][self.below(4)];
+        let b = self.input(lane, dtype, rows, cols);
+        self.meta[b].alive = false;
+        let op = [Bin::Add, Bin::Sub, Bin::Mul][self.below(3)];
+        let mb = self.meta[b].mag;
+        let mag = if op == Bin::Mul {
+            m.mag * mb
+        } else {
+            m.mag + mb
+        };
+        if !exact || mag <= EXACT_MAG {
+            if m.writable && self.chance(50) {
+                self.ins.push(Ins::InPlace(op, a, Arg::Slot(b)));
+                for x in self.meta.iter_mut().filter(|x| x.family == m.family) {
+                    x.mag = x.mag.max(mag);
+                }
+            } else {
+                let family = self.meta.len();
+                let out = Meta {
+                    lane,
+                    family,
+                    writable: true,
+                    mag,
+                    ..m
+                };
+                self.push(Ins::Binary(op, a, Arg::Slot(b)), out);
+            }
+        }
+        self.ins.push(Ins::Drop(b));
+    }
+
     /// One operation in `lane` (of `shape` and lane dtype `dtype`).
     fn step(&mut self, lane: usize, shape: (usize, usize), dtype: DType) {
+        if self.reductions && self.chance(22) {
+            self.reduce_step(lane, shape);
+            return;
+        }
         if self.chance(8) {
             self.concat_step(lane, shape, dtype);
+            return;
+        }
+        if self.chance(6) {
+            self.mixed_step(lane, shape);
             return;
         }
         let exact = self.mode == Mode::Exact;
@@ -762,14 +984,25 @@ impl Gen {
     }
 }
 
-/// The program of `seed` (deterministic).
+/// The elementwise program of `seed` (deterministic).
 pub fn generate(seed: u64, mode: Mode) -> Program {
+    generate_with(seed, mode, false)
+}
+
+/// The program of `seed` with reductions and softmaxes among its operations (M5 step 4, §24.10
+/// item 3).
+pub fn generate_reductions(seed: u64, mode: Mode) -> Program {
+    generate_with(seed, mode, true)
+}
+
+fn generate_with(seed: u64, mode: Mode, reductions: bool) -> Program {
     let mut g = Gen {
         w: Words::new(seed ^ 0x5EED_F051_0000),
         mode,
         ins: Vec::new(),
         meta: Vec::new(),
         cpu_bitwise: true,
+        reductions,
     };
     // Lanes: one (60 %), two or three (30 %), or ten interleaved (10 %: more than the eight
     // open groups a thread may have, so capacity closures happen).
@@ -783,6 +1016,8 @@ pub fn generate(seed: u64, mode: Mode) -> Program {
         // Lanes of one shape may meet (an operand from another lane merges their groups).
         let shape = if lane > 0 && g.chance(40) {
             lanes.iter().map(|&(_, s, _)| s).nth(g.below(lane)).unwrap()
+        } else if reductions {
+            REDUCTION_SHAPES[g.below(REDUCTION_SHAPES.len())]
         } else {
             SHAPES[g.below(SHAPES.len())]
         };
@@ -955,6 +1190,21 @@ pub fn run(p: &Program, device: Device, mut observe: impl FnMut(usize)) -> Vec<(
                 let ts: Vec<&Tensor> = parts[..n as usize].iter().map(|&p| s(p)).collect();
                 Some(homura::concat(&ts, i64::from(dim)))
             }
+            Ins::Reduce(op, a, dims) => {
+                let a = s(a);
+                let d: Vec<i64> = (0..2).filter(|d| dims & (1 << d) != 0).collect();
+                Some(match op {
+                    Red::Sum => a.sum_dim(d, true),
+                    Red::Mean => a.mean_dim(d, true),
+                    Red::Prod => a.prod_dim(d[0], true),
+                    Red::Max => a.max().reshape([1, 1]),
+                    Red::Min => a.min().reshape([1, 1]),
+                    Red::Var => a.var_dim(d, 1, true),
+                    Red::Std => a.std_dim(d, 0, true),
+                })
+            }
+            Ins::Softmax(a, dim, false) => Some(s(a).softmax(i64::from(dim))),
+            Ins::Softmax(a, dim, true) => Some(s(a).log_softmax(i64::from(dim))),
             Ins::Drop(a) => {
                 slots[a] = None;
                 None

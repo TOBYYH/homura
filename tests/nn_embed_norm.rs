@@ -302,33 +302,22 @@ fn embed_norm_record_the_reference_nodes() {
         chain(&layer_norm(&x, [3, 4], None, None, 1e-5)),
         [(0, "NativeLayerNormBackward0"), (1, acc)]
     );
-    // PyTorch's CPU rms_norm: x * rsqrt(mean(x²) + eps) * weight. homura names the addition of a
-    // scalar AddBackward0, where PyTorch has AddBackward1.
+    // rms_norm is one node, as PyTorch's `_fused_rms_norm` (decision 4-1).
     let rw = var(&[4], 4);
-    let composite = |x: &Tensor, w: &Tensor| chain(&rms_norm(x, [4], Some(w), None));
-    let body = [
-        (1, "MulBackward0"),
-        (2, acc),
-        (2, "RsqrtBackward0"),
-        (3, "AddBackward0"),
-        (4, "MeanBackward1"),
-        (5, "PowBackward0"),
-        (6, acc),
-        (1, acc),
-    ];
-    let mut expected = vec![(0, "MulBackward0")];
-    expected.extend(body);
-    assert_eq!(composite(&x, &rw), expected);
-    // Half precision: computed in F32 between two conversions.
+    let single = |x: &Tensor, w: &Tensor| chain(&rms_norm(x, [4], Some(w), None));
+    assert_eq!(
+        single(&x, &rw),
+        [(0, "FusedRmsNormBackward0"), (1, acc), (1, acc)]
+    );
+    // Half precision too: the conversions to and from F32 are inside the node.
     let xh = constant(&[2, 4], 5).to(DType::F16);
     xh.requires_grad_(true);
     let wh = constant(&[4], 6).to(DType::F16);
     wh.requires_grad_(true);
-    let names: Vec<&str> = composite(&xh, &wh).into_iter().map(|(_, n)| n).collect();
-    assert_eq!(names.first(), Some(&"ToCopyBackward0"));
-    // The result's conversion and the input's (reached through x² and x * rstd); the F16 weight
-    // is promoted by the multiplication, as in PyTorch.
-    assert_eq!(names.iter().filter(|&&n| n == "ToCopyBackward0").count(), 3);
+    assert_eq!(
+        single(&xh, &wh),
+        [(0, "FusedRmsNormBackward0"), (1, acc), (1, acc)]
+    );
     // Nothing is recorded in no-grad mode.
     let _guard = homura::no_grad();
     assert!(embedding(&idx, &w, None).grad_fn().is_none());

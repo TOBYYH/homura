@@ -1566,3 +1566,98 @@ fn bool_operands_of_subtraction_are_rejected() {
     assert_eq!((1i64 - &longs).to_vec::<i64>(), [-1, -2]);
     assert_eq!(floats.sub(&longs).to_vec::<f32>(), [0.0, 0.0]);
 }
+
+/// Logits with the classes last, as models of sequences return them, transposed to the losses'
+/// `[N, C, d1, ...]`: the results of the contiguous input, the same graph, and gradients laid out
+/// like the logits, so that they aren't scattered over memory.
+#[test]
+fn transposed_logits_keep_their_layout() {
+    let shapes: [&[usize]; 4] = [&[3, 7, 5], &[1, 6, 4], &[2, 3, 4, 5], &[2, 3, 1, 2, 4]];
+    for shape in shapes {
+        let last = shape.len() - 1;
+        let c = shape[last];
+        let positions = &shape[..last];
+        let mut order = vec![0, last as i64];
+        order.extend(1..last as i64);
+        let mut back = vec![0];
+        back.extend(2..=last as i64);
+        back.push(1);
+        let n: usize = positions.iter().product();
+        let classes: Vec<i64> = (0..n as i64).map(|i| (i * 7 + 2) % c as i64).collect();
+        let target = Tensor::from_vec(classes, positions);
+        let p = constant(shape, 3)
+            .softmax(-1)
+            .permute(order.clone())
+            .contiguous();
+        let w = weights(c);
+        for dtype in [DType::F64, DType::F32, DType::BF16] {
+            for (label_smoothing, reduction) in [
+                (0.0, Reduction::Mean),
+                (0.0, Reduction::Sum),
+                (0.0, Reduction::None),
+                (0.1, Reduction::Mean),
+            ] {
+                let options = || CrossEntropyOptions {
+                    weight: Some(w.to(dtype)),
+                    ignore_index: -1,
+                    reduction,
+                    label_smoothing,
+                };
+                for target in [&target, &p.to(dtype)] {
+                    let what = format!("{shape:?} {dtype} {label_smoothing} {reduction:?}");
+                    let logits = var(shape, 1).to(dtype).detach();
+                    logits.requires_grad_(true);
+                    let x = logits.permute(order.clone());
+                    let loss = cross_entropy(&x, target, options());
+                    let y = x.detach().deep_clone();
+                    y.requires_grad_(true);
+                    let expected = cross_entropy(&y, target, options());
+                    assert_eq!(as_f64(&loss), as_f64(&expected), "{what}");
+                    let g = constant(&loss.shape(), 2).to(dtype);
+                    let gradient = |out: &Tensor, x: &Tensor| {
+                        let options = GradOptions {
+                            grad_outputs: vec![Some(g.clone())],
+                            retain_graph: Some(true),
+                            ..Default::default()
+                        };
+                        autograd::grad(&[out], &[x], options)[0].clone().unwrap()
+                    };
+                    let (dx, dy) = (gradient(&loss, &x), gradient(&expected, &y));
+                    assert_eq!(as_f64(&dx), as_f64(&dy), "gradient of {what}");
+                    assert!(dy.is_contiguous());
+                    assert!(!dx.is_contiguous(), "{what}");
+                    if label_smoothing == 0.0 && !target.is_floating_point() {
+                        assert!(dx.permute(back.clone()).is_contiguous(), "{what}");
+                    }
+                    loss.backward_with(&g);
+                    assert!(logits.grad().unwrap().is_contiguous());
+                    assert_eq!(
+                        as_f64(&logits.grad().unwrap()),
+                        as_f64(&dy.permute(back.clone()))
+                    );
+                }
+            }
+        }
+        // The operations themselves return contiguous tensors.
+        let x = var(shape, 1).permute(order.clone());
+        assert!(x.log_softmax(1).is_contiguous() && x.softmax(1).is_contiguous());
+        let loss = cross_entropy(&x, &target, CrossEntropyOptions::default());
+        let names: Vec<_> = chain(&loss).into_iter().map(|(_, name)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "NllLoss2DBackward0",
+                "LogSoftmaxBackward0",
+                "PermuteBackward0",
+                "AccumulateGrad"
+            ]
+        );
+        let f = |x: &[Tensor]| {
+            let x = x[0].permute(order.clone());
+            vec![cross_entropy(&x, &target, CrossEntropyOptions::default())]
+        };
+        let logits = var(shape, 1);
+        gradcheck(f, &[&logits], GradcheckOptions::default()).unwrap();
+        gradgradcheck(f, &[&logits], GradcheckOptions::default()).unwrap();
+    }
+}

@@ -120,21 +120,36 @@ struct NllLossBackward0 {
 }
 
 impl NllLossBackward0 {
-    /// The gradient of the input for `g`, from the ROCm kernel.
+    /// The gradient of the input for `g`, from the ROCm kernel: with the classes innermost in
+    /// memory if they are in the input, otherwise contiguous.
     fn kernel_gradient(&self, ctx: &ApplyContext<'_>, g: &Tensor) -> Tensor {
         // Not read, but its version is checked, as PyTorch's node does.
         let input = ctx.unpack(self.input);
         let target = ctx.unpack(self.target).data();
         let weight = self.weight.map(|w| ctx.unpack(w).reshape([-1]).data());
         let total = self.total_weight.map(|t| ctx.unpack(t).data());
-        let out = Tensor::uninit_on(input.shape(), input.dtype(), input.device());
+        let (class_dim, last) = (self.args.class_dim, input.num_dims() - 1);
+        let in_order = input.layout().is_innermost(class_dim);
+        let (shape, dtype, device) = (input.shape(), input.dtype(), input.device());
+        // The kernel writes a contiguous gradient, whose classes may be its last dimension.
+        let (out, lines, class_dim) = if in_order {
+            let out = Tensor::uninit_with_innermost(shape, class_dim, dtype, device);
+            let lines = out.with_dim_moved(class_dim, last);
+            (out, lines, last)
+        } else {
+            let out = Tensor::uninit_on(shape, dtype, device);
+            (out.clone(), out, class_dim)
+        };
         backend::nll_loss_backward(
-            &out.data(),
+            &lines.data(),
             &g.data(),
             total.as_ref(),
             &target,
             weight.as_ref(),
-            &self.args,
+            &NllLoss {
+                class_dim,
+                ..self.args
+            },
         );
         out
     }

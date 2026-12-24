@@ -455,6 +455,84 @@ mod tests {
             .is_some_and(|v| v.base.is_same(base) && v.base_history_gen == 0)
     }
 
+    /// The dimensions that `Layout::is_innermost` finds in `t`.
+    fn innermost(t: &Tensor) -> Vec<usize> {
+        let l = t.layout();
+        (0..t.num_dims()).filter(|&d| l.is_innermost(d)).collect()
+    }
+
+    #[test]
+    fn innermost_dimensions_precede_others_in_the_shape() {
+        let zeros = |shape: &[usize]| crate::zeros_with(shape, Device::Meta);
+        let none: [usize; 0] = [];
+        // Nothing follows the last dimension of a contiguous tensor, whatever its sizes.
+        for shape in [
+            &[][..],
+            &[4],
+            &[2, 3, 4],
+            &[2, 3, 1],
+            &[2, 1, 4],
+            &[0, 3, 4],
+        ] {
+            assert_eq!(innermost(&zeros(shape)), none, "{shape:?}");
+        }
+        assert!(!zeros(&[]).layout().is_innermost(0));
+        // Channels last, seen as channels first.
+        let nhwc = zeros(&[2, 5, 6, 3]).permute([0, 3, 1, 2]);
+        assert_eq!(innermost(&nhwc), [1]);
+        assert_eq!(innermost(&zeros(&[2, 5, 3]).transpose(1, 2)), [1]);
+        assert_eq!(innermost(&zeros(&[1, 5, 3]).transpose(1, 2)), [1]);
+        assert_eq!(innermost(&zeros(&[5, 3]).transpose(0, 1)), [0]);
+        // The order of the other dimensions doesn't matter.
+        assert_eq!(innermost(&zeros(&[4, 2, 3]).permute([1, 2, 0])), [1]);
+        // Part of a larger tensor: some of the channels, one in two of them, or of the positions.
+        let wide = zeros(&[2, 5, 8]);
+        assert_eq!(innermost(&wide.narrow(2, 1, 3).transpose(1, 2)), [1]);
+        let steps = zeros(&[2, 5, 4, 2]).select(3, 1);
+        assert_eq!(innermost(&steps.transpose(1, 2)), [1]);
+        let positions = zeros(&[2, 5, 2, 3]).select(2, 1);
+        assert_eq!(innermost(&positions.transpose(1, 2)), [1]);
+        // The stride of a dimension of size 1 means nothing.
+        let row = zeros(&[15]).as_strided([1, 3, 5], [0, 1, 3], 0);
+        assert_eq!(innermost(&row), [1]);
+        // One channel, or one position after it.
+        assert_eq!(innermost(&zeros(&[2, 5, 1]).transpose(1, 2)), none);
+        assert_eq!(innermost(&zeros(&[2, 1, 3]).transpose(1, 2)), none);
+        // Another dimension inside, repeated positions, and channels that overlap.
+        assert_eq!(innermost(&zeros(&[4, 2, 3]).permute([1, 0, 2])), none);
+        let first = zeros(&[4 * 3 * 5]).as_strided([4, 3, 5], [1, 4, 12], 0);
+        assert_eq!(innermost(&first), [0]);
+        assert_eq!(innermost(&zeros(&[2, 3, 1]).expand([2, 3, 5])), none);
+        assert_eq!(innermost(&zeros(&[20]).as_strided([4, 5], [1, 3], 0)), none);
+        assert_eq!(innermost(&zeros(&[20]).as_strided([3, 5], [1, 3], 0)), [0]);
+    }
+
+    #[test]
+    fn a_dimension_can_be_innermost_in_a_new_tensor() {
+        for (shape, dim) in [
+            (&[2, 3, 4][..], 1),
+            (&[2, 3, 4], 0),
+            (&[2, 3, 4, 5], 1),
+            (&[2, 3], 1),
+        ] {
+            let of = |s: &[usize]| crate::Shape::new(s);
+            let t = Tensor::uninit_with_innermost(of(shape), dim, DType::F32, Device::Cpu);
+            assert_eq!(t.shape(), of(shape));
+            let last = shape.len() - 1;
+            assert_eq!(t.layout().is_innermost(dim), dim != last);
+            let lines = t.with_dim_moved(dim, last);
+            assert!(lines.is_contiguous() && lines.shape()[last] == shape[dim]);
+            // The other dimensions keep their order, and the memory has no gaps.
+            assert_eq!(
+                lines.with_dim_moved(last, dim).layout().strides,
+                t.layout().strides
+            );
+            let bytes = lines.num_elements() * DType::F32.size_in_bytes();
+            assert_eq!(t.data().storage.nbytes(), bytes);
+            assert!(!t.is_same(&lines) && t.view_info().is_none() && lines.view_info().is_none());
+        }
+    }
+
     #[test]
     fn public_views_record_their_root_base() {
         for device in [Device::Cpu, Device::Meta] {

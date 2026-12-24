@@ -51,6 +51,13 @@ All notable changes to this project are documented in this file. The format is b
   BF16 are computed in `f32` and rounded once, and a mean over more than 65504 F16 targets no
   longer divides by infinity. Together they take a tenth of the time for a classifier's batch, and
   a quarter to a half over a vocabulary of 32000 classes.
+- `cross_entropy` of logits whose classes are next to each other in memory but not the last
+  dimension, such as `logits.transpose(1, 2)` for `[batch, sequence, classes]`, computes its
+  intermediate results and gradients in that layout instead of scattering them over memory. On
+  ROCm it now takes as long as with `logits.reshape([-1, classes])`, a sixth (F32) to a ninth (F16)
+  of the time before for `[8, 128, 32000]`; label smoothing and probability targets gain a factor
+  of about 3 or more. The gradient of the transposed tensor itself, as hooks and `autograd::grad`
+  see it, is no longer contiguous; `.grad` is.
 - On ROCm, operations that check positions (`nll_loss`, `cross_entropy`, `embedding`,
   `index_select`, `gather` and the other indexing) no longer wait for the device when the
   positions came from the host in an upload of up to 4 MiB and are known to be in range: homura

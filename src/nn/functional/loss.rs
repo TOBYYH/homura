@@ -90,7 +90,8 @@ pub fn mse_loss(input: &Tensor, target: &Tensor, reduction: Reduction) -> Tensor
 ///
 /// Only `input` gets a gradient, from the `NllLossBackward0` node (`NllLoss2DBackward0` for more
 /// than two dimensions, as in PyTorch): `weight` is a constant, which can't require grad in grad
-/// mode, and the targets are integers.
+/// mode, and the targets are integers. On ROCm the gradient of an input whose classes are next to
+/// each other in memory is laid out like it (see [`cross_entropy`]).
 ///
 /// ```
 /// use homura::nn::functional::{Reduction, nll_loss};
@@ -377,6 +378,14 @@ fn check_label_smoothing(label_smoothing: f64) {
 /// the number of positions, independently of the weight. Probability targets and their weight
 /// get gradients; class targets' weight can't require grad in grad mode.
 ///
+/// `[batch, sequence, classes]` logits can be passed as `logits.transpose(1, 2)` (or
+/// `permute([0, 3, 1, 2])` for `[N, H, W, C]`): everything is then computed in their layout, for
+/// class targets without smoothing as fast as for `logits.reshape([-1, classes])`. The gradient of
+/// the transposed tensor itself, which hooks and [`autograd::grad`](crate::autograd::grad) see,
+/// is laid out like it too, so it isn't contiguous (PyTorch's is): use
+/// [`reshape`](Tensor::reshape) rather than [`view`](Tensor::view) on it. The `.grad` of `logits`
+/// is contiguous as always.
+///
 /// ```
 /// use homura::DType;
 /// use homura::nn::functional::{CrossEntropyOptions, cross_entropy};
@@ -414,7 +423,7 @@ pub fn cross_entropy(input: &Tensor, target: &Tensor, options: CrossEntropyOptio
         cross_entropy_probabilities(input, target, weight, reduction, label_smoothing)
     } else if label_smoothing > 0.0 {
         check_label_smoothing(label_smoothing);
-        let log_probs = input.log_softmax(class_dim as i64);
+        let log_probs = input.log_softmax_in_order(class_dim);
         let nll = nll_loss(&log_probs, target, weight, ignore_index, reduction);
         let n_classes = log_probs.shape()[class_dim];
         let smooth = match weight {
@@ -446,7 +455,7 @@ pub fn cross_entropy(input: &Tensor, target: &Tensor, options: CrossEntropyOptio
         nll.mul(1.0 - label_smoothing)
             .add(smooth.mul(label_smoothing / n_classes as f64))
     } else {
-        let log_probs = input.log_softmax(class_dim as i64);
+        let log_probs = input.log_softmax_in_order(class_dim);
         nll_loss(&log_probs, target, weight, ignore_index, reduction)
     }
 }
@@ -469,7 +478,7 @@ fn cross_entropy_probabilities(
 ) -> Tensor {
     let dims = input.num_dims();
     let class_dim = if dims == 1 { 0 } else { 1 };
-    let log_probs = input.log_softmax(class_dim as i64);
+    let log_probs = input.log_softmax_in_order(class_dim);
     let n_classes = input.shape()[class_dim];
     if let Some(w) = weight
         && (w.num_dims() != 1 || w.num_elements() != n_classes)

@@ -8,8 +8,10 @@ use crate::shape::normalize_dim;
 use crate::tensor::TensorData;
 use crate::{DType, Device, Scalar, Shape, Tensor};
 
+/// `keep_order` lays the result out with `dim` innermost in memory if it is in `x`
+/// ([`Layout::is_innermost`](crate::tensor::Layout::is_innermost)); otherwise it is contiguous.
 #[track_caller]
-fn softmax_op(x: &Tensor, dim: i64, log: bool) -> Tensor {
+fn softmax_op(x: &Tensor, dim: i64, log: bool, keep_order: bool) -> Tensor {
     let src = x.data();
     if !src.dtype.is_floating_point() {
         panic!(
@@ -19,8 +21,13 @@ fn softmax_op(x: &Tensor, dim: i64, log: bool) -> Tensor {
         );
     }
     let dim = normalize_dim(dim, src.layout.shape.len());
-    let out = Tensor::uninit_on(src.layout.shape.clone(), src.dtype, src.device());
-    if src.device() != Device::Meta {
+    let (shape, device) = (src.layout.shape.clone(), src.device());
+    let out = if keep_order && src.layout.is_innermost(dim) {
+        Tensor::uninit_with_innermost(shape, dim, src.dtype, device)
+    } else {
+        Tensor::uninit_on(shape, src.dtype, device)
+    };
+    if device != Device::Meta {
         backend::softmax(&out.data(), &src, dim, log);
     }
     crate::autograd::formulas::softmax(x, dim, log, &out);
@@ -279,13 +286,21 @@ impl Tensor {
     /// Softmax along `dim`, computed stably by subtracting the maximum first.
     #[track_caller]
     pub fn softmax(&self, dim: i64) -> Tensor {
-        softmax_op(self, dim, false)
+        softmax_op(self, dim, false, false)
     }
 
     /// Logarithm of the softmax along `dim`, computed stably.
     #[track_caller]
     pub fn log_softmax(&self, dim: i64) -> Tensor {
-        softmax_op(self, dim, true)
+        softmax_op(self, dim, true, false)
+    }
+
+    /// [`log_softmax`](Tensor::log_softmax) for a loss, whose caller doesn't see the result: with
+    /// `dim` innermost in memory if it is in `self`, such as for `[batch, sequence, classes]`
+    /// logits transposed to `[batch, classes, sequence]`. The bits are the same.
+    #[track_caller]
+    pub(crate) fn log_softmax_in_order(&self, dim: usize) -> Tensor {
+        softmax_op(self, dim as i64, true, true)
     }
 
     /// `beta * self + alpha * (mat1 @ mat2)` for 2-D `mat1` and `mat2`; `self` is broadcast to the

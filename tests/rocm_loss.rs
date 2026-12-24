@@ -8,6 +8,7 @@
 //! - The gradient for special values: ignored positions stay zero whatever the input, the weight
 //!   and the upstream gradient hold.
 //! - More targets than an F16 can count.
+//! - Logits with the classes last, transposed: the bits of the flattened ones (M5 OPT-5).
 //! - Second derivatives against the CPU, targets out of range, and version checks.
 #![cfg(feature = "rocm")]
 
@@ -78,6 +79,12 @@ struct Loss<'a> {
 }
 
 impl Loss<'_> {
+    /// Whether the input has its classes last in memory, but not in the shape.
+    fn classes_are_innermost(&self) -> bool {
+        let (sizes, strides) = (self.input.shape(), self.input.stride());
+        sizes[1] > 1 && sizes[2..].iter().any(|&n| n > 1) && strides[1] == 1
+    }
+
     fn kernel(&self, input: &Tensor) -> Tensor {
         F::nll_loss(input, self.target, self.weight, self.ignore, self.reduction)
     }
@@ -154,6 +161,16 @@ impl Loss<'_> {
         assert_bitwise(&out, &expected, &what);
         let actual = &gradient(&out, &x, &g, false);
         assert_eq!(actual.shape(), x.shape());
+        if x.num_dims() > 2 {
+            let last = x.num_dims() - 1;
+            let mut order: Vec<i64> = (0..=last as i64).collect();
+            // The input's layout, except that its elements have no gaps.
+            if self.classes_are_innermost() {
+                let class_dim = order.remove(1);
+                order.push(class_dim);
+            }
+            assert!(actual.permute(order).is_contiguous(), "layout of {what}");
+        }
         assert_bitwise(actual, &expected_grad, &format!("gradient of {what}"));
     }
 }
@@ -474,6 +491,91 @@ fn cross_entropy_matches_the_cpu() {
             let (gpu, cpu) = (run(GPU), run(Device::Cpu));
             for (g, c) in gpu.0.iter().zip(&cpu.0).chain(gpu.1.iter().zip(&cpu.1)) {
                 assert!((g - c).abs() <= 1e-12 * c.abs().max(1.0), "{g} != {c}");
+            }
+        }
+    }
+}
+
+/// cross_entropy of logits with the classes last, transposed to `[N, C, d1, ...]`: the loss and the
+/// gradient have the bits of the flattened logits, on both sides of the fold plans of the rows (32
+/// and 256 lanes, rows split over several blocks) and of the loss (8192 positions). Smoothed and
+/// probability targets, whose sums may be folded in another order, are compared with contiguous
+/// logits.
+#[test]
+fn transposed_logits_match_flattened_ones() {
+    let cases: [(&[usize], usize); 8] = [
+        (&[2, 3], 5),
+        (&[3, 1, 7], 2),
+        (&[4, 33], 100),
+        (&[2, 130], 1000),
+        (&[2, 3], 9001),
+        (&[1, 2], 70_000),
+        (&[3, 4096], 3),
+        (&[2, 16, 17], 21),
+    ];
+    for (k, (positions, c)) in cases.into_iter().enumerate() {
+        let n: usize = positions.iter().product();
+        let mut shape = positions.to_vec();
+        shape.push(c);
+        let last = positions.len() as i64;
+        let mut order = vec![0, last];
+        order.extend(1..last);
+        let seed = 100 * k as u64;
+        let target = classes(positions, c, -100, seed);
+        for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let weight = noise(&[c], dtype, seed + 1).abs();
+            // Whole logits, and part of the classes of larger ones.
+            let whole = noise(&shape, dtype, seed + 2);
+            let mut wide = shape.clone();
+            wide[positions.len()] += 3;
+            let part = noise(&wide, dtype, seed + 3).narrow(-1, 2, c);
+            for logits in [&whole, &part] {
+                for (reduction, weight) in [
+                    (Reduction::Mean, None),
+                    (Reduction::Sum, Some(&weight)),
+                    (Reduction::None, None),
+                ] {
+                    let what = format!("{positions:?} {c} {dtype} {reduction:?}");
+                    let options = || F::CrossEntropyOptions {
+                        weight: weight.cloned(),
+                        reduction,
+                        ..Default::default()
+                    };
+                    let x = logits.detach();
+                    x.requires_grad_(true);
+                    let transposed = x.permute(order.clone());
+                    let loss = F::cross_entropy(&transposed, &target, options());
+                    let flat = x.reshape([n as i64, c as i64]);
+                    let expected = F::cross_entropy(&flat, &target.reshape([-1]), options());
+                    assert_bitwise(&loss, &expected.reshape(loss.shape()), &what);
+                    let g = noise(&loss.shape(), dtype, seed + 4);
+                    let dx = gradient(&loss, &x, &g, false);
+                    let expected = gradient(&expected, &x, &g.reshape(expected.shape()), false);
+                    assert!(dx.is_contiguous(), "{what}");
+                    assert_bitwise(&dx, &expected, &format!("gradient of {what}"));
+                }
+            }
+        }
+        let logits = noise(&shape, DType::F64, seed + 5);
+        let p = noise(&shape, DType::F64, seed + 6)
+            .softmax(-1)
+            .permute(order.clone());
+        for (target, label_smoothing) in [(&target, 0.1), (&p, 0.0), (&p, 0.1)] {
+            let run = |x: Tensor| {
+                x.requires_grad_(true);
+                let options = F::CrossEntropyOptions {
+                    label_smoothing,
+                    ..Default::default()
+                };
+                let loss = F::cross_entropy(&x, target, options);
+                let g = homura::ones_with(loss.shape(), (DType::F64, GPU));
+                let dx = gradient(&loss, &x, &g, false);
+                (loss.item::<f64>(), dx.reshape([-1]).to_vec::<f64>())
+            };
+            let x = logits.permute(order.clone());
+            let (a, b) = (run(x.detach()), run(x.contiguous().detach()));
+            for (a, b) in std::iter::once((&a.0, &b.0)).chain(a.1.iter().zip(&b.1)) {
+                assert!((a - b).abs() <= 1e-12 * b.abs().max(1e-3), "{a} != {b}");
             }
         }
     }

@@ -55,6 +55,9 @@ impl Node for SoftmaxBackward {
 /// the products and the sum to the dtype first would move the gradients by many units in the
 /// last place.
 ///
+/// If `dim` is innermost in the memory of `y` (the result of a loss's log-softmax of transposed
+/// logits), it is in the gradient too, computed along the last dimension.
+///
 /// When `g` or `y` requires grad (a backward pass with `create_graph`), the result is recorded as
 /// a node of its own whose derivatives follow the reference's formulas and their order of
 /// operations, rather than differentiating the operations above.
@@ -62,18 +65,15 @@ impl Node for SoftmaxBackward {
 fn backward_data(g: &Tensor, y: &Tensor, dim: i64, log: bool) -> Tensor {
     let grad = {
         let _no_grad = crate::autograd::no_grad();
-        let dtype = y.dtype();
-        let (g, y) = if matches!(dtype, DType::F16 | DType::BF16) {
-            (g.to(DType::F32), y.to(DType::F32))
+        let layout = y.layout();
+        let at = dim as usize;
+        if layout.is_innermost(at) {
+            let last = layout.shape.len() - 1;
+            let (g, y) = (g.with_dim_moved(at, last), y.with_dim_moved(at, last));
+            compute_backward_data(g, y, last as i64, log).with_dim_moved(last, at)
         } else {
-            (g.clone(), y.clone())
-        };
-        let grad = if log {
-            g.sub(y.exp().mul(g.sum_dim(dim, true)))
-        } else {
-            y.mul(g.sub(g.mul(&y).sum_dim(dim, true)))
-        };
-        grad.to(dtype)
+            compute_backward_data(g.clone(), y.clone(), dim, log)
+        }
     };
     // The reference saves both whichever gradients are needed later.
     record(&[Some(g), Some(y)], &[&grad], |b| BackwardDataBackward {
@@ -83,6 +83,23 @@ fn backward_data(g: &Tensor, y: &Tensor, dim: i64, log: bool) -> Tensor {
         log,
     });
     grad
+}
+
+/// The values of [`backward_data`], contiguous.
+#[track_caller]
+fn compute_backward_data(g: Tensor, y: Tensor, dim: i64, log: bool) -> Tensor {
+    let dtype = y.dtype();
+    let (g, y) = if matches!(dtype, DType::F16 | DType::BF16) {
+        (g.to(DType::F32), y.to(DType::F32))
+    } else {
+        (g, y)
+    };
+    let grad = if log {
+        g.sub(y.exp().mul(g.sum_dim(dim, true)))
+    } else {
+        y.mul(g.sub(g.mul(&y).sum_dim(dim, true)))
+    };
+    grad.to(dtype)
 }
 
 /// [`backward_data`] of the upstream gradient `g` and the result `y`, for upstream gradient `r`,

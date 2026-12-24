@@ -120,6 +120,33 @@ impl Layout {
         is_contiguous(&self.shape, &self.strides)
     }
 
+    /// Whether the elements along dimension `dim` are closer together in memory than those along
+    /// every other dimension, although dimensions that aren't of size 1 follow it in the shape:
+    /// the channels of an NHWC image seen as `[N, C, H, W]`, for example, but no dimension of a
+    /// contiguous layout. Results laid out alike, with `dim` innermost
+    /// ([`uninit_with_innermost`](Tensor::uninit_with_innermost)), are written line by line along
+    /// `dim` instead of element by element across memory.
+    pub fn is_innermost(&self, dim: usize) -> bool {
+        // A 0-D layout has no dimension 0, which softmax still accepts.
+        let (Some(&n), Some(&stride)) = (self.shape.get(dim), self.strides.get(dim)) else {
+            return false;
+        };
+        let line = n.saturating_mul(stride);
+        n > 1
+            && self.shape[dim + 1..].iter().any(|&n| n > 1)
+            && (0..self.shape.len())
+                .all(|d| d == dim || self.shape[d] <= 1 || self.strides[d] >= line)
+    }
+
+    /// This layout with dimension `from` moved to position `to` of the result.
+    pub fn move_dim(&self, from: usize, to: usize) -> Layout {
+        let mut l = self.clone();
+        let (n, stride) = (l.shape.remove(from), l.strides.remove(from));
+        l.shape.insert(to, n);
+        l.strides.insert(to, stride);
+        l
+    }
+
     /// This layout with a dimension of size 1 inserted at position `dim` (at most the number of
     /// dimensions).
     pub fn unsqueeze(&self, dim: usize) -> Layout {
@@ -424,6 +451,25 @@ impl Tensor {
         }
     }
 
+    /// Like [`uninit_on`](Tensor::uninit_on), but with dimension `dim` innermost in memory: the
+    /// contiguous tensor whose last dimension it is, with that dimension moved to `dim`. For
+    /// results computed from a tensor whose layout [is alike](Layout::is_innermost).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the size in bytes exceeds `isize::MAX`, on every device.
+    #[track_caller]
+    pub(crate) fn uninit_with_innermost(
+        shape: Shape,
+        dim: usize,
+        dtype: DType,
+        device: Device,
+    ) -> Tensor {
+        let last = shape.len() - 1;
+        let lines = Layout::contiguous(shape).move_dim(dim, last).shape;
+        Tensor::uninit_on(lines, dtype, device).with_dim_moved(last, dim)
+    }
+
     /// Like [`uninit_on`](Tensor::uninit_on), returning the device's refusal of the memory
     /// instead of panicking for it.
     ///
@@ -504,6 +550,12 @@ impl Tensor {
             layout,
             dtype: data.dtype,
         })
+    }
+
+    /// This tensor's elements with dimension `from` moved to position `to`, sharing its storage
+    /// without being recorded as a view of it, like [`with_layout`](Tensor::with_layout).
+    pub(crate) fn with_dim_moved(&self, from: usize, to: usize) -> Tensor {
+        self.with_layout(self.layout().move_dim(from, to))
     }
 
     /// Creates a tensor from host data with an exact dtype.

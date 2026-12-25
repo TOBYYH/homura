@@ -72,6 +72,7 @@ cases = [
     ("div_", lambda y: y.div_(z), "DivBackward0", [ACC], [1 / 3, 0.4], [[1 / 3, 0.2], [-1 / 9, -2 / 25]], [z]),
     ("pow_ scalar", lambda y: y.pow_(2.0), "PowBackward0", [], [1, 4], [[2, 4]], []),
     ("pow_", lambda y: y.pow_(z), "PowBackward1", [ACC], [1, 32], [[3, 80], [0, 32 * math.log(2)]], [z]),
+    ("relu_", lambda y: y.relu_(), "ReluBackward0", [], [1, 2], [[1, 1]], []),
     ("clamp_ scalar", lambda y: y.clamp_(0.0, 1.5), "ClampBackward1", [], [1, 1.5], [[1, 0]], []),
     ("clamp_", lambda y: y.clamp_(lo, hi), "ClampBackward0", [ACC, ACC], [1, 2.5], [[1, 0], [0, 1], [0, 0]], [lo, hi]),
     ("addcmul_", lambda y: y.addcmul_(z, w, value=2.0), "AddcmulBackward0", [ACC, ACC], [2.5, 9.5], [[1, 1], [0.5, 1.5], [6, 10]], [z, w]),

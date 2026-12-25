@@ -5,13 +5,16 @@
 // dtypes, one rounding per operation and no contraction into fused multiply-adds
 // (-ffp-contract=off), and the sums use the plans of csrc/reduce.hpp on the layouts the
 // composite implementation reduces, so the results have its bits on the same GPU (review/M4.md,
-// step 7, decision 7-2). The sums accumulate in opmath (f32, or f64 for F64 inputs; decision
-// D34) where the CPU accumulates in f64, so the results differ from the CPU's within rounding.
+// step 7, decision 7-2), except for the variance of a training pass that reads its input once
+// (Shifted below; review/M5.md, step 5, decision 5-2). The sums accumulate in opmath (f32, or
+// f64 for F64 inputs; decision D34) where the CPU accumulates in f64, so the results differ from
+// the CPU's within rounding.
 //
-// Training: one reduction for the mean of each channel and one for the sum of the squared
-// deviations from it (a single kernel when the plan has no chunks), whose sink computes the
-// saved statistics, the update of the running statistics and the coefficients alpha and beta of
-// each channel; then one elementwise kernel, y = x * alpha + beta. Evaluation: one thread per
+// Training: one reduction for the mean and the variance of each channel, or for F64 inputs and
+// means given by the caller one for the mean and one for the sum of the squared deviations from
+// it (a single kernel when the plan has no chunks), whose sink computes the saved statistics,
+// the update of the running statistics and the coefficients alpha and beta of each channel; then
+// one elementwise kernel, y = x * alpha + beta. Evaluation: one thread per
 // channel for alpha and beta, then the same elementwise kernel. Backward: one reduction with two
 // sums, of g and of (x - mean) * g, whose sink computes the parameters' gradients and the
 // coefficients of the input's, then one elementwise kernel for the input's gradient.
@@ -25,8 +28,8 @@ using hmr::guarded;
 namespace hmr {
 namespace {
 
-// hmr_test_force_batch_norm_composite: whether this thread's batch norms run the composite
-// implementation.
+// hmr_test_force_batch_norm_composite: 1 if this thread's batch norms run the composite
+// implementation, 2 if their training statistics take two passes, with the composite's bits.
 thread_local int32_t forced_composite = 0;
 // hmr_test_batch_norm_calls: the calls that queued work on this thread, per entry point.
 thread_local int64_t bn_calls[5] = {0, 0, 0, 0, 0};
@@ -132,6 +135,89 @@ struct Deviations {
     __device__ Acc combine(Acc a, Acc b) const { return a + b; }
 };
 
+// The mean and the variance in one pass: Σx in InputFold's order (so the mean has its bits), and
+// Σd and Σd² of the differences d = x - shift from a value among the channel's own, from which
+// the sum of the squared deviations is Σd² - (Σd)² / count. A difference from a nearby value is
+// (almost) exact, so a large mean costs no digits, unlike in Σx² - (Σx)² / count and in the
+// deviations from a rounded mean; what cancels is the square of the shift's distance from the
+// mean, in units of the variance (target/m5/step5/pre/stats_sim2.py compares the errors).
+//
+// The shift is the mean of the middle two of eight elements, so that a few outliers among them
+// don't move it away from the others. Every chunk and lane of a channel finds the same one. Where
+// it is far from the mean of a chunk nevertheless (moments_kernel), the chunk is folded again.
+constexpr int kShiftSamples = 8;
+constexpr int kCancels = 16;
+
+template <int DT>
+struct Shifted {
+    using T = Val<DT>;
+    using O = Val<kOpmath<DT>>;
+    struct Acc {
+        O sum;
+        O d;
+        O d2;
+    };
+    // The elements' source offsets from the channel's first one.
+    int64_t samples[kShiftSamples];
+    O shift;
+    __device__ void begin(const T *src) {
+        O v[kShiftSamples];
+#pragma unroll
+        for (int k = 0; k < kShiftSamples; ++k) v[k] = load_op<DT>(src[samples[k]]);
+        auto order = [&](int i, int j) {
+            O lo = v[i] < v[j] ? v[i] : v[j];
+            O hi = v[i] < v[j] ? v[j] : v[i];
+            v[i] = lo;
+            v[j] = hi;
+        };
+        // Batcher's sorting network of eight.
+        order(0, 1), order(2, 3), order(4, 5), order(6, 7);
+        order(0, 2), order(1, 3), order(4, 6), order(5, 7);
+        order(1, 2), order(5, 6);
+        order(0, 4), order(1, 5), order(2, 6), order(3, 7);
+        order(2, 4), order(3, 5);
+        order(1, 2), order(3, 4), order(5, 6);
+        shift = v[3] * O(0.5) + v[4] * O(0.5);
+    }
+    __device__ Acc init() const { return Acc{O(0), O(0), O(0)}; }
+    __device__ Acc load(T x, int64_t, int64_t) const {
+        O v = load_op<DT>(x);
+        O d = v - shift;
+        return Acc{v, d, d * d};
+    }
+    __device__ Acc combine(Acc a, Acc b) const {
+        return Acc{a.sum + b.sum, a.d + b.d, a.d2 + b.d2};
+    }
+    // The sum of the squared deviations of `n` elements.
+    static __device__ O squares(Acc a, O n) {
+        O s = a.d2 - a.d * (a.d / n);
+        // Squares beyond the dtype stay infinite; rounding can't make the sum negative. A NaN
+        // stays one.
+        if (__builtin_isinf(a.d2) && __builtin_isfinite(a.d)) s = a.d2;
+        return s < O(0) ? O(0) : s;
+    }
+    // Whether `squares` lost more digits than rounding the elements does: (Σd)² / n, the part
+    // that cancels, is over kCancels times the rest, or Σd² is beyond the dtype.
+    static __device__ bool cancels(Acc a, O n) {
+        if (a.d2 == O(0) || !__builtin_isfinite(a.d)) return false;
+        return !(a.d * (a.d / n) <= O(kCancels) * squares(a, n)) || __builtin_isinf(a.d2);
+    }
+};
+
+// Where Shifted looks: eight elements spread unevenly (multiples of the golden ratio, in
+// 1 / 65536 of the elements), so that they don't all fall on the same place of each image.
+template <int DT>
+Shifted<DT> shifted_fold(const ReduceArgs &a) {
+    constexpr int64_t kAt[kShiftSamples] = {20251, 60755, 35722, 10690, 51193, 26161, 1128, 41632};
+    const ReducePlan &p = a.plan;
+    Shifted<DT> f{};
+    for (int k = 0; k < kShiftSamples; ++k) {
+        int64_t j = (p.nred >> 16) * kAt[k] + (((p.nred & 65535) * kAt[k]) >> 16);
+        f.samples[k] = row_offset(a.red, j / p.row) + (j % p.row) * p.step;
+    }
+    return f;
+}
+
 // What a training pass computes per channel from its mean and sum of squared deviations
 // (BatchNorm::saved_stats, update_running_stats and the coefficients of batch_norm).
 template <int DT, int PD>
@@ -209,6 +295,148 @@ struct FinishSink {
     }
 };
 
+// The sum, the mean (from the channel's shift), the sum of the squared deviations and the count of
+// a chunk, and those of two chunks together (Chan, Golub and LeVeque): the squares only grow, so
+// that no digits are lost however far apart the means are. The accumulated mean counts from
+// `origin`, the first chunk's: next to a mean far from the shift, the steps by which it moves
+// would be lost.
+template <int DT>
+struct Moments {
+    using O = Val<kOpmath<DT>>;
+    struct Acc {
+        O sum;
+        O mean;
+        O squares;
+        O n;
+    };
+    O origin;
+    __device__ Acc init() const { return Acc{O(0), O(0), O(0), O(0)}; }
+    __device__ Acc combine(Acc a, Acc b) const {
+        O n = a.n + b.n;
+        O d = (b.mean - origin) - a.mean;
+        O step = d * (b.n / n);
+        return Acc{a.sum + b.sum, a.mean + step, a.squares + b.squares + step * d * a.n, n};
+    }
+};
+
+// Finish as the sink of the moments.
+template <int DT, int PD>
+struct MomentsSink {
+    Finish<DT, PD> f;
+    __device__ void put(int64_t o, typename Moments<DT>::Acc a, int64_t count) const {
+        f.finish(o, mean_of_sum(a.sum, count), a.squares, count);
+    }
+};
+
+// reduce_kernel for the shifted fold: the moments of each channel, or chunk of one. A group whose
+// squares cancel folds its elements again, from their mean, which is close to them: what is lost
+// then is of second order. That takes another pass over the elements, for the few chunks whose
+// mean is over sqrt(kCancels) deviations from the shift; the others of the block wait for it.
+template <int G, bool MANY, int DT, int PD>
+__global__ void __launch_bounds__(kThreads)
+    moments_kernel(ReduceArgs a, Shifted<DT> op, MomentsSink<DT, PD> sink) {
+    using O = Val<kOpmath<DT>>;
+    using Acc = typename Shifted<DT>::Acc;
+    using Part = typename Moments<DT>::Acc;
+    constexpr int P = kThreads / G;
+    const ReducePlan &p = a.plan;
+    int lane = threadIdx.x % G;
+    int group = threadIdx.x / G;
+    int slot = group;
+    int64_t c = blockIdx.y;
+    bool used = true;
+    if constexpr (MANY) {
+        if (c * chunks_per_block<P>(p.nout) >= p.splits) return;  // a padded block
+        BlockPart part = block_part<P>(c, slot, p.nout);
+        c = part.c;
+        slot = part.slot;
+        used = part.used && c < p.splits;
+    } else {
+        if (c >= p.splits) return;
+    }
+    int64_t j0 = c * p.chunk;
+    int64_t j1 = j0 + p.chunk < p.nred ? j0 + p.chunk : p.nred;
+    O n = static_cast<O>(j1 - j0);
+    // The means of the groups that fold again.
+    __shared__ O means[P];
+    __shared__ bool again[P];
+    for (int64_t tile = blockIdx.x; tile * P < p.nout; tile += gridDim.x) {
+        int64_t o = tile * P + slot;
+        bool valid = used && o < p.nout;
+        int64_t base = valid ? kept_offset(a.kept, o) : 0;
+        Acc acc = op.init();
+        if (valid) {
+            op.begin(static_cast<const Val<DT> *>(a.kept.data) + base);
+            acc = fold_range<G>(op, a, o, base, j0, j1, lane);
+        }
+        acc = group_combine<G>(op, acc);
+        bool cancels = lane == 0 && valid && Shifted<DT>::cancels(acc, n);
+        Part part{acc.sum, acc.d / n, Shifted<DT>::squares(acc, n), n};
+        if (__syncthreads_or(cancels)) {
+            if (lane == 0) {
+                means[group] = part.mean;
+                again[group] = cancels;
+            }
+            __barrier(__CLK_LOCAL_MEM_FENCE);
+            Acc rest = op.init();
+            if (again[group]) {
+                op.shift += means[group];
+                rest = fold_range<G>(op, a, o, base, j0, j1, lane);
+            }
+            rest = group_combine<G>(op, rest);
+            if (cancels) {
+                part.mean += rest.d / n;
+                part.squares = Shifted<DT>::squares(rest, n);
+            }
+        }
+        if (lane == 0 && valid) {
+            if (p.splits == 1) {
+                sink.put(o, part, p.nred);
+            } else {
+                static_cast<Part *>(a.partials)[c * p.nout + o] = part;
+            }
+        }
+    }
+}
+
+// combine_kernel for the moments.
+template <int DT, int PD>
+__global__ void __launch_bounds__(kThreads)
+    moments_combine_kernel(ReduceArgs a, MomentsSink<DT, PD> sink) {
+    const ReducePlan &p = a.plan;
+    const auto *parts = static_cast<const typename Moments<DT>::Acc *>(a.partials);
+    for (int64_t o = blockIdx.x * int64_t{kThreads} + threadIdx.x; o < p.nout;
+         o += int64_t{gridDim.x} * kThreads) {
+        Moments<DT> op{parts[o].mean};
+        sink.put(o, combine_chunks(op, parts, p.nout, p.splits, o), p.nred);
+    }
+}
+
+// launch_reduce for the moments.
+template <int DT, int PD>
+void launch_moments(const ReduceArgs &a, const Finish<DT, PD> &f, hipStream_t s) {
+    static_assert(sizeof(typename Moments<DT>::Acc) <= kReducePartialBytes);
+    const ReducePlan &p = a.plan;
+    if (p.nout == 0) return;
+    const Shifted<DT> op = shifted_fold<DT>(a);
+    const MomentsSink<DT, PD> sink{f};
+    with_group(p.group, [&](auto g) {
+        constexpr int G = decltype(g)::v;
+        if constexpr (kThreads / G > 1) {
+            if (p.splits > 1 && chunks_per_block<kThreads / G>(p.nout) > 1) {
+                launch(moments_kernel<G, true, DT, PD>, plan_grid<G>(p), dim3(kThreads), 0, s, a,
+                       op, sink);
+                return;
+            }
+        }
+        launch(moments_kernel<G, false, DT, PD>, plan_grid<G>(p), dim3(kThreads), 0, s, a, op,
+               sink);
+    });
+    if (p.splits > 1) {
+        launch(moments_combine_kernel<DT, PD>, blocks_for(p.nout), dim3(kThreads), 0, s, a, sink);
+    }
+}
+
 // A plan without chunks in one kernel: each group folds its channel's sum, rounds the mean to
 // opmath, folds the squared deviations from it, and finishes the channel; the same folds and
 // tree as the two passes of launch_reduce, so the bits are the same (as deviations_kernel).
@@ -235,15 +463,24 @@ __global__ void __launch_bounds__(kThreads) stats_kernel(ReduceArgs a, Finish<DT
 }
 
 // The training statistics: with `given` (the means of a source of another layout, computed by
-// hmr_reduce) only the deviations; else in one kernel without chunks, or the means into `means`
-// and then the deviations.
+// hmr_reduce) only the deviations; else the shifted fold. For F64 inputs, whose moments would be
+// larger than a partial result, and in the two-pass test mode: one kernel without chunks, or
+// the means into `means` and then the deviations.
 template <int DT, int PD>
 void launch_stats(const ReduceArgs &a, const Finish<DT, PD> &f, const Val<kOpmath<DT>> *given,
                   Val<kOpmath<DT>> *means, hipStream_t s) {
     const ReducePlan &p = a.plan;
     if (given != nullptr) {
         launch_reduce(a, Deviations<DT>{given, 0}, FinishSink<DT, PD>{f, given}, s);
-    } else if (p.splits == 1) {
+        return;
+    }
+    if constexpr (DT != HMR_F64) {
+        if (forced_composite != 2) {
+            launch_moments(a, f, s);
+            return;
+        }
+    }
+    if (p.splits == 1) {
         with_group(p.group, [&](auto g) {
             constexpr int G = decltype(g)::v;
             launch(stats_kernel<G, DT, PD>, plan_grid<G>(p), dim3(kThreads), 0, s, a, f);
@@ -1055,7 +1292,7 @@ hmr_status hmr_batch_norm_backward_input(hmr_context_t ctx, const hmr_tensor_des
     });
 }
 
-int32_t hmr_batch_norm_composite_forced(void) { return hmr::forced_composite; }
+int32_t hmr_batch_norm_composite_forced(void) { return hmr::forced_composite == 1; }
 
 void hmr_test_force_batch_norm_composite(int32_t on) { hmr::forced_composite = on; }
 

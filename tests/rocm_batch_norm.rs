@@ -1,6 +1,8 @@
 //! Batch normalization on a ROCm GPU (M4 step 7): the kernels of `csrc/norm.hip` against the
-//! composite implementation on the same GPU, bit for bit (review/M4.md, step 7, decision 7-2),
-//! and against the CPU; the review's fixed cases; the rules of the running statistics (checks
+//! composite implementation on the same GPU, bit for bit (review/M4.md, step 7, decision 7-2;
+//! the training statistics in the two passes that the composite implementation takes), and
+//! against the CPU; the statistics that read the input once (review/M5.md, step 5): the same
+//! mean, and a variance as exact as that of two passes; the review's fixed cases; the rules of the running statistics (checks
 //! before writing, versions, what each mode saves); empty inputs; the gradients that are and
 //! aren't computed; higher orders; the same bits in every run and process.
 //!
@@ -32,10 +34,11 @@ unsafe extern "C" {
     fn hmr_test_batch_norm_calls(counts: *mut i64);
 }
 
-/// Runs `f` with this thread's batch norms forced to the composite implementation (or not).
+/// Runs `f` with this thread's batch norms forced to the composite implementation, or to the
+/// kernels with training statistics in two passes, which must have its bits.
 fn with_composite<R>(composite: bool, f: impl FnOnce() -> R) -> R {
     // SAFETY: sets a thread-local value.
-    unsafe { hmr_test_force_batch_norm_composite(composite as i32) };
+    unsafe { hmr_test_force_batch_norm_composite(if composite { 1 } else { 2 }) };
     let r = catch_unwind(AssertUnwindSafe(f));
     // SAFETY: as above.
     unsafe { hmr_test_force_batch_norm_composite(0) };
@@ -54,9 +57,23 @@ fn calls() -> [i64; 5] {
     c
 }
 
+/// The calls since `before`. With fusion, `hmr_batch_norm_apply` (entry 2) reads 0: it may be
+/// part of a fused kernel, and the thread that submits the queue calls it, which may be another
+/// test's.
 fn delta(before: [i64; 5]) -> [i64; 5] {
     let after = calls();
-    std::array::from_fn(|i| after[i] - before[i])
+    std::array::from_fn(|i| {
+        if i == 2 && fused() {
+            0
+        } else {
+            after[i] - before[i]
+        }
+    })
+}
+
+/// Whether the output is recorded for a fused kernel instead of computed at once.
+fn fused() -> bool {
+    std::env::var("HOMURA_JIT").as_deref() != Ok("0")
 }
 
 fn panic_message(f: impl FnOnce()) -> String {
@@ -266,10 +283,10 @@ fn assert_outcomes_bitwise(a: &Outcome, b: &Outcome, what: &str) {
 fn check_against_composite(c: &Case) -> Outcome {
     let inp = inputs(c);
     let before = calls();
-    let kernels = run(c, &inp, GPU, false);
+    let kernels = with_composite(false, || run(c, &inp, GPU, false));
     let ran = delta(before);
     assert!(
-        ran[0] + ran[1] > 0 && ran[2] > 0,
+        ran[0] + ran[1] > 0 && (ran[2] > 0 || fused()),
         "{c:?}: the forward kernels didn't run: {ran:?}"
     );
     let composite = with_composite(true, || {
@@ -637,6 +654,199 @@ fn fixed_cases_give_the_bits_of_the_composite_implementation() {
     }
 }
 
+/// The statistics that read the input once: the mean of two passes bit for bit, and a variance
+/// within a few roundings of the exact one also where the mean is large, some elements are far
+/// from the others (the shift's samples among them) or all are equal; special values give what
+/// two passes give. F64 inputs always take two passes.
+#[test]
+fn statistics_of_one_pass_keep_the_mean_and_the_precision() {
+    // `kAt` of csrc/norm.hip.
+    const SHIFT_SAMPLES: [usize; 8] = [20251, 60755, 35722, 10690, 51193, 26161, 1128, 41632];
+    // Plans without chunks and with them (the last one of a single element for 290), groups of 1,
+    // 32 and 256 lanes, few elements.
+    let shapes: [&[usize]; 8] = [
+        &[2, 3],
+        &[64, 6],
+        &[290, 6],
+        &[4, 5, 14, 14],
+        &[2, 3, 100, 100],
+        &[32, 16, 16, 16],
+        &[8, 600, 7, 7],
+        &[5, 2, 300],
+    ];
+    let kinds = [
+        "plain",
+        "large mean",
+        "relu",
+        "outliers",
+        "equal",
+        "special",
+        "sampled outliers",
+    ];
+    for (dtype, param) in PAIRS {
+        for (k, shape) in shapes.iter().enumerate() {
+            for kind in kinds {
+                let mut w = rocm::Words::new(9000 + k as u64);
+                let (n, c) = (shape.iter().product::<usize>(), shape[1]);
+                let per_channel = n / c;
+                let x = uniform(&mut w, n, -1.5, 1.5);
+                let x = match kind {
+                    "large mean" => x.mul(0.25).add(1000.0),
+                    "relu" => x.relu(),
+                    "equal" => homura::full_with([n], 1.7, DType::F64),
+                    _ => x,
+                };
+                let mut v = x.to_vec::<f64>();
+                match kind {
+                    // The first and the last element of every image.
+                    "outliers" => {
+                        let inner = per_channel / shape[0];
+                        for image in v.chunks_mut(inner) {
+                            image[0] = 900.0;
+                            image[inner - 1] = -900.0;
+                        }
+                    }
+                    // The eight elements from which the pass takes its shift (csrc/norm.hip).
+                    "sampled outliers" => {
+                        let inner = per_channel / shape[0];
+                        for o in 0..c {
+                            for at in SHIFT_SAMPLES {
+                                let j = ((per_channel >> 16) * at)
+                                    + (((per_channel & 65535) * at) >> 16);
+                                v[(j / inner * c + o) * inner + j % inner] = 100.0;
+                            }
+                        }
+                    }
+                    "special" => v[n / 2] = [f64::NAN, f64::INFINITY][k % 2],
+                    _ => {}
+                }
+                let x = Tensor::from_slice(&v, shape.to_vec()).to(dtype);
+                let stats = |two_passes: bool| {
+                    let run = || {
+                        // Momentum 1: the batch's statistics.
+                        let (rm, rv) = (
+                            homura::zeros([c]).to((param, GPU)),
+                            homura::ones([c]).to((param, GPU)),
+                        );
+                        let options = BatchNormOptions {
+                            training: true,
+                            momentum: 1.0,
+                            ..Default::default()
+                        };
+                        batch_norm(&x.to(GPU), Some(&rm), Some(&rv), None, None, options);
+                        (rm, rv)
+                    };
+                    if two_passes {
+                        with_composite(false, run)
+                    } else {
+                        run()
+                    }
+                };
+                let what = format!("{dtype} {param} {shape:?} {kind}");
+                let ((m1, v1), (m2, v2)) = (stats(false), stats(true));
+                assert_bitwise(&m1, &m2, &format!("{what}: mean"));
+                if dtype == DType::F64 {
+                    assert_bitwise(&v1, &v2, &format!("{what}: variance"));
+                    continue;
+                }
+                // The exact variance of the elements as stored.
+                let exact = x.to(DType::F64);
+                let mut kept: Vec<i64> = (0..shape.len() as i64).collect();
+                kept.remove(1);
+                let exact = floats(&exact.var_dim(kept, 1, false));
+                for (o, ((one, two), e)) in
+                    floats(&v1).iter().zip(floats(&v2)).zip(&exact).enumerate()
+                {
+                    let what =
+                        format!("{what}, channel {o}: {one:e}, two passes {two:e}, exact {e:e}");
+                    if !e.is_finite() {
+                        assert!(one.is_nan() && two.is_nan(), "{what}");
+                    } else if kind == "equal" {
+                        assert_eq!(*one, 0.0, "{what}");
+                    } else {
+                        let bound = 40.0 * rocm::unit_roundoff(DType::F32) * e + ulp(param, *e);
+                        assert!((one - e).abs() <= bound, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Channels of one value but for some of the elements the shift comes from: with any number of
+/// them the variance keeps its digits (it was 0 or infinite with three to five; review/M5.md,
+/// R262), also next to channels without outliers, which share the blocks.
+#[test]
+fn outliers_that_the_shift_is_taken_from_keep_the_precision() {
+    const SHIFT_SAMPLES: [usize; 8] = [20251, 60755, 35722, 10690, 51193, 26161, 1128, 41632];
+    let options = BatchNormOptions {
+        training: true,
+        momentum: 1.0,
+        ..Default::default()
+    };
+    // (images, channels, elements of an image): chunks and none; one, 8 and 256 groups a block.
+    for (images, c, inner) in [(1, 2, 65536), (256, 2, 12544), (64, 40, 49), (300, 300, 1)] {
+        let n = images * inner;
+        for (rest, amp) in [(0.0f32, 12.345f32), (3.3, 1.23), (0.0, 1e4), (-7.0, 1e17)] {
+            for outliers in 1..=8 {
+                let mut v = vec![rest; n * c];
+                for at in &SHIFT_SAMPLES[..outliers] {
+                    let j = ((n >> 16) * at) + (((n & 65535) * at) >> 16);
+                    for o in (0..c).step_by(2) {
+                        v[(j / inner * c + o) * inner + j % inner] = amp;
+                    }
+                }
+                let x = Tensor::from_slice(&v, [images, c, inner]).to(GPU);
+                let (rm, rv) = (homura::zeros([c]).to(GPU), homura::ones([c]).to(GPU));
+                batch_norm(&x, Some(&rm), Some(&rv), None, None, options);
+                let (k, m) = (outliers as f64, n as f64);
+                let exact = (amp as f64 - rest as f64).powi(2) * k * (1.0 - k / m) / (m - 1.0);
+                for (o, found) in floats(&rv).into_iter().enumerate() {
+                    let what = format!("{images}x{c}x{inner} {rest} {amp} {outliers}, channel {o}");
+                    if o % 2 == 1 {
+                        assert_eq!(found, 0.0, "{what}");
+                    } else {
+                        assert!(
+                            (found / exact - 1.0).abs() <= 40.0 * rocm::unit_roundoff(DType::F32),
+                            "{what}: {found:e}, exact {exact:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Squares of the differences from the shift whose sum is beyond F32, where those of the
+/// deviations from the mean aren't: the elements the shift comes from are 0, the others `v`, so
+/// that Σd² = 8 v² overflows, but neither (Σd)² / n = 4 v² nor the 4 v² that remain. (More elements
+/// would make chunks.)
+#[test]
+fn squares_that_overflow_only_before_the_shift_moves() {
+    const SHIFT_SAMPLES: [usize; 8] = [20251, 60755, 35722, 10690, 51193, 26161, 1128, 41632];
+    let v = 7.75e18f32;
+    let mut values = [v; 16];
+    for at in SHIFT_SAMPLES {
+        values[(16 * at) >> 16] = 0.0;
+    }
+    assert_eq!(values.iter().filter(|&&x| x == 0.0).count(), 8);
+    let x = Tensor::from_slice(&values, [16, 1]).to(GPU);
+    let (rm, rv) = (homura::zeros([1]).to(GPU), homura::ones([1]).to(GPU));
+    let options = BatchNormOptions {
+        training: true,
+        momentum: 1.0,
+        ..Default::default()
+    };
+    batch_norm(&x, Some(&rm), Some(&rv), None, None, options);
+    let exact = 4.0 * (v as f64).powi(2) / 15.0;
+    let found = floats(&rv)[0];
+    let bound = 40.0 * rocm::unit_roundoff(DType::F32);
+    assert!(
+        (found / exact - 1.0).abs() <= bound,
+        "{found:e}, exact {exact:e}"
+    );
+}
+
 #[test]
 fn a_channel_of_more_than_2_24_elements() {
     // n converts to F32 with rounding past 2^24 (`var_sum / n`, `sum / n`).
@@ -648,14 +858,23 @@ fn a_channel_of_more_than_2_24_elements() {
 
 /// Asserts that the gradients without `create_graph` (the kernels, with the saved statistics)
 /// have the bits of those with it (the composite implementation computing the statistics
-/// again).
+/// again), whether the forward pass read the input once or twice.
 #[track_caller]
 fn check_against_create_graph(c: &Case) {
     let inp = inputs(c);
-    let kernels = run(c, &inp, GPU, false);
-    let recorded = run(c, &inp, GPU, true);
-    for (i, (a, b)) in kernels.grads.iter().zip(&recorded.grads).enumerate() {
-        assert_bitwise(a, b, &format!("{c:?}: gradient {i} with create_graph"));
+    for two_passes in [false, true] {
+        let [kernels, recorded] = [false, true].map(|graph| {
+            let run = || run(c, &inp, GPU, graph);
+            if two_passes {
+                with_composite(false, run)
+            } else {
+                run()
+            }
+        });
+        for (i, (a, b)) in kernels.grads.iter().zip(&recorded.grads).enumerate() {
+            let what = format!("{c:?}: gradient {i} with create_graph, two passes {two_passes}");
+            assert_bitwise(a, b, &what);
+        }
     }
 }
 
@@ -669,6 +888,76 @@ fn saved_statistics_have_the_bits_of_computing_them_again() {
             check_against_create_graph(&c);
         }
     }
+}
+
+/// Where the statistics computed again are far from the saved ones (a mean that isn't an F32), or
+/// both infinite (a tiny `eps`), `create_graph` still gives the same gradients, and they have gradients.
+#[test]
+fn create_graph_keeps_the_gradients_of_inexact_statistics() {
+    for (values, eps) in [
+        ([16777216.0f32, 16777218.0], 1e-5),
+        ([1e6, 1_000_000.06], 1e-5),
+        ([2.0, 2.0], 1e-300),
+    ] {
+        let x = Tensor::from_slice(&values, [2, 1]).to(GPU);
+        let w = homura::ones([1]).to(GPU);
+        x.requires_grad_(true);
+        w.requires_grad_(true);
+        let options = BatchNormOptions {
+            training: true,
+            eps,
+            ..Default::default()
+        };
+        let y = batch_norm(&x, None, None, Some(&w), None, options);
+        let [kernels, recorded] = [false, true].map(|create_graph| {
+            let options = GradOptions {
+                grad_outputs: vec![Some(Tensor::from_slice(&[0.5f32, 2.0], [2, 1]).to(GPU))],
+                create_graph,
+                retain_graph: Some(true),
+                ..Default::default()
+            };
+            autograd::grad(&[&y], &[&x, &w], options)
+                .into_iter()
+                .map(Option::unwrap)
+                .collect::<Vec<_>>()
+        });
+        for (a, b) in kernels.iter().zip(&recorded) {
+            let (a, b) = (floats(&a.detach()), floats(&b.detach()));
+            let same = |(a, b): (&f64, &f64)| a == b || (a.is_nan() && b.is_nan());
+            assert!(a.iter().zip(&b).all(same), "{values:?}: {a:?} {b:?}");
+        }
+        let second = autograd::grad(&[&recorded[1].sum()], &[&x], GradOptions::default());
+        assert!(second[0].is_some());
+    }
+}
+
+/// Constant channels whose mean, computed again, is some units in the last place off: the
+/// variance is then far from the saved one, 0, and invstd several times smaller. The gradients
+/// still have the same bits with `create_graph`.
+#[test]
+fn create_graph_keeps_the_gradients_of_constant_channels() {
+    let (n, c) = (300_000, 64);
+    let row: Vec<f32> = (0..c).map(|o| 1000.0 + 12.345 * o as f32).collect();
+    let x = Tensor::from_slice(&row, [1, c]).expand([n, c]).to(GPU);
+    let x = x.contiguous();
+    x.requires_grad_(true);
+    let options = BatchNormOptions {
+        training: true,
+        ..Default::default()
+    };
+    let y = batch_norm(&x, None, None, None, None, options);
+    let g: Vec<f32> = (0..n).map(|j| 1.0 + (j % 1021) as f32 / 1021.0).collect();
+    let g = Tensor::from_slice(&g, [n, 1]).expand([n, c]).to(GPU);
+    let [kernels, recorded] = [false, true].map(|create_graph| {
+        let options = GradOptions {
+            grad_outputs: vec![Some(g.clone())],
+            create_graph,
+            retain_graph: Some(true),
+            ..Default::default()
+        };
+        autograd::grad(&[&y], &[&x], options)[0].clone().unwrap()
+    });
+    assert_bitwise(&kernels, &recorded, "the input's gradient");
 }
 
 #[test]

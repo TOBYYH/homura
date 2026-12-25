@@ -175,7 +175,7 @@ selects positions along an axis with an output shaped like its index tensor and 
 on the same device. Both methods require `I32` or `I64` indices with nonnegative positions.
 `index_add` and `scatter_add` accumulate contributions at indexed positions.
 
-Methods ending in `_`, such as `add_`, `copy_`, and `fill_`, write to the receiver and return
+Methods ending in `_`, such as `add_`, `relu_`, `copy_`, and `fill_`, write to the receiver and return
 `&Self`. In-place arithmetic requires the broadcast result to have the receiver's existing
 shape and the result dtype to pass `can_cast` for the receiver's dtype. `copy_` broadcasts its
 source and handles dtype and device conversion. In grad mode, recorded writes to a leaf

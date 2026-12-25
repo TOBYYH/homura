@@ -791,9 +791,11 @@ hmr_status hmr_conv(hmr_context_t ctx, const hmr_conv_desc *desc, int32_t path, 
  * batch_norm on ROCm, with the operations and roundings of its CPU implementation
  * (src/nn/functional/norm.rs, src/autograd/formulas/norm.rs). `opmath` is the dtype the values
  * are computed in: F32 for F16 and BF16 inputs, otherwise the input's. A channel's statistics are
- * sums over the `count` elements of that channel, accumulated in f64 with the plan of the
+ * sums over the `count` elements of that channel, accumulated in opmath with the plan of the
  * reductions (csrc/reduce.hpp) for `kept` and `red`, so they have the bits of the reductions
- * homura's composite implementation runs on the same layout.
+ * homura's composite implementation runs on the same layout; only the squared deviations of a
+ * training pass are summed otherwise (`Shifted` in csrc/norm.hip), unless the input is F64 or
+ * `mean` is given.
  *
  * `kept` (the C channels) and `red` (the other dimensions) describe the contiguous source x of
  * the reductions in the input's dtype, as hmr_reduce takes them; in the backward reduction the
@@ -983,9 +985,11 @@ hmr_status hmr_jit_launch(hmr_context_t ctx, hmr_kernel_t kernel, const uint32_t
  * hmr_test_conv_calls(): the number of hmr_conv calls on the calling thread that queued work, per
  * direction (counts[HMR_CONV_FORWARD] and so on), to test that gradients nobody needs aren't
  * computed.
- * hmr_test_force_batch_norm_composite(on): while `on` is nonzero, hmr_batch_norm_composite_forced
- * returns 1 on the calling thread, so that its batch norms run the composite implementation, the
- * reference the kernels must match bit for bit (review/M4.md, step 7).
+ * hmr_test_force_batch_norm_composite(on): while `on` is 1, hmr_batch_norm_composite_forced
+ * returns 1 on the calling thread, so that its batch norms run the composite implementation;
+ * while it is 2, the kernels compute the training statistics in two passes over the input, whose
+ * bits must be the composite implementation's (review/M4.md, step 7). 0 is the normal state,
+ * which reads the input once and may round the variance differently (review/M5.md, step 5).
  * hmr_test_batch_norm_calls(): the number of calls on the calling thread that queued work of
  * hmr_batch_norm_stats, hmr_batch_norm_eval_stats, hmr_batch_norm_apply,
  * hmr_batch_norm_backward_reduce and hmr_batch_norm_backward_input (counts[0] to counts[4]).

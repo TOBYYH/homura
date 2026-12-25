@@ -6,6 +6,9 @@
 
 #![allow(dead_code)]
 
+use std::process::{Command, Output};
+use std::sync::{Condvar, Mutex};
+
 use half::{bf16, f16};
 use homura::{DType, Device, Tensor};
 
@@ -23,6 +26,23 @@ pub const DTYPES: [DType; 10] = [
     DType::F32,
     DType::F64,
 ];
+
+/// Runs `command`, a child process that uses the GPU, to its end, at most four at a time: ROCm
+/// takes very long to load code objects while many processes do, which looks like a hang.
+pub fn run_child(command: &mut Command) -> Output {
+    static FREE: Mutex<usize> = Mutex::new(4);
+    static FREED: Condvar = Condvar::new();
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *FREE.lock().unwrap() += 1;
+            FREED.notify_one();
+        }
+    }
+    *FREED.wait_while(FREE.lock().unwrap(), |n| *n == 0).unwrap() -= 1;
+    let _slot = Slot;
+    command.output().unwrap()
+}
 
 /// A deterministic stream of 64-bit words (SplitMix64).
 pub struct Words(u64);

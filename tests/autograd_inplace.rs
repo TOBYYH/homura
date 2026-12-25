@@ -256,6 +256,15 @@ fn in_place_operations_record_the_node_of_the_out_of_place_operation() {
             grads: vec![vec![3., 80.], vec![0., 32. * 2f32.ln()]],
         },
         Recorded {
+            name: "relu_",
+            op: Box::new(|y| _ = y.relu_()),
+            node: "ReluBackward0",
+            edges: vec![],
+            operands: vec![],
+            value: vec![1., 2.],
+            grads: vec![vec![1., 1.]],
+        },
+        Recorded {
             name: "clamp_ scalar",
             op: Box::new(|y| _ = y.clamp_(0.0, 1.5)),
             node: "ClampBackward1",
@@ -1356,6 +1365,82 @@ fn in_place_operations_inside_functions_pass_gradcheck() {
     let inputs = [&x, &z, &w];
     gradcheck(f, &inputs, GradcheckOptions::default()).unwrap();
     gradgradcheck(f, &inputs, GradcheckOptions::default()).unwrap();
+}
+
+// ---------------------------------------------------------------- relu_
+
+#[test]
+fn relu_in_place_equals_relu() {
+    let x = leaf(&[
+        -1.5,
+        -0.0,
+        0.0,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+        -f32::INFINITY,
+    ]);
+    for dtype in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+        let run = |in_place: bool| {
+            let y = x.to(dtype).mul(2.0);
+            let z = if in_place {
+                assert!(y.relu_().is_same(&y));
+                y
+            } else {
+                y.relu()
+            };
+            // Its gradient reads the result, which later reads don't change.
+            let g = grad_vals(&z.mul(3.0), &[&x]);
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            (bits(&vals(&z)), bits(&g[0]))
+        };
+        assert_eq!(run(true), run(false), "{dtype}");
+    }
+    // Without a graph: integers, a view (its base sees the write), a transposed layout, meta.
+    let i = ints(&[-2, 0, 3]);
+    i.relu_();
+    assert_eq!(i.to_vec::<i64>(), [0, 0, 3]);
+    let base = Tensor::from_slice(&[-1.0f32, 2.0, -3.0, 4.0, -5.0, 6.0], [2, 3]);
+    base.transpose(0, 1).narrow(0, 1, 2).relu_();
+    assert_eq!(base.to_vec::<f32>(), [-1.0, 2.0, 0.0, 4.0, 0.0, 6.0]);
+    assert_eq!(homura::zeros_with([2], Device::Meta).relu_().shape(), [2]);
+}
+
+#[test]
+fn relu_in_place_checks_before_it_writes() {
+    let b = homura::tensor([true, false]);
+    let message = panic_message(|| _ = b.relu_());
+    assert!(message.contains("not supported for bool"), "{message}");
+    let x = leaf(&[-1., 2.]);
+    let message = panic_message(|| _ = x.relu_());
+    assert!(message.contains("a leaf Variable"), "{message}");
+    assert_eq!(vals(&x), [-1., 2.]);
+    // The result is saved: a write after it makes the backward pass fail.
+    let y = &x * 1.0;
+    y.relu_();
+    y.add_(1.0);
+    let message = panic_message(|| y.sum().backward());
+    assert!(message.contains("modified by an inplace"), "{message}");
+    // The value before relu_ isn't: what saved it notices the write.
+    let y = &x * 1.0;
+    let z = y.sin();
+    y.relu_();
+    let message = panic_message(|| z.sum().backward());
+    assert!(message.contains("modified by an inplace"), "{message}");
+}
+
+#[test]
+fn relu_in_place_has_higher_orders() {
+    use homura::autograd::{GradcheckOptions, gradcheck, gradgradcheck};
+    let x = Tensor::from_slice(&[-1.2f64, 0.7, 2.5, -0.4], [4]);
+    x.requires_grad_(true);
+    let f = |i: &[Tensor]| {
+        let y = i[0].mul(&i[0]).mul(&i[0]);
+        y.relu_();
+        vec![y.mul(&i[0])]
+    };
+    gradcheck(f, &[&x], GradcheckOptions::default()).unwrap();
+    gradgradcheck(f, &[&x], GradcheckOptions::default()).unwrap();
 }
 
 // ---------------------------------------------------------------- clamp_ and promoted bounds

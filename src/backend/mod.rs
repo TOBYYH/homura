@@ -437,8 +437,8 @@ fn host_device_copy(dst: &TensorData, src: &TensorData) -> Result<(), AllocError
 }
 
 #[track_caller]
-pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
-    dispatch_rocm!(out, unary(op, out, src))
+pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) -> Result<(), DeviceFailure> {
+    pointwise!(out, unary(op, out, src))
 }
 
 #[track_caller]

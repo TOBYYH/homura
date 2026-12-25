@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `Tensor::relu_`, the in-place `relu`.
 - An API guide in `docs/` (linked from the README), organized by task: tensors, devices and
   runtime, automatic differentiation, neural networks, optimizers, checkpoint I/O and
   pretrained models, with instructions for building the Rustdoc reference.
@@ -20,8 +21,24 @@ All notable changes to this project are documented in this file. The format is b
   batch-norm statistics and gradient sums. F64 tensors still accumulate in `f64`, and the CPU
   backend is unchanged. Results stay deterministic (fixed reduction plans) but may differ from
   0.5.x in the last bits, and intermediate sums, products and squared deviations beyond the
-  `f32` range now overflow to infinity (the F32 mean of `[3e38, 3e38]` is `inf`); the fused
-  batch-norm kernels still match the composite form bit for bit.
+  `f32` range now overflow to infinity (the F32 mean of `[3e38, 3e38]` is `inf`).
+- **Numeric contract (ROCm):** `batch_norm` in training computes the mean and the variance of F32,
+  F16 and BF16 inputs in one pass over the elements instead of two. The mean keeps its bits; the
+  variance, and what follows from it, can change in the last bits. It is as exact as before for
+  ordinary inputs (a few units in the last place) and much more exact when a channel's mean is
+  large compared to its deviation.
+- On ROCm, the output of `batch_norm` runs in the same kernel as the elementwise operations that
+  follow it (a residual sum, a ReLU), with the same bits.
+- On ROCm, elementwise operations with an operand broadcast along the last dimension or repeated
+  for every row (`[n, c, h, w] * [c, 1, 1]`, `[n, d] + [d]`) read and write vectors instead of
+  single elements in fused kernels, reductions of one tensor shape that don't depend on each other
+  share one pass over the elements also when their sums are split, and in-place updates of single
+  elements, such as the batch counters of batch norms, run together, up to 16 in a kernel.
+- `homura-models`: ResNets add the residual and apply their ReLUs in place, which takes less
+  memory (ResNet-50 inference on a batch of 32 in F16 on ROCm: a peak of 297 MiB instead of
+  397). F16 and BF16 logits may differ in the last bits on ROCm.
+- On ROCm, the backward pass of `max_pool2d` without a dilation computes four neighbouring
+  elements per thread, with the same bits.
 - **Numeric contract (ROCm):** elementwise operations that a thread records one after another
   on the same elements (arithmetic, comparisons, `where`, casts and `concat`) run as one
   kernel, compiled at run time with hipRTC and cached on disk (the first run of a program

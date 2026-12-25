@@ -1,8 +1,8 @@
 //! Elementwise binary and ternary operations, and in-place writes.
 
 use super::{
-    BinaryOp, Operand, cast_and_expand_data, clone_data, common_device, fill_value, scalar_data,
-    scalar_value,
+    BinaryOp, Operand, UnaryOp, cast_and_expand_data, clone_data, common_device, fill_value,
+    scalar_data, scalar_value,
 };
 use crate::backend;
 use crate::dtype::ResultType;
@@ -81,6 +81,7 @@ enum PointwiseOp {
     Binary(BinaryOp, TensorData, TensorData),
     Scalar(BinaryOp, TensorData, Scalar, bool),
     Select(TensorData, Resolved, Resolved),
+    Unary(UnaryOp, TensorData),
 }
 
 /// The validated shape and resolved operands of an elementwise operation.
@@ -112,6 +113,7 @@ impl Pointwise {
             Some(PointwiseOp::Select(cond, x, y)) => {
                 backend::where_constant(out, cond, x.branch(), y.branch())
             }
+            Some(PointwiseOp::Unary(op, x)) => backend::unary(*op, out, x),
             None => Ok(()),
         }
     }
@@ -127,7 +129,9 @@ impl Pointwise {
         }
         let inputs = match &self.op {
             Some(PointwiseOp::Binary(_, a, b)) => [Some(a), Some(b), None],
-            Some(PointwiseOp::Scalar(_, a, _, _)) => [Some(a), None, None],
+            Some(PointwiseOp::Scalar(_, a, _, _) | PointwiseOp::Unary(_, a)) => {
+                [Some(a), None, None]
+            }
             Some(PointwiseOp::Select(cond, x, y)) => [Some(cond), x.tensor(), y.tensor()],
             None => return false,
         };
@@ -232,6 +236,21 @@ pub(super) fn prepare_binary(op: BinaryOp, lhs: &Operand, rhs: &Operand) -> Poin
         device,
         shape,
         op,
+    }
+}
+
+/// `op(x)` in the dtype of `x`, for the in-place form of `op`.
+#[track_caller]
+pub(super) fn prepare_unary(op: UnaryOp, x: &Tensor) -> Pointwise {
+    let x = x.data();
+    if x.dtype == DType::Bool {
+        panic!("{op:?} is not supported for bool tensors");
+    }
+    Pointwise {
+        dtype: x.dtype,
+        device: x.device(),
+        shape: x.layout.shape.clone(),
+        op: (x.device() != Device::Meta).then_some(PointwiseOp::Unary(op, x)),
     }
 }
 

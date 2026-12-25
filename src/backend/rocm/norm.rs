@@ -7,9 +7,10 @@
 //! plans (`csrc/reduce.hpp`) are those of the reductions of the composite implementation; the
 //! per-channel tensors are contiguous, the running statistics of any layout.
 
-use super::copy::{buffer, descs, device_index, dtype_code};
-use super::ir::BufferAccess;
-use super::queue::run_opaque;
+use super::copy::{buffer, descs, descs_with_dims, device_index, dtype_code};
+use super::fusion::PwInfo;
+use super::ir::{BufferAccess, CompactDesc, FusibleOp, InlineVec, OutputSlot};
+use super::queue::{record_fusible, run_opaque};
 use super::reduce::describe;
 use super::{call, expect, ffi, workspace};
 use crate::backend::BatchNormKernel;
@@ -216,7 +217,9 @@ pub(crate) fn batch_norm_eval_stats(x: &TensorData, k: &BatchNormKernel<'_>, bac
     });
 }
 
-/// `out = x * alpha + beta` for the channel of each element (the new `out`, of `x`'s shape).
+/// `out = x * alpha + beta` for the channel of each element (the new `out`, of `x`'s shape). One
+/// IR node, which elementwise operations on `out` join in one kernel; alone it runs the
+/// precompiled kernel (`csrc/norm.hip`), with the same bits.
 #[track_caller]
 pub(crate) fn batch_norm_apply(
     out: &TensorData,
@@ -224,23 +227,51 @@ pub(crate) fn batch_norm_apply(
     alpha: &TensorData,
     beta: &TensorData,
 ) {
-    let [o, xd] = full_descs("batch_norm_apply", [out, x]);
-    let (a, b) = (
-        address("batch_norm_apply", alpha),
-        address("batch_norm_apply", beta),
-    );
-    let channels = x.layout.shape[1] as i64;
-    let reads = [
-        BufferAccess::from_tensor("batch_norm_apply", x),
-        BufferAccess::from_tensor("batch_norm_apply", alpha),
-        BufferAccess::from_tensor("batch_norm_apply", beta),
-    ];
-    let writes = [BufferAccess::from_tensor("batch_norm_apply", out)];
-    // SAFETY: the descriptions and the coefficients (C opmath elements) lie in device memory of
-    // `out`'s device; `out` is a new tensor.
-    run(out, &reads, &writes, &[], |ctx| unsafe {
-        ffi::hmr_batch_norm_apply(ctx, &o, &xd, a, b, channels)
+    const NAME: &str = "batch_norm_apply";
+    let [o, xd] = full_descs(NAME, [out, x]);
+    let shape = &x.layout.shape;
+    let per_channel = |t: &TensorData| {
+        debug_assert!(t.layout.is_contiguous() && t.layout.shape[..] == [shape[1]]);
+        let dims = [(shape[1], [1])];
+        let [d] = expect(descs_with_dims(NAME, [t], [t.layout.offset as i64], &dims));
+        CompactDesc::from_ffi(&d)
+    };
+    let mut reads = InlineVec::new();
+    for t in [x, alpha, beta] {
+        reads.push(BufferAccess::from_tensor(NAME, t));
+    }
+    let mut writes = InlineVec::new();
+    writes.push(BufferAccess::from_tensor(NAME, out));
+    let mut outputs = InlineVec::new();
+    outputs.push(OutputSlot::from_tensor(NAME, out));
+    // The coefficients broadcast to the shape of `x`.
+    let [a, b] = [alpha, beta].map(|t| {
+        let mut l = x.layout.clone();
+        l.strides.iter_mut().for_each(|s| *s = 0);
+        l.strides[1] = t.layout.strides[0];
+        l.offset = t.layout.offset;
+        TensorData {
+            layout: l,
+            ..t.clone()
+        }
     });
+    let pw = PwInfo::new(NAME, out, &[x, &a, &b]);
+    let op = FusibleOp::ChannelAffine {
+        out: CompactDesc::from_ffi(&o),
+        x: CompactDesc::from_ffi(&xd),
+        alpha: per_channel(alpha),
+        beta: per_channel(beta),
+        channels: shape[1] as i64,
+    };
+    expect(record_fusible(
+        device_index(out),
+        op,
+        reads,
+        writes,
+        outputs,
+        pw,
+        &[],
+    ));
 }
 
 /// The sums of the backward pass over the contiguous `x` and `grad`: `k.grad_weight`,

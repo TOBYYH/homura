@@ -26,7 +26,8 @@
 //!   output of each stage's hidden state (`output_hidden_states`); [`ResNetModel::forward`]
 //!   returns a [`ResNetModelOutput`], the classification model the logits. `ResNetBackbone` and
 //!   the configuration's `out_features` / `out_indices` aren't supported.
-//! - The residual sum makes a new tensor where transformers adds in place.
+//! - ReLUs write into the normalized output or the residual sum they follow (`relu_`), where
+//!   transformers makes a new tensor; the values and gradients are the same.
 //! - Configurations that transformers builds odd models from are errors (see
 //!   [`ResNetConfig::validate`]), and only the activations of
 //!   [`Activation::NAMES`](crate::activations::Activation::NAMES) are known.

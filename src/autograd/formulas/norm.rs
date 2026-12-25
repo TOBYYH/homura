@@ -379,8 +379,8 @@ pub(crate) struct Running<'a> {
 /// Records `out = batch_norm(input, weight, bias)`. `weight` is saved, as in PyTorch, and the
 /// running statistics in evaluation mode (`running`), which the gradients use. The batch
 /// statistics are computed again from the saved input, unless the forward pass ran the batch
-/// norm kernels (`ops::batch_norm`), which give the saved mean and invstd (`saved`, the bits a
-/// computation again would give) to the backward pass's kernels.
+/// norm kernels (`ops::batch_norm`), which give the saved mean and invstd (`saved`) to the
+/// backward pass. A computation again gives the same mean but can round invstd differently.
 #[track_caller]
 pub(crate) fn batch_norm(
     input: &Tensor,
@@ -412,7 +412,9 @@ pub(crate) fn batch_norm(
 ///
 /// In training the statistics are computed again from the saved input, as the forward pass did:
 /// with `create_graph` the computation is recorded, so that the gradients depend on the input
-/// through them too, as PyTorch's `batchnorm_double_backward` describes. In evaluation mode
+/// through them too, as PyTorch's `batchnorm_double_backward` describes. If the forward pass
+/// saved an invstd, the computed one takes its value, so that `create_graph` doesn't change the
+/// gradients. In evaluation mode
 /// `invstd = 1 / √(running_var + eps)` is computed in `F64`, as PyTorch's backward kernel does.
 ///
 /// Without `create_graph`, on a backend with batch norm kernels (`ops::batch_norm`), the kernels
@@ -425,6 +427,16 @@ struct NativeBatchNormBackward0 {
     /// The forward kernels' saved mean and invstd (training).
     saved: Option<(SavedId, SavedId)>,
     args: BatchNorm,
+}
+
+/// `value`, with the dependence on the input that `computed` has: `computed` minus itself as a
+/// constant is 0 and has its gradient. (Adding the difference of the two to `computed` would round
+/// where they are far apart, as for a constant channel with a rounded mean.) Where `computed` is
+/// infinite, with a tiny `eps`, `value` alone.
+#[track_caller]
+fn with_value(computed: &Tensor, value: &Tensor) -> Tensor {
+    let zero = computed.sub(computed.detach());
+    value.add(zero.masked_fill(&zero.not_equal(&zero), 0.0))
 }
 
 impl Node for NativeBatchNormBackward0 {
@@ -495,7 +507,14 @@ impl Node for NativeBatchNormBackward0 {
         let (mean, invstd) = match &running {
             None => {
                 let (mean, var_sum) = args.moments(&x);
-                args.saved_stats(&mean, &var_sum, n)
+                let (mean, invstd) = args.saved_stats(&mean, &var_sum, n);
+                match self.saved {
+                    Some((_, saved)) => {
+                        let saved = ctx.unpack(saved).reshape(&channels);
+                        (mean, with_value(&invstd, &saved))
+                    }
+                    None => (mean, invstd),
+                }
             }
             Some((running_mean, running_var)) => {
                 let invstd = running_var

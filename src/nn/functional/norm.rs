@@ -276,7 +276,9 @@ fn check_channels(name: &str, t: Option<&Tensor>, channels: usize) {
 /// On ROCm GPUs dedicated kernels compute the same operations in the same dtypes, with the sums
 /// in the order of the GPU's reductions, which accumulate in `F32` (`F64` for `F64` inputs): the
 /// results are those of the operations above on the GPU, bit for bit, and differ from the CPU's
-/// by the rounding of that accumulation. There
+/// by the rounding of that accumulation. The variance of a training pass (except of `F64`
+/// inputs) is rounded in another way: the mean and the variance come from one pass over the
+/// elements, which sums their differences from a value near the channel's mean. There
 /// the graph also keeps the saved mean and invstd of a training pass, so that a backward pass
 /// without `create_graph` doesn't compute them again.
 ///
@@ -445,7 +447,8 @@ pub fn batch_norm(
 }
 
 /// [`batch_norm`] after its checks, with homura's operations: the reference of the kernels that
-/// some backends have for it (`ops::batch_norm`), which give the same bits.
+/// some backends have for it (`ops::batch_norm`), which give the same bits, except for the
+/// variance of a training pass on ROCm (`csrc/norm.hip`).
 #[track_caller]
 fn composite(
     input: &Tensor,

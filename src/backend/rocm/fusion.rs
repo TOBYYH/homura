@@ -17,6 +17,8 @@
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
+#[cfg(test)]
+mod emulation;
 mod reduce;
 
 pub(crate) use reduce::{
@@ -43,9 +45,9 @@ pub(crate) const MAX_FUSED_INPUTS: usize = 16;
 /// tensors are still alive) never decides between fusing and node-by-node submission. A cap
 /// below the group size would make F16 / BF16 results depend on liveness (§21.2 determinism).
 pub(crate) const MAX_FUSED_STORES: usize = super::queue::MAX_GROUP_NODES;
-/// 64-bit words of the largest argument struct (count, sizes, concat bounds, every tensor
+/// 64-bit words of the largest argument struct (count, rows (3), sizes, concat bounds, every tensor
 /// strided, two immediates per node); kernel arguments are limited to 4 KiB.
-const MAX_ARG_WORDS: usize = 1
+const MAX_ARG_WORDS: usize = 4
     + MAX_PW_DIMS
     + MAX_CONCAT_PARTS
     + (MAX_FUSED_INPUTS + MAX_FUSED_STORES) * (1 + MAX_PW_DIMS)
@@ -56,7 +58,11 @@ const THREADS: u32 = 256;
 /// `kMaxBlocks` of `csrc/kernel.hpp`: the grid-stride loops cover any size with this many.
 const MAX_BLOCKS: i64 = 65408;
 /// Version of the generated source layout, part of every signature.
-const SIGNATURE_VERSION: u8 = 1;
+const SIGNATURE_VERSION: u8 = 2;
+/// Elements a vector path reads and writes at once.
+const VECTOR: i64 = 4;
+/// The shortest rows the row path takes; shorter ones go element by element.
+const MIN_ROW: i64 = 2 * VECTOR;
 
 /// The iteration domain of a pointwise node: its output shape without size-1 dimensions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -498,6 +504,8 @@ enum Kind {
     Fill = 10,
     Concat = 11,
     Triangle = 12,
+    /// Stands for the nodes of [`expand`]; no plan has it.
+    ChannelAffine = 13,
 }
 
 /// What code generation needs of one node: its kind, op code, operand and output dtypes, a flag
@@ -527,7 +535,7 @@ fn is_int(dt: i32) -> bool {
     )
 }
 
-fn elem_bytes(dt: i32) -> u64 {
+pub(super) fn elem_bytes(dt: i32) -> u64 {
     match dt {
         ffi::HMR_BOOL | ffi::HMR_U8 | ffi::HMR_I8 => 1,
         ffi::HMR_I16 | ffi::HMR_F16 | ffi::HMR_BF16 => 2,
@@ -773,9 +781,71 @@ fn classify(node: &IrNode) -> Option<Op> {
                 imm: [0; 2],
             })?
         }
+        FusibleOp::ChannelAffine { .. } => {
+            let c = opmath(dt_out);
+            let ok = is_float(dt_out) && dt(0)? == dt_out && dt(1)? == c && dt(2)? == c;
+            ok.then_some(Op {
+                kind: Kind::ChannelAffine,
+                code: 0,
+                dt_in: dt_out,
+                dt_out,
+                flag: 0,
+                imm: [0; 2],
+            })?
+        }
         _ => return None,
     };
     Some(op)
+}
+
+/// The dtype a float dtype is computed in (its computation type as a dtype).
+fn opmath(dt: i32) -> i32 {
+    if dt == ffi::HMR_F64 {
+        ffi::HMR_F64
+    } else {
+        ffi::HMR_F32
+    }
+}
+
+/// The most plan nodes one recorded node stands for ([`expand`]).
+const MAX_EXPANSION: usize = 4;
+// Plan nodes are numbered in 7 bits (`arg_code`).
+const _: () = assert!(super::queue::MAX_GROUP_NODES * MAX_EXPANSION <= 0x80);
+
+/// Calls `push(op, args)` for the plan nodes that the recorded node `op` with operands `args`
+/// stands for; the first one gets number `first` in the plan, and the last one is the node's
+/// value. Only a `ChannelAffine` is more than one: `x * alpha + beta` in opmath, with the
+/// conversions of `x` and of the result for half precision, the nodes that
+/// `x.to(opmath).mul(alpha).add(beta).to(dtype)` would record.
+fn expand(op: Op, args: &[Arg], first: usize, mut push: impl FnMut(Op, &[Arg])) {
+    if op.kind != Kind::ChannelAffine {
+        return push(op, args);
+    }
+    let (dt, c) = (op.dt_in, opmath(op.dt_in));
+    let binary = |code| Op {
+        kind: Kind::Binary,
+        code,
+        dt_in: c,
+        dt_out: c,
+        ..op
+    };
+    let cast = |dt_in, dt_out| Op {
+        kind: Kind::Cast,
+        dt_in,
+        dt_out,
+        ..op
+    };
+    let node = |k: usize| Arg::Node((first + k) as u8);
+    let (mut x, mut n) = (args[0], 0);
+    if dt != c {
+        push(cast(dt, c), &[x]);
+        (x, n) = (node(0), 1);
+    }
+    push(binary(ffi::HMR_BINARY_MUL), &[x, args[1]]);
+    push(binary(ffi::HMR_BINARY_ADD), &[node(n), args[2]]);
+    if dt != c {
+        push(cast(c, dt), &[node(n + 1)]);
+    }
 }
 
 /// Whether a recorded node may be part of a pointwise group at all.
@@ -853,8 +923,54 @@ enum TensorKind {
     Linear = 0,
     /// Every element is element 0 (all strides zero).
     Uniform = 1,
-    /// General strides over the merged dimensions.
+    /// General strides over the merged dimensions (on the row path: 1 along the last one).
     Strided = 2,
+    /// On the row path: one element per row (stride 0 along the last merged dimension).
+    Row = 3,
+}
+
+impl TensorKind {
+    /// Whether the kernel's arguments hold the tensor's strides.
+    fn has_strides(self) -> bool {
+        matches!(self, TensorKind::Strided | TensorKind::Row)
+    }
+}
+
+/// The row path of a plan (`review/M5.md` §33.2 A): every tensor has stride 0 or 1 along the
+/// last merged dimension, so the threads share out the rows, compute the coordinates of a row
+/// once and go through it [`VECTOR`] elements at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Rows {
+    /// Rows: the product of the other merged dimensions.
+    count: i64,
+    /// Threads per row: a power of two, 256 when a row takes whole blocks.
+    lanes: i64,
+    /// Blocks per row (1 when a block holds one row or more).
+    blocks: i64,
+}
+
+impl Rows {
+    /// The division of `count` rows of `len` elements: as many threads per row as it has
+    /// vectors, rounded down to a power of two, or whole blocks for longer rows.
+    fn new(count: i64, len: i64) -> Rows {
+        let threads = i64::from(THREADS);
+        let vectors = blocks_of(len, VECTOR);
+        let lanes = threads.min(1 << vectors.ilog2());
+        Rows {
+            count,
+            lanes,
+            blocks: if lanes == threads {
+                blocks_of(vectors, threads)
+            } else {
+                1
+            },
+        }
+    }
+
+    /// Whether every row index fits 32 bits, whose divisions are much faster.
+    fn narrow(&self) -> bool {
+        self.count <= i64::from(u32::MAX)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -901,10 +1017,16 @@ pub(crate) struct FusedPlan {
     sizes: [i64; MAX_PW_DIMS],
     numel: i64,
     vec4: bool,
+    rows: Option<Rows>,
     regions: Option<Regions>,
-    /// Group node index of each plan node (diagnostics).
+    /// The group nodes the kernel computes (one may be several plan nodes, [`expand`]).
     sources: Vec<usize>,
     pub(crate) signature: Box<[u8]>,
+}
+
+/// `n / size`, rounded up.
+fn blocks_of(n: i64, size: i64) -> i64 {
+    (n + size - 1) / size
 }
 
 /// How a closed pointwise group is submitted.
@@ -1037,11 +1159,10 @@ fn plan_pointwise(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Pl
     }
 
     let mut index = [u8::MAX; MAX_FUSED_STORES];
-    let mut plan_nodes = Vec::with_capacity(live.len());
+    let mut plan_nodes: Vec<PlanNode> = Vec::with_capacity(live.len());
     // External inputs, distinct by layout and by the elements that read them.
     let mut ext_layouts: Vec<(PwLayout, Option<u8>)> = Vec::with_capacity(group.ext.len());
-    for (p, &i) in live.iter().enumerate() {
-        index[i] = p as u8;
+    for &i in &live {
         let Some(op) = ops[i] else {
             debug_assert!(
                 false,
@@ -1067,12 +1188,17 @@ fn plan_pointwise(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Pl
             };
             nargs += 1;
         }
-        plan_nodes.push(PlanNode {
-            op,
-            args,
-            nargs,
-            place: place(i),
+        expand(op, &args[..nargs as usize], plan_nodes.len(), |op, a| {
+            let mut args = [Arg::Ext(0); MAX_PW_INPUTS];
+            args[..a.len()].copy_from_slice(a);
+            plan_nodes.push(PlanNode {
+                op,
+                args,
+                nargs: a.len() as u8,
+                place: place(i),
+            });
         });
+        index[i] = plan_nodes.len() as u8 - 1;
     }
     // Concat parts, when a live node computes on some of them only.
     let regions = concat_node
@@ -1164,6 +1290,25 @@ fn plan_pointwise(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Pl
         && !narrow_math
         && tensors()
             .all(|t| t.kind == TensorKind::Uniform || t.ptr % (4 * elem_bytes(t.dtype)) == 0);
+    // The row path, for tensors read or written in rows of neighbouring elements, or read once
+    // per row (a batch norm's coefficients, a bias over the last dimension). Which path a plan
+    // takes changes its speed only.
+    let last = mnd.saturating_sub(1);
+    let rows = (strided
+        && mnd >= 2
+        && sizes[last] >= MIN_ROW
+        && regions.is_none()
+        && !narrow_math
+        && ext.iter().all(|t| matches!(t.strides[last], 0 | 1))
+        && stores.iter().all(|(_, t)| t.strides[last] == 1))
+    .then(|| Rows::new(sizes[..last].iter().product(), sizes[last]));
+    if rows.is_some() {
+        for t in &mut ext {
+            if t.kind == TensorKind::Strided && t.strides[last] == 0 {
+                t.kind = TensorKind::Row;
+            }
+        }
+    }
     let mut plan = FusedPlan {
         nodes: plan_nodes,
         ext,
@@ -1172,6 +1317,7 @@ fn plan_pointwise(group: &Group, stored_outside: impl Fn(&IrNode) -> bool) -> Pl
         sizes,
         numel: domain.numel(),
         vec4,
+        rows,
         regions: regions.map(|c| Regions {
             axis: maxis,
             parts: c.parts as usize,
@@ -1194,7 +1340,18 @@ fn arg_code(a: Arg) -> u8 {
 impl FusedPlan {
     /// Group nodes the kernel computes.
     pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.sources.len()
+    }
+
+    /// The path of the kernel, for its signature: 0 element by element, 1 vectors over the whole
+    /// domain, from 2 on rows (whether a row takes several blocks and its index 64 bits). The
+    /// threads per row are an argument, so that one kernel serves the rows of every length up to
+    /// a block's: a model's images of several sizes would each compile their own otherwise.
+    fn path_code(&self) -> u8 {
+        match self.rows {
+            Some(r) => 2 + u8::from(r.blocks > 1) + 2 * u8::from(!r.narrow()),
+            None => u8::from(self.vec4),
+        }
     }
 
     fn encode_signature(&self) -> Box<[u8]> {
@@ -1204,7 +1361,7 @@ impl FusedPlan {
         let mut s = Vec::with_capacity(len);
         s.extend_from_slice(&[
             SIGNATURE_VERSION,
-            u8::from(self.vec4),
+            self.path_code(),
             self.ndim as u8,
             self.ext.len() as u8,
             self.stores.len() as u8,
@@ -1252,11 +1409,15 @@ impl FusedPlan {
         }
         let _ = write!(
             s,
-            " ext={} stores={} ndim={} vec4={} parts={} group_nodes={:?}",
+            " ext={} stores={} ndim={} vec4={} rows={} parts={} group_nodes={:?}",
             self.ext.len(),
             self.stores.len(),
             self.ndim,
             self.vec4,
+            match self.rows {
+                Some(r) => format!("{}x{}", r.lanes, r.blocks),
+                None => "0".to_string(),
+            },
             self.regions.as_ref().map_or(0, |r| r.parts),
             self.sources
         );
@@ -1271,6 +1432,11 @@ impl FusedPlan {
         for &s in &self.sizes[..self.ndim] {
             w.push(s as u64);
         }
+        if let Some(r) = &self.rows {
+            w.push(r.count as u64);
+            w.push(r.blocks as u64);
+            w.push(u64::from(r.lanes.trailing_zeros()));
+        }
         if let Some(r) = &self.regions {
             for &b in &r.bounds[1..r.parts] {
                 w.push(b as u64);
@@ -1278,7 +1444,7 @@ impl FusedPlan {
         }
         for t in self.ext.iter().chain(self.stores.iter().map(|(_, t)| t)) {
             w.push(t.ptr);
-            if t.kind == TensorKind::Strided {
+            if t.kind.has_strides() {
                 for &s in &t.strides[..self.ndim] {
                     w.push(s as u64);
                 }
@@ -1293,20 +1459,26 @@ impl FusedPlan {
         w
     }
 
+    /// The blocks of a launch.
+    fn grid(&self) -> u32 {
+        let threads = i64::from(THREADS);
+        let blocks = match self.rows {
+            Some(r) if r.blocks > 1 => r.count.saturating_mul(r.blocks),
+            Some(r) => blocks_of(r.count, threads / r.lanes),
+            None if self.vec4 => blocks_of(blocks_of(self.numel, VECTOR), threads),
+            None => blocks_of(self.numel, threads),
+        };
+        blocks.clamp(1, MAX_BLOCKS) as u32
+    }
+
     /// Launches the fused kernel on `ctx`'s stream (inside `RocmExec`).
     pub(crate) fn launch(&self, ctx: &Context, kernel: &JitKernel) -> Result<(), Failure> {
         let mut words = self.arguments();
-        let work = if self.vec4 {
-            (self.numel + 3) / 4
-        } else {
-            self.numel
-        };
-        let blocks = ((work + THREADS as i64 - 1) / THREADS as i64).clamp(1, MAX_BLOCKS) as u32;
         let mut args = [words.as_mut_ptr().cast::<c_void>()];
         // SAFETY: `words` is the argument struct `source` declares (one array of 64-bit words);
         // every pointer in it addresses a buffer the group's nodes keep alive until the kernel
         // is queued, and every element the kernel touches lies inside its tensor's layout.
-        unsafe { kernel.launch(ctx, [blocks, 1, 1], [THREADS, 1, 1], 0, &mut args) }
+        unsafe { kernel.launch(ctx, [self.grid(), 1, 1], [THREADS, 1, 1], 0, &mut args) }
     }
 
     /// The self-contained hipRTC source of this plan's kernel; a function of the signature only.
@@ -1341,6 +1513,15 @@ impl FusedPlan {
             let _ = writeln!(s, "  const long sz{d} = (long)a.w[{w}];");
             w += 1;
         }
+        if self.rows.is_some() {
+            let _ = writeln!(
+                s,
+                "  const long rows = (long)a.w[{w}];\n  const long row_blocks = (long)a.w[{}];\n  const int lanes_log2 = (int)a.w[{}];",
+                w + 1,
+                w + 2
+            );
+            w += 3;
+        }
         if let Some(r) = &self.regions {
             for j in 1..r.parts {
                 let _ = writeln!(s, "  const long kb{j} = (long)a.w[{w}];");
@@ -1362,9 +1543,9 @@ impl FusedPlan {
         for &(pre, k, t) in &tensors {
             let ty = storage_type(t.dtype);
             let cv = if pre == "p" { "const " } else { "" };
-            let _ = writeln!(s, "  {cv}{ty} *{pre}{k} = ({cv}{ty} *)a.w[{w}];");
+            let _ = writeln!(s, "  {cv}{ty} *{pre}{k} = g_ptr<{cv}{ty}>(a.w[{w}]);");
             w += 1;
-            if t.kind == TensorKind::Strided {
+            if t.kind.has_strides() {
                 for d in 0..nd {
                     let _ = writeln!(s, "  const long {pre}{k}s{d} = (long)a.w[{w}];");
                     w += 1;
@@ -1382,6 +1563,11 @@ impl FusedPlan {
             if t.kind == TensorKind::Uniform {
                 let _ = writeln!(s, "  const {} u{k} = p{k}[0];", storage_type(t.dtype));
             }
+        }
+        if let Some(rows) = self.rows {
+            self.emit_row_path(s, rows);
+            s.push_str("}\n");
+            return;
         }
         s.push_str("  const long step = (long)gridDim.x * blockDim.x;\n");
         if self.vec4 {
@@ -1459,7 +1645,7 @@ impl FusedPlan {
             match t.kind {
                 TensorKind::Linear => "i".to_string(),
                 TensorKind::Uniform => "0".to_string(),
-                TensorKind::Strided => {
+                TensorKind::Strided | TensorKind::Row => {
                     let terms: Vec<String> =
                         (0..nd).map(|d| format!("c{d} * {pre}{k}s{d}")).collect();
                     format!("({})", terms.join(" + "))
@@ -1521,6 +1707,110 @@ impl FusedPlan {
         }
         stores(s, "    ", None);
         s.push_str("  }\n}\n");
+    }
+
+    /// The loops of the row path ([`Rows`]): each thread finds the coordinates of its row, reads
+    /// what the row reads once and goes through the vectors `lane, lane + step, ...` of the row;
+    /// the elements after the last whole vector go one by one. The start of a row need not be
+    /// aligned to a vector (`R4`).
+    fn emit_row_path(&self, s: &mut String, rows: Rows) {
+        let last = self.ndim - 1;
+        let _ = writeln!(s, "  const long vectors = (sz{last} + 3) / 4;");
+        if rows.blocks > 1 {
+            s.push_str(
+                "  const long blocks = rows * row_blocks;\n  for (long b = blockIdx.x; b < blocks; b += gridDim.x) {\n    const long row = b / row_blocks;\n    const long first = (b - row * row_blocks) * 256 + threadIdx.x;\n    const long step = row_blocks * 256;\n",
+            );
+        } else {
+            s.push_str(
+                "  const int lanes = 1 << lanes_log2;\n  for (long b = blockIdx.x; (b << (8 - lanes_log2)) < rows; b += gridDim.x) {\n    const long row = (b << (8 - lanes_log2)) + (threadIdx.x >> lanes_log2);\n    if (row >= rows) continue;\n    const long first = threadIdx.x & (lanes - 1);\n    const long step = lanes;\n",
+            );
+        }
+        // The coordinates of the row over the outer dimensions.
+        let ty = if rows.narrow() { "unsigned" } else { "long" };
+        let _ = writeln!(s, "    {ty} r = ({ty})row;");
+        for d in (1..last).rev() {
+            let _ = writeln!(
+                s,
+                "    const long c{d} = r % ({ty})sz{d};\n    r /= ({ty})sz{d};"
+            );
+        }
+        s.push_str("    const long c0 = r;\n");
+        // Where the row starts in each tensor.
+        let tensors = (self.ext.iter().enumerate().map(|(k, t)| ("p", k, t))).chain(
+            self.stores
+                .iter()
+                .enumerate()
+                .map(|(k, (_, t))| ("q", k, t)),
+        );
+        for (pre, k, t) in tensors {
+            let base = match t.kind {
+                TensorKind::Linear => format!("row * sz{last}"),
+                TensorKind::Uniform => continue,
+                TensorKind::Strided | TensorKind::Row => (0..last)
+                    .map(|d| format!("c{d} * {pre}{k}s{d}"))
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            };
+            let _ = writeln!(s, "    const long {pre}{k}b = {base};");
+            if t.kind == TensorKind::Row {
+                let _ = writeln!(s, "    const {} u{k} = p{k}[p{k}b];", storage_type(t.dtype));
+            }
+        }
+        let once = |t: &Tensor| matches!(t.kind, TensorKind::Uniform | TensorKind::Row);
+        let triangle = self.nodes.iter().any(|n| n.op.kind == Kind::Triangle);
+        s.push_str(
+            "    for (long v = first; v < vectors; v += step) {\n      const long j = 4 * v;\n",
+        );
+        let _ = writeln!(s, "      if (j + 4 <= sz{last}) {{");
+        for (k, t) in self.ext.iter().enumerate().filter(|(_, t)| !once(t)) {
+            let ty = storage_type(t.dtype);
+            let _ = writeln!(
+                s,
+                "        const R4<{ty}> l{k} = *reinterpret_cast<const R4<{ty}> *>(p{k} + p{k}b + j);"
+            );
+        }
+        for (k, (_, t)) in self.stores.iter().enumerate() {
+            let _ = writeln!(s, "        R4<{}> o{k};", storage_type(t.dtype));
+        }
+        s.push_str("#pragma unroll\n        for (int e = 0; e < 4; ++e) {\n");
+        let index = |s: &mut String| {
+            if triangle {
+                let _ = writeln!(s, "          const long i = row * sz{last} + j + e;");
+            }
+        };
+        index(s);
+        self.emit_body(s, "          ", |k, t| match once(t) {
+            true => format!("u{k}"),
+            false => format!("l{k}.v[e]"),
+        });
+        for (k, (p, t)) in self.stores.iter().enumerate() {
+            let _ = writeln!(s, "          o{k}.v[e] = g_raw<{}>(v{p});", t.dtype);
+        }
+        s.push_str("        }\n");
+        for (k, (_, t)) in self.stores.iter().enumerate() {
+            let ty = storage_type(t.dtype);
+            let _ = writeln!(
+                s,
+                "        *reinterpret_cast<R4<{ty}> *>(q{k} + q{k}b + j) = o{k};"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "      }} else {{\n        for (int e = 0; j + e < sz{last}; ++e) {{"
+        );
+        index(s);
+        self.emit_body(s, "          ", |k, t| match once(t) {
+            true => format!("u{k}"),
+            false => format!("p{k}[p{k}b + j + e]"),
+        });
+        for (k, (p, t)) in self.stores.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "          q{k}[q{k}b + j + e] = g_raw<{}>(v{p});",
+                t.dtype
+            );
+        }
+        s.push_str("        }\n      }\n    }\n  }\n");
     }
 
     /// Loads of the external inputs (`load(k, tensor)` gives the raw element) and the nodes,
@@ -1709,6 +1999,7 @@ fn node_expr(j: usize, op: &Op, cast: CastForm, a: impl Fn(usize) -> String) -> 
         ),
         // Computed per part (`emit_kernel`).
         Kind::Concat => "vc".to_string(),
+        Kind::ChannelAffine => unreachable!("expanded by the planner"),
     }
 }
 
@@ -1792,6 +2083,17 @@ namespace hmr {
 namespace {
 template <class T>
 struct alignas(4 * sizeof(T)) V4 {
+    T v[4];
+};
+// The pointer in an argument word. Through the global address space, or the compiler couldn't know
+// that it isn't one to shared or stack memory and would address all of them (flat accesses).
+template <class T>
+__device__ inline T *g_ptr(unsigned long w) {
+    return (T *)(__attribute__((address_space(1))) T *)w;
+}
+// Four elements at any element's address (these devices load and store unaligned vectors).
+template <class T>
+struct R4 {
     T v[4];
 };
 template <int DT>

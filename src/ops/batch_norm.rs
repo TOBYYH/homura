@@ -2,14 +2,21 @@
 //! the forward pass of `nn::functional::batch_norm` and the backward pass of its node
 //! (`NativeBatchNormBackward0`) without `create_graph`, after their checks. Each result has the
 //! bits of the composite implementation those two run elsewhere (review/M4.md, step 7, decision
-//! 7-2): the kernels compute each value with the same operations, and their sums take the plans
-//! of the reductions that implementation runs, which depend on the layouts reduced. So:
+//! 7-2), given the same statistics (the kernels take a training pass's variance from one pass
+//! over the input, and round it differently; review/M5.md, step 5): the kernels compute each
+//! value with the same operations, and their sums take the plans of the reductions that
+//! implementation runs, which depend on the layouts reduced. So:
 //! - the batch mean is that of `input.to(opmath)`: the input itself for F32 and F64 (reduced by
 //!   a plain mean when it isn't contiguous), a contiguous copy for half precision;
-//! - the squared deviations, and the backward pass's sums of `(x - mean)·g`, are those of new
-//!   (contiguous) tensors; the sum of `g` is that of `g.to(opmath)`, likewise.
+//! - the squared deviations (in two passes), and the backward pass's sums of `(x - mean)·g`,
+//!   are those of new (contiguous) tensors; the sum of `g` is that of `g.to(opmath)`, likewise.
 //!
 //! The kernels reduce contiguous tensors: other layouts are copied into contiguous memory first.
+//!
+//! With fusion on (`HOMURA_JIT=1`) the output joins the elementwise operations that follow it in
+//! one kernel (`backend::batch_norm_apply`); the bits stay. The backward pass's sums don't join
+//! the operations that give `g`: one kernel for both was slower than the two (ResNet-50 training
+//! 31 instead of 27 ms per step) and needed more memory (review/M5.md, step 5).
 
 use crate::autograd::formulas::norm::BatchNorm;
 use crate::backend::{self, BatchNormKernel};

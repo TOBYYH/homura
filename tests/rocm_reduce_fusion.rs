@@ -14,6 +14,10 @@
 //!   (its split weight gradient has two), which stores no intermediate but the weight's.
 //! - Split reductions into few outputs give the CPU's exact sums; a reduction that is dead when
 //!   its group closes doesn't change the values computed before it.
+//! - Batch norms with the ReLUs and sums around them (M5 step 5, §33): the bits of
+//!   `HOMURA_JIT=0` in every dtype, one kernel for the output with what follows it, and none
+//!   for the backward pass's sums, which stay apart from what gives the output's gradient.
+//! - The counters of unrelated modules are updated together.
 //! - One reduction program on 64 sizes compiles at most 8 kernels.
 #![cfg(feature = "rocm")]
 
@@ -24,7 +28,7 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use homura::autograd::{self, GradOptions};
-use homura::nn::functional::{layer_norm, rms_norm};
+use homura::nn::functional::{BatchNormOptions, batch_norm, layer_norm, rms_norm};
 use homura::{DType, Tensor};
 use rocm::{GPU, Words, bits};
 
@@ -44,7 +48,7 @@ fn child(name: &str, env: &[(&str, &str)]) -> (String, String) {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let out = cmd.output().unwrap();
+    let out = rocm::run_child(&mut cmd);
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -751,6 +755,295 @@ fn half_reductions_round_only_at_stores_and_casts() {
     for l in lines {
         let f: Vec<&str> = l.split(' ').collect();
         assert_eq!(f[2], f[3], "{l}");
+    }
+}
+
+/// Two batch norms with a ReLU between them, a residual sum and a ReLU (the end of a ResNet's
+/// block): the output, the running statistics and the gradients.
+fn residual_block(shape: &[usize], d: DType, training: bool, channels_last: bool) -> Vec<Tensor> {
+    let param = if d == DType::F64 { d } else { DType::F32 };
+    let c = shape[1];
+    let place = |t: Tensor| {
+        let r = t.num_dims() as i64;
+        if !channels_last || r < 3 {
+            return t;
+        }
+        let order: Vec<i64> = [0].into_iter().chain(2..r).chain([1]).collect();
+        let back: Vec<i64> = [0, r - 1].into_iter().chain(1..r - 1).collect();
+        t.permute(order).contiguous().permute(back)
+    };
+    let x = leaf(place(smooth(shape, d, 80)));
+    let [w1, b1, w2, b2] = [81, 82, 83, 84].map(|s| leaf(smooth(&[c], param, s)));
+    let running = [85, 86, 87, 88].map(|s| smooth(&[c], param, s).pow(2).add(0.5));
+    let options = BatchNormOptions {
+        training,
+        ..Default::default()
+    };
+    let y = batch_norm(
+        &x,
+        Some(&running[0]),
+        Some(&running[1]),
+        Some(&w1),
+        Some(&b1),
+        options,
+    );
+    let y = batch_norm(
+        &y.relu(),
+        Some(&running[2]),
+        Some(&running[3]),
+        Some(&w2),
+        Some(&b2),
+        options,
+    );
+    let y = y.add(&x).relu();
+    let mut out = grads(&y, &[&x, &w1, &b1, &w2, &b2], &place(smooth(shape, d, 89)));
+    out.push(y.detach());
+    out.extend(running);
+    out
+}
+
+#[test]
+fn batch_norms_fuse_without_changing_bits() {
+    const NAME: &str = "batch_norms_fuse_without_changing_bits";
+    // Vectors of a row per 8, 32 and 256 threads, rows too short for them, no rows; plans
+    // whose sums split and whose don't.
+    let shapes: [&[usize]; 7] = [
+        &[4, 8, 14, 14],
+        &[2, 16, 56, 56],
+        &[3, 5, 7, 7],
+        &[32, 200, 3, 3],
+        &[2, 3, 2, 2],
+        &[64, 6],
+        &[2, 7, 129],
+    ];
+    if is_child() {
+        for d in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            for shape in shapes {
+                for (training, last) in [(true, false), (true, true), (false, false)] {
+                    let out = residual_block(shape, d, training, last);
+                    for (k, t) in out.iter().enumerate() {
+                        println!("@@ {d} {shape:?} {training} {last} {k} {:016x}", digest(t));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let [out0, out1] = ["0", "1"].map(|jit| child(NAME, &[("HOMURA_JIT", jit)]).0);
+    let (r0, r1) = (results(&out0), results(&out1));
+    assert_eq!(r0.len(), 4 * shapes.len() * 3 * 10);
+    let differ: Vec<_> = r0.iter().zip(&r1).filter(|(a, b)| a != b).collect();
+    assert!(r0.len() == r1.len() && differ.is_empty(), "{differ:#?}");
+}
+
+/// What a batch norm's output meets in a kernel besides a ReLU and a sum: the parts of a concat,
+/// a triangle, a mean, a softmax, a variance, writes in place, a cast. Each case is one kernel
+/// with the output's product in it, and has the bits of `HOMURA_JIT=0`.
+#[test]
+fn batch_norm_outputs_join_every_kind_of_group() {
+    const NAME: &str = "batch_norm_outputs_join_every_kind_of_group";
+    type Case = (
+        &'static str,
+        &'static str,
+        fn(&Tensor, &Tensor, &Tensor) -> Tensor,
+    );
+    // Name, what the kernel's description contains, the operation on two outputs and `r`.
+    let cases: [Case; 9] = [
+        ("concat", "Concat", |a, b, _| {
+            homura::concat(&[a.relu(), b.clone()], 1)
+        }),
+        ("concat last", "Concat", |a, b, _| {
+            homura::concat(&[a, b], -1)
+        }),
+        ("triangle", "Triangle", |a, _, _| a.tril(0)),
+        ("mean", "rMean", |a, _, _| a.relu().mean_dim([-2, -1], true)),
+        ("softmax", "Softmax", |a, _, _| a.softmax(-1)),
+        ("variance", "rVar", |a, _, _| a.var_dim([-2, -1], 1, false)),
+        ("in place", "Unary", |a, _, r| {
+            a.add_(r).relu_();
+            a.clone()
+        }),
+        ("relu in place", "Unary", |a, _, _| a.relu_().clone()),
+        ("cast", "Constant", |a, _, _| a.to(DType::F64).add(1.0)),
+    ];
+    if is_child() {
+        for d in [DType::F16, DType::BF16, DType::F32, DType::F64] {
+            let param = if d == DType::F64 { d } else { DType::F32 };
+            let shape = [3usize, 8, 20, 20];
+            let [x, z, r] = [100, 101, 102].map(|s| smooth(&shape, d, s));
+            let [w, b, m] = [103, 104, 105].map(|s| smooth(&[8], param, s));
+            let v = m.pow(2).add(0.5);
+            for (name, _, f) in cases {
+                GPU.synchronize();
+                eprintln!("homura-test: case {name} {d}");
+                let norm = |x: &Tensor| {
+                    let options = BatchNormOptions::default();
+                    batch_norm(x, Some(&m), Some(&v), Some(&w), Some(&b), options)
+                };
+                let out = {
+                    let (p, q) = (norm(&x), norm(&z));
+                    f(&p, &q, &r)
+                };
+                GPU.synchronize();
+                eprintln!("homura-test: case end");
+                println!("@@ {name} {d} {:016x}", digest(&out));
+            }
+        }
+        return;
+    }
+    let (out0, _) = child(NAME, &[("HOMURA_JIT", "0")]);
+    let (out1, err) = child(NAME, &[("HOMURA_JIT", "1"), ("HOMURA_FUSION_LOG", "1")]);
+    let (r0, r1) = (results(&out0), results(&out1));
+    assert_eq!(r0.len(), 4 * cases.len());
+    let differ: Vec<_> = r0.iter().zip(&r1).filter(|(a, b)| a != b).collect();
+    assert!(r0.len() == r1.len() && differ.is_empty(), "{differ:#?}");
+    let by_case = closes_by_case(&err);
+    for d in ["f16", "bf16", "f32", "f64"] {
+        for (name, has, _) in cases {
+            let closes = &by_case[&format!("{name} {d}")];
+            // `Binary#2` is a product.
+            let joined = |l: &&String| l.contains("Binary#2,") && l.contains(has);
+            assert_eq!(
+                closes.iter().filter(joined).count(),
+                1,
+                "{name} {d}: {closes:#?}"
+            );
+        }
+    }
+}
+
+/// A residual block's tail in place takes no memory but the batch norm's output.
+#[test]
+fn in_place_chains_take_one_tensor() {
+    const NAME: &str = "in_place_chains_take_one_tensor";
+    if !is_child() {
+        child(NAME, &[]);
+        return;
+    }
+    let shape = [8usize, 64, 64, 64];
+    let bytes = 4 * shape.iter().product::<usize>() as u64;
+    let [x, r] = [110, 111].map(|s| smooth(&shape, DType::F32, s));
+    let peak = |in_place: bool| {
+        let v = homura::ones_with([64], GPU);
+        let m = homura::zeros_with([64], GPU);
+        GPU.synchronize();
+        GPU.reset_peak_memory_stats();
+        let before = GPU.memory_stats().allocated;
+        let y = batch_norm(
+            &x,
+            Some(&m),
+            Some(&v),
+            None,
+            None,
+            BatchNormOptions::default(),
+        );
+        let y = if in_place {
+            y.add_(&r).relu_();
+            y
+        } else {
+            y.add(&r).relu()
+        };
+        GPU.synchronize();
+        drop(y);
+        GPU.memory_stats().peak - before
+    };
+    peak(true);
+    let (one, three) = (peak(true), peak(false));
+    assert!((bytes..bytes + (64 << 10)).contains(&one), "{one}");
+    assert!(three >= 3 * bytes, "{three}");
+}
+
+/// A sum over the broadcast result of another sum of the same shape: both are cut into chunks, so
+/// the second can't share the first one's pass, whose result needs every chunk. (Over columns
+/// both also have the same plan; along rows a broadcast source has another.)
+#[test]
+fn split_sums_of_sums_wait_for_them() {
+    let cases: [(&[usize], &[i64]); 2] = [(&[65536, 8], &[0]), (&[16, 8, 64, 64], &[0, 2, 3])];
+    for (shape, dims) in cases {
+        let x = smooth(shape, DType::F32, 96);
+        let first = x.mul(&x).sum_dim(dims.to_vec(), true);
+        let second = first.expand(shape.to_vec()).sum_dim(dims.to_vec(), true);
+        let (first, second) = (first.to_vec::<f32>(), second.to_vec::<f32>());
+        for (a, b) in first.iter().zip(&second) {
+            let expected = f64::from(*a) * 65536.0;
+            assert!(*a > 0.0, "{first:?}");
+            assert!(
+                (f64::from(*b) - expected).abs() <= 1e-4 * expected,
+                "{shape:?}: {first:?} {second:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn batch_norms_take_few_kernels() {
+    const NAME: &str = "batch_norms_take_few_kernels";
+    if !is_child() {
+        let (_, err) = child(NAME, &[("HOMURA_JIT", "1"), ("HOMURA_FUSION_LOG", "1")]);
+        let by_case = closes_by_case(&err);
+        for d in ["f16", "f32"] {
+            // The statistics are a kernel of their own; then x·α + β, the sum and the ReLU.
+            let forward = &by_case[&format!("forward {d}")];
+            assert_eq!(forward.len(), 1, "{forward:#?}");
+            assert!(
+                forward[0].contains("rows=") && !forward[0].contains("rows=0"),
+                "{forward:#?}"
+            );
+            // The ReLU's gradient; the sums are a precompiled kernel (faster than with it).
+            let backward = &by_case[&format!("backward {d}")];
+            assert_eq!(backward.len(), 1, "{backward:#?}");
+            assert!(backward[0].contains(" fused "), "{backward:#?}");
+        }
+        // Two sums per channel of what one product gives, each cut into chunks, in one pass.
+        let sums = &by_case["sums"];
+        assert_eq!(sums.len(), 1, "{sums:#?}");
+        assert_eq!(sums[0].matches("rSum").count(), 2, "{sums:#?}");
+        assert!(!sums[0].contains(" splits=1 "), "{sums:#?}");
+        // As many counters in one kernel as it has inputs (16).
+        assert_eq!(by_case["counters"].len(), 2, "{err}");
+        return;
+    }
+    for d in [DType::F16, DType::F32] {
+        let x = leaf(smooth(&[4, 16, 28, 28], d, 90));
+        let r = smooth(&[4, 16, 28, 28], d, 91);
+        let w = leaf(smooth(&[16], DType::F32, 92));
+        let g = smooth(&[4, 16, 28, 28], d, 93);
+        let options = BatchNormOptions {
+            training: true,
+            ..Default::default()
+        };
+        GPU.synchronize();
+        eprintln!("homura-test: case forward {d}");
+        let y = batch_norm(&x, None, None, Some(&w), None, options)
+            .add(&r)
+            .relu();
+        GPU.synchronize();
+        eprintln!("homura-test: case backward {d}");
+        let got = grads(&y, &[&x, &w], &g);
+        GPU.synchronize();
+        drop(got);
+    }
+    let x = smooth(&[16, 8, 64, 64], DType::F32, 94);
+    let g = smooth(&[16, 8, 64, 64], DType::F32, 95);
+    GPU.synchronize();
+    eprintln!("homura-test: case sums");
+    let y = x.mul(&g);
+    let sums = [&y, &y.mul(&x)].map(|t| t.sum_dim([0, 2, 3], false));
+    GPU.synchronize();
+    drop(sums);
+    eprintln!("homura-test: case fills");
+    let counters: Vec<Tensor> = (0..20)
+        .map(|k| homura::full_with([], k as i64, (DType::I64, GPU)))
+        .collect();
+    GPU.synchronize();
+    eprintln!("homura-test: case counters");
+    for c in &counters {
+        c.add_(1);
+    }
+    GPU.synchronize();
+    eprintln!("homura-test: case end");
+    for (k, c) in counters.iter().enumerate() {
+        assert_eq!(c.to_vec::<i64>(), [k as i64 + 1]);
     }
 }
 

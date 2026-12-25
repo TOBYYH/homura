@@ -233,6 +233,23 @@ struct Extreme {
     }
 };
 
+// Two folds in one pass over the elements, each into its own accumulator, with the additions and
+// comparisons it would do alone; nested for more. A fused kernel folds with it the reductions
+// that don't depend on each other.
+template <class A, class B>
+struct Both {
+    A a;
+    B b;
+    struct Acc {
+        typename A::Acc a;
+        typename B::Acc b;
+    };
+    __device__ Acc init() const { return Acc{a.init(), b.init()}; }
+    __device__ Acc combine(Acc x, Acc y) const {
+        return Acc{a.combine(x.a, y.a), b.combine(x.b, y.b)};
+    }
+};
+
 // The squared deviations of the elements from the mean of their output, `means[o]`, or `mean`
 // when `means` is null: (x - mean)^2 in the computation type.
 template <int DT>

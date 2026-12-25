@@ -1,5 +1,6 @@
 //! Elementwise unary operations.
 
+use super::binary::prepare_unary;
 use super::{UnaryOp, cast_data};
 use crate::backend;
 use crate::{DType, Device, Tensor};
@@ -49,8 +50,10 @@ fn unary_op(op: UnaryOp, x: &Tensor) -> Tensor {
         compute
     };
     let out = Tensor::uninit_on(src.layout.shape.clone(), out_dtype, src.device());
-    if src.device() != Device::Meta {
-        backend::unary(op, &out.data(), &cast_data(&src, compute));
+    if src.device() != Device::Meta
+        && let Err(f) = backend::unary(op, &out.data(), &cast_data(&src, compute))
+    {
+        f.raise();
     }
     crate::autograd::formulas::unary(op, x, &out);
     out
@@ -152,6 +155,22 @@ impl Tensor {
     #[track_caller]
     pub fn relu(&self) -> Tensor {
         unary_op(UnaryOp::Relu, self)
+    }
+
+    /// In-place [`relu`](Tensor::relu). Its gradient needs the result only, so nothing of `self`
+    /// is kept for it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is a bool tensor, or if autograd doesn't allow the write (`self` is a
+    /// leaf that requires grad, or a view that does).
+    #[track_caller]
+    pub fn relu_(&self) -> &Self {
+        let begun = self.begin_in_place(&[]);
+        let computed = prepare_unary(UnaryOp::Relu, self);
+        self.finish_pointwise(begun, computed, false, |original| {
+            crate::autograd::formulas::unary(UnaryOp::Relu, original, self)
+        })
     }
 
     /// `x * sigmoid(x)` (also known as swish).

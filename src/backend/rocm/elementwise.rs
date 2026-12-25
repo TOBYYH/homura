@@ -80,15 +80,6 @@ fn binary_code(op: BinaryOp) -> i32 {
     }
 }
 
-/// The descriptions of `operands` (see `copy::descs`), reporting too many dimensions here.
-#[track_caller]
-fn checked<const N: usize>(
-    kernel: &str,
-    operands: [&TensorData; N],
-) -> Option<[ffi::hmr_tensor_desc; N]> {
-    expect(descs(kernel, operands))
-}
-
 #[track_caller]
 fn record_one_out(
     kernel: &str,
@@ -110,12 +101,12 @@ fn record_one_out(
 
 /// `out = op(src)`, as `cpu::unary`.
 #[track_caller]
-pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
+pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) -> Result<(), Failure> {
     check_shape(out, src);
-    let Some([o, s]) = checked("unary", [out, src]) else {
-        return;
+    let Some([o, s]) = descs("unary", [out, src])? else {
+        return Ok(());
     };
-    expect(record_one_out(
+    record_one_out(
         "unary",
         out,
         &[src],
@@ -125,7 +116,7 @@ pub(crate) fn unary(op: UnaryOp, out: &TensorData, src: &TensorData) {
             out: CompactDesc::from_ffi(&o),
             src: CompactDesc::from_ffi(&s),
         },
-    ));
+    )
 }
 
 /// `out = op(a, b)`, as `cpu::binary`.

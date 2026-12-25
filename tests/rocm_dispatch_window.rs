@@ -629,7 +629,7 @@ fn batch_norm_in_dispatch_window() {
         for training in [true, false] {
             let run = |composite: bool| {
                 // SAFETY: sets a thread-local test flag.
-                unsafe { hmr_test_force_batch_norm_composite(composite as i32) };
+                unsafe { hmr_test_force_batch_norm_composite(if composite { 1 } else { 2 }) };
                 let x = x_cpu.to(GPU);
                 x.requires_grad_(true);
                 let w = homura::ones([c]).to(GPU);

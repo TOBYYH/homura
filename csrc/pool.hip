@@ -252,9 +252,10 @@ __device__ inline int64_t pool_offset(const Operands<1> &planes, int64_t e, int6
 // divisions, and the offsets of a plane are computed once per block.
 constexpr int kTileW = 32, kTileH = 8;
 
-inline dim3 tile_blocks(int64_t planes, int64_t h, int64_t w) {
+inline dim3 tile_blocks(int64_t planes, int64_t h, int64_t w, int tile_h = kTileH,
+                        int tile_w = kTileW) {
     auto cap = [](int64_t b) { return static_cast<unsigned>(b < 1 ? 1 : b > 65535 ? 65535 : b); };
-    return dim3(cap(ceil_div(w, kTileW)), cap(ceil_div(h, kTileH)), cap(planes));
+    return dim3(cap(ceil_div(w, tile_w)), cap(ceil_div(h, tile_h)), cap(planes));
 }
 
 // The check of max_pool2d's indices for its backward: slot[0] = the first position, in row-major
@@ -311,7 +312,7 @@ __global__ void pool_slot_value_kernel(Operands<1> planes, int64_t per_plane, in
 // addition in the dtype like the CPU's scatter. The output positions whose windows cover it
 // (`Walk`: all of them, for every kh and kw) are enumerated in the CPU's order, the gradient's
 // row-major order: rows rising in the outer loop, columns in the inner one.
-template <int DT, class I, bool Dilated>
+template <int DT, class I>
 __global__ void max_pool_gather_kernel(Operands<2> planes, typename Elem<DT>::T *out,
                                        int64_t count, Axis<I> rows, Axis<I> cols, I height,
                                        I width, I out_h, I out_w, I gh, I gw, I ih, I iw) {
@@ -331,13 +332,10 @@ __global__ void max_pool_gather_kernel(Operands<2> planes, typename Elem<DT>::T 
                 I at = y * width + x;
                 T acc = down<DT>(C(0));
                 Walk<I> r, c;
-                // Without a dilation the walks are ranges, in plain loops.
-                for (bool row = Dilated ? walk_first(rows, y, out_h, r)
-                                        : walk_first(undilated(rows), y, out_h, r);
-                     row; row = Dilated ? walk_next(rows, y, out_h, r) : ++r.o <= r.last) {
-                    for (bool col = Dilated ? walk_first(cols, x, out_w, c)
-                                            : walk_first(undilated(cols), x, out_w, c);
-                         col; col = Dilated ? walk_next(cols, x, out_w, c) : ++c.o <= c.last) {
+                for (bool row = walk_first(rows, y, out_h, r); row;
+                     row = walk_next(rows, y, out_h, r)) {
+                    for (bool col = walk_first(cols, x, out_w, c); col;
+                         col = walk_next(cols, x, out_w, c)) {
                         // Both loads, then a choice rather than a branch: no load waits for
                         // another.
                         int64_t index = indices[r.o * ih + c.o * iw];
@@ -346,6 +344,109 @@ __global__ void max_pool_gather_kernel(Operands<2> planes, typename Elem<DT>::T 
                     }
                 }
                 plane[at] = acc;
+            }
+        }
+    }
+}
+
+// The same for windows without a dilation, with a quarter of the blocks: each thread computes
+// kGather neighbouring elements of a row, whose windows are mostly the same. It reads the
+// windows covering any of them, up to `Rows` rows and kBatch columns of them at a time (all
+// loads first, then the additions, so few wait for memory), and adds a window's gradient to the
+// element its index names: the others are the same as if they hadn't been read. `Rows` is 2 only
+// if kBatch columns hold every row's windows, which keeps the additions in the gradient's
+// row-major order.
+constexpr int kGather = 4, kBatch = 4;
+// Its blocks: as many elements per row as those of the other kernels, so that images a few dozen
+// elements wide leave no more threads without work.
+constexpr int kGatherW = 8, kGatherH = 32;
+
+template <class T>
+struct Gathered {
+    T v[kGather];
+};
+
+// The windows along `a` covering any of the positions first ..= last, as a range (empty if
+// w.last < w.o).
+template <class I>
+__host__ __device__ inline Walk<I> covering_range(const Axis<I> &a, I first, I last, I out) {
+    Walk<I> lo, hi;
+    walk_first(undilated(a), first, out, lo);
+    walk_first(undilated(a), last, out, hi);
+    lo.last = hi.last;
+    return lo;
+}
+
+template <int DT, class I, int Rows>
+__global__ void __launch_bounds__(kGatherW *kGatherH)
+    max_pool_gather_range_kernel(Operands<2> planes, typename Elem<DT>::T *out, int64_t count,
+                                 Axis<I> rows, Axis<I> cols, I height, I width, I out_h, I out_w,
+                                 I gh, I gw, I ih, I iw) {
+    using T = typename Elem<DT>::T;
+    using C = typename Comp<DT>::C;
+    constexpr I kSpan = kGatherW * kGather;
+    const int64_t per_plane = static_cast<int64_t>(height) * width;
+    for (int64_t p = blockIdx.z; p < count; p += gridDim.z) {
+        int64_t o[2];
+        offsets_n(planes, p, o);
+        const T *grad = static_cast<const T *>(planes.d[0].data) + o[0];
+        const int64_t *indices = static_cast<const int64_t *>(planes.d[1].data) + o[1];
+        T *plane = out + p * per_plane;
+        for (I y = static_cast<I>(blockIdx.y) * kGatherH + static_cast<I>(threadIdx.y); y < height;
+             y += static_cast<I>(gridDim.y) * kGatherH) {
+            const Walk<I> r = covering_range(rows, y, y, out_h);
+            for (I x = static_cast<I>(blockIdx.x) * kSpan + static_cast<I>(threadIdx.x) * kGather;
+                 x < width; x += static_cast<I>(gridDim.x) * kSpan) {
+                const I end = width - x >= kGather ? x + kGather : width;
+                const Walk<I> c = covering_range(cols, x, static_cast<I>(end - 1), out_w);
+                const I at = y * width + x;
+                C acc[kGather] = {};
+                for (I row = r.o; row <= r.last; row += Rows) {
+                    for (I col = c.o; col <= c.last; col += kBatch) {
+                        // Which of the thread's elements each window's maximum is, from 0 (none
+                        // for other values); a position past the range reads the last window
+                        // again and is none.
+                        int64_t index[Rows][kBatch];
+                        T value[Rows][kBatch];
+#pragma unroll
+                        for (int j = 0; j < Rows; ++j) {
+#pragma unroll
+                            for (int k = 0; k < kBatch; ++k) {
+                                const bool in = row + j <= r.last && col + k <= c.last;
+                                const I wr = row + j <= r.last ? row + j : r.last;
+                                const I wc = col + k <= c.last ? col + k : c.last;
+                                const int64_t v = indices[wr * ih + wc * iw];
+                                index[j][k] = in ? v - at : -1;
+                                value[j][k] = grad[wr * gh + wc * gw];
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < Rows; ++j) {
+#pragma unroll
+                            for (int k = 0; k < kBatch; ++k) {
+                                const C g = up<DT>(value[j][k]);
+#pragma unroll
+                                for (int e = 0; e < kGather; ++e) {
+                                    // Rounded in the dtype after every addition.
+                                    const C sum = up<DT>(down<DT>(acc[e] + g));
+                                    acc[e] = index[j][k] == e ? sum : acc[e];
+                                }
+                            }
+                        }
+                    }
+                }
+                Gathered<T> res;
+#pragma unroll
+                for (int e = 0; e < kGather; ++e) res.v[e] = down<DT>(acc[e]);
+                if (end == x + kGather) {
+                    *reinterpret_cast<Gathered<T> *>(plane + at) = res;
+                } else {
+                    // Unrolled: an array with a computed index would take shared memory.
+#pragma unroll
+                    for (int e = 0; e < kGather; ++e) {
+                        if (x + e < width) plane[at + e] = res.v[e];
+                    }
+                }
             }
         }
     }
@@ -685,11 +786,22 @@ hmr_status hmr_max_pool2d_gather_backward(hmr_context_t ctx, const hmr_tensor_de
                 using T = typename hmr::Elem<DT>::T;
                 T *o = static_cast<T *>(out->data) + out->offset;
                 bool dilated = g.dilation[0] != 1 || g.dilation[1] != 1;
+                // The most windows along a row that cover one of kGather neighbours.
+                const bool two = !dilated && (g.kernel[1] - 1 + hmr::kGather - 1) / g.stride[1] + 1
+                                                 <= hmr::kBatch;
                 auto gather = [&](auto i, auto d) {
                     using I = decltype(i);
-                    hmr::launch(hmr::max_pool_gather_kernel<DT, I, decltype(d)::value>,
-                                hmr::tile_blocks(count, in[0], in[1]),
-                                dim3(hmr::kTileW, hmr::kTileH), 0, s, planes, o, count,
+                    constexpr bool Dilated = decltype(d)::value;
+                    auto kernel = hmr::max_pool_gather_kernel<DT, I>;
+                    if constexpr (!Dilated) {
+                        kernel = two ? hmr::max_pool_gather_range_kernel<DT, I, 2>
+                                     : hmr::max_pool_gather_range_kernel<DT, I, 1>;
+                    }
+                    const int tw = Dilated ? hmr::kTileW : hmr::kGatherW;
+                    const int th = Dilated ? hmr::kTileH : hmr::kGatherH;
+                    const int64_t columns = Dilated ? in[1] : hmr::ceil_div(in[1], hmr::kGather);
+                    hmr::launch(kernel, hmr::tile_blocks(count, in[0], columns, th, tw),
+                                dim3(tw, th), 0, s, planes, o, count,
                                 hmr::axis_of<I>(g, 0), hmr::axis_of<I>(g, 1),
                                 static_cast<I>(in[0]), static_cast<I>(in[1]),
                                 static_cast<I>(outs[0]), static_cast<I>(outs[1]),

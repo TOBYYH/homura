@@ -108,6 +108,62 @@ fn inner_modules_are_layers() {
     ));
 }
 
+/// The residual sum and the ReLUs write in place, into tensors of the layers' own: never into
+/// the input, also where the shortcut hands it on (stride 1, the same channels).
+#[test]
+fn residual_layers_leave_their_input_alone() {
+    let relu = || Activation::from_name("relu").unwrap();
+    let basic = ResNetBasicLayer::new(8, 8, 1, relu());
+    let bottleneck = ResNetBottleNeckLayer::new(8, 8, 1, relu(), false);
+    let layers: [&dyn Forward; 2] = [&basic, &bottleneck];
+    for (k, layer) in layers.into_iter().enumerate() {
+        let x = homura::randn([2, 8, 6, 6]);
+        let before = bits(&x);
+        let y = layer.forward(&x);
+        assert_eq!(bits(&x), before, "layer {k}");
+        assert!(y.min().item::<f32>() >= 0.0);
+        // Nothing the backward pass needs was overwritten.
+        x.requires_grad_(true);
+        layer.forward(&x).sum().backward();
+        assert_eq!(x.grad().unwrap().shape(), x.shape());
+    }
+}
+
+/// So do layers whose own modules hand their input on, as it is or as a view.
+#[test]
+fn residual_layers_leave_an_input_alone_that_their_modules_return() {
+    #[derive(Module, Debug)]
+    struct Rows {}
+    impl Forward for Rows {
+        fn forward(&self, input: &Tensor) -> Tensor {
+            input.view([2, 2, 1, 2])
+        }
+    }
+    let modules = [
+        Sequential::new(),
+        Sequential::new().append(Identity),
+        Sequential::new().append(Rows {}),
+    ];
+    for (k, module) in modules.into_iter().enumerate() {
+        let mut layer = ResNetBasicLayer::new(2, 2, 1, Activation::from_name("relu").unwrap());
+        layer.layer = module;
+        let x =
+            homura::tensor([-1.0f32, 2.0, 3.0, -4.0, 5.0, -6.0, -7.0, 8.0]).reshape([2, 2, 1, 2]);
+        let before = bits(&x);
+        let y = layer.forward(&x);
+        assert_eq!(bits(&x), before, "module {k}");
+        assert_eq!(
+            y.to_vec::<f32>(),
+            [0.0, 4.0, 6.0, 0.0, 10.0, 0.0, 0.0, 16.0]
+        );
+        // A leaf can't be written in place either.
+        x.requires_grad_(true);
+        layer.forward(&x).sum().backward();
+        let grad = x.grad().unwrap().to_vec::<f32>();
+        assert_eq!(grad, [0.0, 2.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0]);
+    }
+}
+
 #[test]
 fn the_base_model_returns_its_two_outputs() {
     let model = ResNetModel::new(&small());

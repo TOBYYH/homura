@@ -62,7 +62,7 @@ impl ResNetConvLayer {
     pub fn forward(&self, input: &Tensor) -> Tensor {
         let x = self.convolution.forward(input);
         let x = self.normalization.forward(&x);
-        self.activation.forward(&x)
+        activate(&self.activation, x)
     }
 }
 
@@ -243,8 +243,22 @@ impl Member for ResNetShortCutOrIdentity {
     }
 }
 
-/// The residual output: `activation(layer(input) + shortcut(input))`. transformers adds in
-/// place (`hidden_state += residual`); homura makes a new tensor, with the same values.
+/// The activation of `x`, a tensor of the caller's own that nothing else reads: a ReLU writes
+/// into it, which needs no memory for another tensor.
+#[track_caller]
+fn activate(activation: &Activation, x: Tensor) -> Tensor {
+    match activation {
+        Activation::Relu(_) => {
+            x.relu_();
+            x
+        }
+        _ => activation.forward(&x),
+    }
+}
+
+/// The residual output: `activation(layer(input) + shortcut(input))`, added in place as in
+/// transformers (`hidden_state += residual`), unless a `layer` of the caller's own returned its
+/// input or a view of it, which stays as it is.
 #[track_caller]
 fn residual(
     layer: &Sequential,
@@ -254,7 +268,12 @@ fn residual(
 ) -> Tensor {
     let x = layer.forward(input);
     let residual = shortcut.forward(input);
-    activation.forward(&(&x + &residual))
+    if x.may_share_memory(input) {
+        return activate(activation, &x + &residual);
+    }
+    x.add_(&residual);
+    drop(residual);
+    activate(activation, x)
 }
 
 /// The residual layer of ResNet-18 and -34: two 3 × 3 convolutions, transformers'

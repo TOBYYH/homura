@@ -60,6 +60,14 @@ fn allocators() -> &'static [CachingAllocator<Hip>] {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub(crate) struct BufferId(u64);
 
+#[cfg(test)]
+impl BufferId {
+    /// An identity for the layouts of a test that has no buffers.
+    pub(super) fn of_test(id: u64) -> BufferId {
+        BufferId(id)
+    }
+}
+
 fn next_buffer_id() -> BufferId {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     BufferId(NEXT.fetch_add(1, Ordering::Relaxed))

@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn each_in_place_op_bumps_the_version_exactly_once() {
         type InPlace = fn(&Tensor);
-        let ops: [(&str, InPlace); 26] = [
+        let ops: [(&str, InPlace); 27] = [
             ("add_ scalar", |x| {
                 x.add_(1.0);
             }),
@@ -457,6 +457,9 @@ mod tests {
             }),
             ("pow_", |x| {
                 x.pow_(2.0);
+            }),
+            ("relu_", |x| {
+                x.relu_();
             }),
             ("clamp_ scalar", |x| {
                 x.clamp_(0.0, 1.0);

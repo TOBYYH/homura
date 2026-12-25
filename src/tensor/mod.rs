@@ -667,6 +667,14 @@ impl Tensor {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether writing to one of `self` and `other` may change the other: views of one storage
+    /// whose elements lie in overlapping ranges.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn may_share_memory(&self, other: &Tensor) -> bool {
+        self.data().may_share_memory(&other.data())
+    }
+
     /// An address that identifies this tensor while a handle to it is alive, for collections
     /// that deduplicate tensors by identity ([`is_same`](Tensor::is_same)).
     pub(crate) fn id(&self) -> usize {

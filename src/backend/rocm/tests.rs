@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::mem::{align_of, offset_of, size_of};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 use super::context::{TestSlot, create_in};
 use super::*;
@@ -741,7 +741,22 @@ fn run_isolated_test(test_name: &str, case: &str, extra_env: &[(&str, &str)]) {
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().unwrap();
+    let out = {
+        // At most four at a time: ROCm takes very long to load code objects while many processes
+        // do (`run_child` in tests/common/rocm.rs).
+        static FREE: Mutex<usize> = Mutex::new(4);
+        static FREED: Condvar = Condvar::new();
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                *FREE.lock().unwrap() += 1;
+                FREED.notify_one();
+            }
+        }
+        *FREED.wait_while(FREE.lock().unwrap(), |n| *n == 0).unwrap() -= 1;
+        let _slot = Slot;
+        cmd.output().unwrap()
+    };
     assert!(
         out.status.success(),
         "isolated test `{test_name}` (case `{case}`) failed:\nstdout:\n{}\nstderr:\n{}",
@@ -1350,10 +1365,15 @@ fn in_place_elementwise_versions_match_the_cpu() {
         let t = crate::arange_with(6, (DType::F32, device));
         let u = crate::ones_with([6], device);
         let v0 = t.data().storage.version();
-        t.add_(&u).mul_(2.0).sub_(1.0).clamp_(0.0, 5.0);
+        t.add_(&u)
+            .mul_(2.0)
+            .sub_(3.0)
+            .relu_()
+            .add_(2.0)
+            .clamp_(0.0, 5.0);
         let bumps = t.data().storage.version() - v0;
-        assert_eq!(bumps, 4, "{device}");
-        assert_eq!(t.to_vec::<f32>(), [1.0, 3.0, 5.0, 5.0, 5.0, 5.0]);
+        assert_eq!(bumps, 6, "{device}");
+        assert_eq!(t.to_vec::<f32>(), [2.0, 3.0, 5.0, 5.0, 5.0, 5.0]);
     }
     let gpu = Device::Rocm(0);
     if std::env::var("HOMURA_ROCM_TEST_CASE").as_deref() == Ok("fail_add_") {
@@ -1870,22 +1890,23 @@ fn pool_paths() {
         }
     }
     // One index inside the plane but outside its window, before or after it along the
-    // rows or the columns (the windows of 2 x 2 / 2 over 4 x 4 start at 0, 2, 8 and 10): the
-    // check sends it to the sort path, which matches the CPU; gathering would drop it.
+    // rows or the columns (the windows of 2 x 2 / 2 over 4 x 8 start at 0, 2, 4, 6 and 16 to
+    // 22): the check sends it to the sort path, which matches the CPU; gathering would drop it,
+    // unless it is among the four neighbours of a row that one thread computes.
     for device in [Device::Cpu, gpu] {
-        let x = crate::zeros_with([1, 1, 4, 4], device);
+        let x = crate::zeros_with([1, 1, 4, 8], device);
         let g = pool_geometry(&x, [2, 2], [2, 2], [0, 0], [1, 1]);
-        let grad = crate::tensor([1.0f32, 2.0, 3.0, 4.0])
-            .reshape([1, 1, 2, 2])
+        let grad = crate::tensor([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+            .reshape([1, 1, 2, 4])
             .to(device);
         for picked in [
-            [2i64, 2, 8, 10],
-            [0, 1, 8, 10],
-            [8, 2, 8, 10],
-            [0, 2, 4, 10],
+            [4i64, 2, 4, 6, 16, 18, 20, 22],
+            [0, 2, 3, 6, 16, 18, 20, 22],
+            [16, 2, 4, 6, 16, 18, 20, 22],
+            [0, 2, 4, 6, 8, 18, 20, 22],
         ] {
-            let indices = crate::tensor(picked).reshape([1, 1, 2, 2]).to(device);
-            let mut expected = vec![0.0; 16];
+            let indices = crate::tensor(picked).reshape([1, 1, 2, 4]).to(device);
+            let mut expected = vec![0.0; 32];
             for (k, i) in picked.into_iter().enumerate() {
                 expected[i as usize] += (k + 1) as f64;
             }
@@ -1927,6 +1948,9 @@ fn pool_paths() {
         );
         assert_ne!(gathered, got, "the case must tell the paths apart");
         // With an index outside the plane as well, that one is reported, as on the CPU.
+        let x = crate::zeros_with([1, 1, 4, 4], device);
+        let g = pool_geometry(&x, [2, 2], [2, 2], [0, 0], [1, 1]);
+        let grad = crate::ones_with([1, 1, 2, 2], device);
         let bad = crate::tensor([15i64, 16, 5, 10])
             .reshape([1, 1, 2, 2])
             .to(device);

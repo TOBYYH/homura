@@ -121,7 +121,7 @@ __device__ inline int64_t kept_offset(const hmr_tensor_desc &kept, int64_t o) {
 }
 
 // The source offset of row q: q decomposed over the reduced dimensions but the last.
-__device__ inline int64_t row_offset(const hmr_tensor_desc &red, int64_t q) {
+__host__ __device__ inline int64_t row_offset(const hmr_tensor_desc &red, int64_t q) {
     int64_t off = 0;
     for (int d = red.ndim - 2; d >= 0; --d) {
         int64_t size = red.sizes[d];

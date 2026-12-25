@@ -1239,8 +1239,8 @@ pub(crate) fn record_test_jit(
 /// domain don't let it join: a pointwise node joins a pointwise group of its domain, and a
 /// reduction group at element level (over the full domain) or at row level (over the kept
 /// dimensions, its layouts lifted; not with a softmax); a reduction absorbs a pointwise group
-/// over its full domain as its prologue, or joins a reduction group of the same shape (neither
-/// split nor a softmax).
+/// over its full domain as its prologue, or joins a reduction group of the same shape (not a
+/// softmax).
 fn join_view<'a>(g: &Group, n: &'a IrNode) -> Option<Cow<'a, PwInfo>> {
     let pw = n.pw.as_ref()?;
     match (g.kind, pw.red.as_deref()) {
@@ -1259,9 +1259,11 @@ fn join_view<'a>(g: &Group, n: &'a IrNode) -> Option<Cow<'a, PwInfo>> {
     }
 }
 
-/// Whether a reduction group of shape `s` may hold several reductions (§24.3 rule 4).
+/// Whether a reduction group of shape `s` may hold several reductions (§24.3 rule 4): their
+/// folds share the passes over the elements, also in a split plan, where none depends on
+/// another (`reduction_rules`).
 fn shares(s: &RedShape) -> bool {
-    !s.split && !s.softmax
+    !s.softmax
 }
 
 /// The reductions in group `g`.
@@ -1312,8 +1314,8 @@ fn can_reduce_over(g: &Group) -> bool {
 }
 
 /// The rules a node joining reduction group `g` with layouts `view` must also meet (§24.3): no
-/// in-place write, and in a group whose reduction splits, no element-level node reading a
-/// row-level value (that would need every chunk folded first).
+/// in-place write, and in a group whose reductions split, no element-level node or reduction
+/// reading a row-level value (that would need every chunk folded first).
 fn reduction_rules(g: &Group, n: &IrNode, view: &PwInfo) -> bool {
     let GroupKind::Reduction(s) = g.kind else {
         return true;
@@ -1321,7 +1323,7 @@ fn reduction_rules(g: &Group, n: &IrNode, view: &PwInfo) -> bool {
     if writes_over(g, n) {
         return false;
     }
-    if s.split && !view.row && view.red.is_none() {
+    if s.split && !view.row {
         let reads_row = g.nodes.iter().any(|gn| {
             gn.pw.as_ref().is_some_and(|p| {
                 (p.row || p.red.is_some())
@@ -1424,6 +1426,23 @@ fn new_inputs(pw: &PwInfo, groups: &[Group], chosen: &[GroupId], extra: GroupId)
                 })
         })
         .count()
+}
+
+/// Whether a node with layouts `pw` updates a single element in place (`count += 1`).
+fn updates_one_element(pw: &PwInfo) -> bool {
+    pw.domain.ndim == 0
+        && pw.concat.is_none()
+        && pw.red.is_none()
+        && (0..super::fusion::MAX_PW_INPUTS).any(|k| pw.input(k) == Some(&pw.out))
+}
+
+/// Whether group `g` takes node `n` although they have nothing in common: both update single
+/// elements in place, as the counters of a model's batch norms (`review/M5.md` §33.2 F). One
+/// dispatch then updates up to [`MAX_FUSED_INPUTS`] of them. Nothing else joins an unrelated
+/// group: each combination of nodes compiles a kernel, and those of counters are few.
+fn joins_counters(g: &Group, n: &IrNode) -> bool {
+    let counter = |n: &IrNode| n.pw.as_ref().is_some_and(updates_one_element);
+    counter(n) && g.nodes.iter().all(counter)
 }
 
 /// Up to this many open groups merge into one at a node that consumes all of them.
@@ -1654,6 +1673,24 @@ fn record_node(
                         ext_total += g.ext.len();
                         has_concat |= g.has_concat();
                     }
+                }
+            }
+            if n_targets == 0
+                && pointwise
+                && let Some(pw) = n.pw.as_ref().filter(|pw| updates_one_element(pw))
+            {
+                let found = q.groups.iter().rev().find(|g| {
+                    g.owner == tid
+                        && g.state == GroupState::Open
+                        && g.kind == GroupKind::Pointwise(pw.domain)
+                        && joins_counters(g, n)
+                        && can_join(g, n, pw)
+                        && g.nodes.len() < MAX_GROUP_NODES
+                        && g.ext.len() + new_inputs(pw, &q.groups, &[], g.id) <= MAX_FUSED_INPUTS
+                });
+                if let Some(g) = found {
+                    targets[0] = g.id;
+                    n_targets = 1;
                 }
             }
             let targets = &targets[..n_targets];

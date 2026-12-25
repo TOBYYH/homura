@@ -7,34 +7,36 @@
 //! output, the outputs of a tile in order, as `reduce_kernel` of `csrc/reduce.hpp` does. Each
 //! reduction folds in the order of the plan the precompiled kernel would use for its own source
 //! (`fold_lane` with the same `G` and row, then `group_combine`; §24.2), with the element-level
-//! nodes it reads evaluated in the fold (recomputed in each pass). Row-level nodes run in every
-//! lane after the reductions they follow; element-level stores take a last pass over the
-//! output's elements, row-level stores lane 0. A softmax group runs `softmax_row` with its
-//! prologue in the element callback and its epilogue and stores in the output callback.
+//! nodes it reads evaluated in the fold (recomputed in each pass). Reductions that don't depend
+//! on each other fold in one pass over the elements, each into its own accumulator (`Both`), so
+//! sharing a pass changes no bit. Row-level nodes run in every lane after the reductions they
+//! follow. Element-level stores go with a fold, or in a last pass when they need the results of
+//! all of them (`emit_whole`); row-level stores go in lane 0. A softmax group runs `softmax_row`
+//! with its prologue in the element callback and its epilogue and stores in the output callback.
 //!
 //! Each pass over elements reads them apart from computing with them (`emit_reader`), so that a
 //! lane issues the reads of several elements before it waits for the first (`each_element`).
 //!
-//! A split plan (one reduction, chunks of its range folded by separate blocks) has two kernels
-//! in one source, as the precompiled `reduce_kernel` and `combine_kernel`: the first folds each
-//! chunk (computing and storing the element-level nodes in the fold, the only pass over the
-//! elements) into the reduction's workspace, several chunks per block when the outputs are few
-//! (`block_part`); the second combines the chunks of each output in order and computes and
-//! stores the row-level nodes.
+//! A split plan (chunks of the reduced range folded by separate blocks) has two kernels in one
+//! source, as the precompiled `reduce_kernel` and `combine_kernel`: the first folds each chunk
+//! for all of its reductions (computing and storing the element-level nodes in the fold, the
+//! only pass over the elements) into the workspace of each, several chunks per block when the
+//! outputs are few (`block_part`); the second combines the chunks of each output in order and
+//! computes and stores the row-level nodes.
 
 use std::ffi::c_void;
 use std::fmt::Write as _;
 
 use super::{
     Arg, EMBEDDED_HEADERS, MAX_BLOCKS, MAX_FUSED_INPUTS, MAX_FUSED_STORES, MAX_PW_DIMS,
-    MAX_PW_INPUTS, Op, Plan, PwLayout, RTC_GLUE, RTC_PRELUDE, RedOp, SIGNATURE_VERSION, THREADS,
-    arg_expr, cast_form, classify, emit_immediates, imm_words, is_float, is_reduction, node_expr,
-    plan_pointwise, reg_type, storage_type,
+    MAX_PW_INPUTS, MAX_REDUCTIONS, Op, Plan, PwLayout, RTC_GLUE, RTC_PRELUDE, RedOp,
+    SIGNATURE_VERSION, THREADS, arg_expr, blocks_of, cast_form, classify, emit_immediates, expand,
+    imm_words, is_float, is_reduction, node_expr, opmath, plan_pointwise, reg_type, storage_type,
 };
+use crate::backend::rocm::Failure;
 use crate::backend::rocm::context::Context;
 use crate::backend::rocm::ir::{FusibleOp, Group, GroupKind, IrNode, NodePayload};
 use crate::backend::rocm::jit::JitKernel;
-use crate::backend::rocm::{Failure, ffi};
 
 /// The kernel symbol of every reduction plan (a split plan's chunk folds).
 pub(crate) const KERNEL_NAME: &str = "homura_fused_reduce";
@@ -44,15 +46,17 @@ pub(crate) const COMBINE_KERNEL_NAME: &str = "homura_fused_reduce_combine";
 /// `csrc/reduce_ops.hpp`, embedded after the elementwise headers.
 const REDUCE_OPS: &str = include_str!("../../../../csrc/reduce_ops.hpp");
 
-/// 64-bit words of the largest argument struct: counts, the chunks and their workspace, sizes,
+/// 64-bit words of the largest argument struct: counts, the chunks and their workspaces, sizes,
 /// every tensor with a pointer and strides over all its dimensions, two immediates per node.
-const MAX_ARG_WORDS: usize = 6
+const MAX_ARG_WORDS: usize = 5
+    + MAX_REDUCTIONS
     + MAX_PW_DIMS
     + (MAX_FUSED_INPUTS + MAX_FUSED_STORES) * (1 + MAX_PW_DIMS)
     + 2 * MAX_FUSED_STORES;
 const _: () = assert!(MAX_ARG_WORDS * 8 <= 4096);
 
-/// Marks a reduction plan's signature (a pointwise plan's second byte is 0 or 1).
+/// Marks a reduction plan's signature: a pointwise plan's second byte is its small
+/// `FusedPlan::path_code`.
 const SIGNATURE_KIND: u8 = 0xFF;
 
 /// The registers that the elements a lane reads ahead may take, and those that the elements a
@@ -135,9 +139,10 @@ pub(crate) struct RedPlan {
     /// Chunks of the reduced range (1: no split) and elements per chunk.
     splits: i64,
     chunk: i64,
-    /// Device address of the split reduction's workspace (one accumulator per output and chunk).
-    partials: u64,
-    /// Group node index of each plan node (diagnostics).
+    /// Device addresses of the workspaces of a split plan's reductions, in their order (one
+    /// accumulator per output and chunk each).
+    partials: Vec<u64>,
+    /// The group nodes the kernel computes (one may be several plan nodes, [`expand`]).
     sources: Vec<usize>,
     pub(crate) signature: Box<[u8]>,
     /// The signature of a split plan's second kernel.
@@ -156,22 +161,14 @@ fn red_code(op: RedOp) -> (u8, u8) {
     }
 }
 
-/// The dtype a reduction of `dt` folds in (its computation type as a dtype).
-fn opmath(dt: i32) -> i32 {
-    if dt == ffi::HMR_F64 {
-        ffi::HMR_F64
-    } else {
-        ffi::HMR_F32
-    }
-}
-
-/// Which part of a reduction a kernel computes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pass {
-    /// The whole fold (a plan without a split).
-    Whole,
-    /// A split plan's second kernel: the chunks combined.
-    Combine,
+/// A fold of one operand over the reduced range.
+struct Fold {
+    /// The op of `csrc/reduce_ops.hpp`, and its initializer.
+    ty: String,
+    init: String,
+    arg: Arg,
+    /// Its accumulator is `acc_{name}`.
+    name: String,
 }
 
 /// The `csrc/reduce_ops.hpp` op folding `op` in the dtype `odt`, and its result from the
@@ -326,28 +323,27 @@ pub(crate) fn plan_reduction(group: &Group, stored_outside: impl Fn(&IrNode) -> 
         debug_assert!(live.iter().all(|&i| level(i) == Level::Element));
         return plan_pointwise(group, stored_outside);
     }
-    // A split plan's chunks and workspace: its only reduction's (§24.3 rule 5).
-    let (mut splits, mut chunk, mut partials) = (1, 0, 0u64);
+    // A split plan's chunks, which its reductions share (they follow from the outputs, the
+    // elements and the lanes, §24.3 rule 5), and the workspace of each.
+    let (mut splits, mut chunk, mut partials) = (1, 0, Vec::new());
     if shape.split {
-        let mut reductions = live
-            .iter()
-            .filter(|&&i| matches!(ops[i], NodeOp::Reduce { .. }));
-        let (Some(&r), None) = (reductions.next(), reductions.next()) else {
-            debug_assert!(false, "internal error: split group with several reductions");
-            return Plan::PerNode;
-        };
-        let info = pw(r).red.as_deref().expect("reduction layouts");
-        let ws = match &nodes[r].payload {
-            NodePayload::Fusible(FusibleOp::Reduce { ws: Some(ws), .. }) => ws.ptr() as u64,
-            _ => {
+        for &i in &live {
+            if !matches!(ops[i], NodeOp::Reduce { .. }) {
+                continue;
+            }
+            let info = pw(i).red.as_deref().expect("reduction layouts");
+            let NodePayload::Fusible(FusibleOp::Reduce { ws: Some(ws), .. }) = &nodes[i].payload
+            else {
                 debug_assert!(false, "internal error: split reduction without workspace");
                 return Plan::PerNode;
-            }
-        };
-        (splits, chunk, partials) = (info.splits, info.chunk, ws);
+            };
+            debug_assert!(partials.is_empty() || (splits, chunk) == (info.splits, info.chunk));
+            (splits, chunk) = (info.splits, info.chunk);
+            partials.push(ws.ptr() as u64);
+        }
         // Every element-level node is computed in the fold, which can't read a row value.
         let row_read = live.iter().any(|&i| {
-            level(i) == Level::Element
+            (level(i) == Level::Element || matches!(ops[i], NodeOp::Reduce { .. }))
                 && srcs[i]
                     .iter()
                     .flatten()
@@ -363,10 +359,9 @@ pub(crate) fn plan_reduction(group: &Group, stored_outside: impl Fn(&IrNode) -> 
     }
 
     let mut index = vec![u8::MAX; count];
-    let mut plan_nodes = Vec::with_capacity(live.len());
+    let mut plan_nodes: Vec<RNode> = Vec::with_capacity(live.len());
     let mut ext_layouts: Vec<PwLayout> = Vec::new();
-    for (p, &i) in live.iter().enumerate() {
-        index[i] = p as u8;
+    for &i in &live {
         let mut args = [Arg::Ext(0); MAX_PW_INPUTS];
         let mut nargs = 0u8;
         for s in srcs[i].iter().flatten() {
@@ -385,12 +380,25 @@ pub(crate) fn plan_reduction(group: &Group, stored_outside: impl Fn(&IrNode) -> 
             };
             nargs += 1;
         }
-        plan_nodes.push(RNode {
-            op: ops[i],
-            args,
-            nargs,
-            level: level(i),
-        });
+        let first = plan_nodes.len();
+        let mut push = |op: NodeOp, a: &[Arg]| {
+            let mut args = [Arg::Ext(0); MAX_PW_INPUTS];
+            args[..a.len()].copy_from_slice(a);
+            plan_nodes.push(RNode {
+                op,
+                args,
+                nargs: a.len() as u8,
+                level: level(i),
+            });
+        };
+        let args = &args[..nargs as usize];
+        match ops[i] {
+            NodeOp::Pointwise(op) => {
+                expand(op, args, first, |op, a| push(NodeOp::Pointwise(op), a));
+            }
+            reduce => push(reduce, args),
+        }
+        index[i] = plan_nodes.len() as u8 - 1;
     }
     let store_list: Vec<(u8, PwLayout)> = live
         .iter()
@@ -489,7 +497,7 @@ pub(crate) fn plan_reduction(group: &Group, stored_outside: impl Fn(&IrNode) -> 
 impl RedPlan {
     /// Group nodes the kernel computes.
     pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.sources.len()
     }
 
     fn encode_signature(&self) -> Box<[u8]> {
@@ -588,14 +596,14 @@ impl RedPlan {
     }
 
     /// The words of the kernel's argument struct, in the order `source` reads them.
-    fn arguments(&self) -> Vec<u64> {
+    pub(super) fn arguments(&self) -> Vec<u64> {
         let mut w = Vec::with_capacity(64);
         w.push(self.nout as u64);
         w.push(self.nred as u64);
         w.push(self.row as u64);
         w.push(self.splits as u64);
         w.push(self.chunk as u64);
-        w.push(self.partials);
+        w.extend_from_slice(&self.partials);
         for &s in self.kept[..self.kept_nd]
             .iter()
             .chain(&self.red[..self.red_nd])
@@ -631,6 +639,37 @@ impl RedPlan {
         }
     }
 
+    /// The grids of a launch: of the kernel (outputs by chunks) and of a split plan's second one.
+    pub(super) fn grids(&self) -> ([u32; 3], [u32; 3]) {
+        let threads = i64::from(THREADS);
+        let blocks = |n: i64| n.clamp(1, MAX_BLOCKS) as u32;
+        let chunks = match self.splits {
+            1 => 1,
+            n => blocks_of(n, self.chunks_per_block()) as u32,
+        };
+        let tiles = blocks_of(self.nout, threads / i64::from(self.group));
+        (
+            [blocks(tiles), chunks, 1],
+            [blocks(blocks_of(self.nout, threads)), 1, 1],
+        )
+    }
+
+    /// This plan with its range cut into `splits` chunks, and `workspace(k)` the address of its
+    /// reduction `k`'s partial results, for a test without a device.
+    #[cfg(test)]
+    pub(super) fn split_for_test(
+        &mut self,
+        splits: usize,
+        chunk: usize,
+        workspace: impl Fn(usize) -> u64,
+    ) {
+        (self.splits, self.chunk) = (splits as i64, chunk as i64);
+        if splits > 1 {
+            self.partials = (0..self.reductions().count()).map(workspace).collect();
+        }
+        self.signature = self.encode_signature();
+    }
+
     /// Launches the kernel (and a split plan's combine kernel after it) on `ctx`'s stream
     /// (inside `RocmExec`).
     pub(crate) fn launch(
@@ -640,15 +679,8 @@ impl RedPlan {
         combine: Option<&JitKernel>,
     ) -> Result<(), Failure> {
         let mut words = self.arguments();
-        let per_block = i64::from(THREADS) / i64::from(self.group);
-        let tiles = (self.nout + per_block - 1) / per_block;
-        let blocks = tiles.clamp(1, MAX_BLOCKS) as u32;
         let mut args = [words.as_mut_ptr().cast::<c_void>()];
-        let chunks = match self.splits {
-            1 => 1,
-            n => (n + self.chunks_per_block() - 1) / self.chunks_per_block(),
-        };
-        let grid = [blocks, chunks as u32, 1];
+        let (grid, combine_grid) = self.grids();
         // SAFETY: `words` is the argument struct `source` declares (one array of 64-bit words);
         // every pointer in it addresses a buffer the group's nodes keep alive until the kernel
         // is queued (the workspace too, sized by `hmr_reduce_plan` for these chunks), and every
@@ -656,10 +688,8 @@ impl RedPlan {
         unsafe { kernel.launch(ctx, grid, [THREADS, 1, 1], 0, &mut args)? };
         if self.splits > 1 {
             let combine = combine.expect("combine kernel of a split plan");
-            let threads = i64::from(THREADS);
-            let blocks = ((self.nout + threads - 1) / threads).clamp(1, MAX_BLOCKS) as u32;
             // SAFETY: as above; the second kernel reads the same arguments.
-            unsafe { combine.launch(ctx, [blocks, 1, 1], [THREADS, 1, 1], 0, &mut args)? };
+            unsafe { combine.launch(ctx, combine_grid, [THREADS, 1, 1], 0, &mut args)? };
         }
         Ok(())
     }
@@ -728,7 +758,7 @@ impl RedPlan {
                 "  for (long o = (long)blockIdx.x * 256 + threadIdx.x; o < nout; o += (long)gridDim.x * 256) {\n    const bool valid = true;\n",
             );
             self.emit_output(s);
-            self.emit_rows(s, Pass::Combine);
+            self.emit_combine(s);
             s.push_str("  }\n}\n");
             return;
         }
@@ -739,28 +769,10 @@ impl RedPlan {
         if self.softmax {
             self.emit_softmax(s);
         } else {
-            self.emit_rows(s, Pass::Whole);
-            let element_stores: Vec<usize> = self
-                .stores
-                .iter()
-                .filter(|(_, t)| !t.row)
-                .map(|(p, _)| *p as usize)
-                .collect();
-            if !element_stores.is_empty() {
-                let used = self.emit_reader(s, "store", &element_stores, &[]);
-                s.push_str("    auto store = [&](const In_store &in, long jj) {\n");
-                self.emit_inputs(s, "      ", &used);
-                self.emit_chain(s, "      ", &used);
-                self.emit_stores(s, "      ", false);
-                let ahead = read_ahead(self.registers(&used, true));
-                let _ = writeln!(
-                    s,
-                    "    }};\n    if (valid) each_element<G, {ahead}>(lane, nred, read_store, store);"
-                );
-            }
+            self.emit_whole(s);
             if self.stores.iter().any(|(_, t)| t.row) {
                 s.push_str("    if (lane == 0 && valid) {\n");
-                self.emit_stores(s, "      ", true);
+                self.emit_stores(s, "      ", &self.stores_at(Level::Row));
                 s.push_str("    }\n");
             }
         }
@@ -781,8 +793,12 @@ impl RedPlan {
             let _ = writeln!(s, "  const long {name} = (long)a.w[{w}];");
             w += 1;
         }
-        let _ = writeln!(s, "  void *const partials = (void *)a.w[{w}];");
-        w += 1;
+        if self.splits > 1 {
+            for (j, ..) in self.reductions() {
+                let _ = writeln!(s, "  void *const part{j} = g_ptr<void>(a.w[{w}]);");
+                w += 1;
+            }
+        }
         s.push_str("  [[maybe_unused]] auto row_start = [=](long q) { return q * row; };\n");
         for d in 0..knd {
             let _ = writeln!(s, "  const long ks{d} = (long)a.w[{w}];");
@@ -796,7 +812,7 @@ impl RedPlan {
             let (name, tensor) = (self.tensor_name(t), self.tensor(t));
             let ty = storage_type(tensor.dtype);
             let cv = if t < self.ext.len() { "const " } else { "" };
-            let _ = writeln!(s, "  {cv}{ty} *{name} = ({cv}{ty} *)a.w[{w}];");
+            let _ = writeln!(s, "  {cv}{ty} *{name} = g_ptr<{cv}{ty}>(a.w[{w}]);");
             w += 1;
             for d in 0..knd {
                 let _ = writeln!(s, "  const long {name}k{d} = (long)a.w[{w}];");
@@ -874,113 +890,265 @@ impl RedPlan {
         node_expr(j, op, cast, |i| arg_expr(args[i]))
     }
 
-    /// The reductions and the row-level nodes in program order (a split plan's combine kernel:
-    /// its reduction from the chunks, then the row-level stores).
-    fn emit_rows(&self, s: &mut String, pass: Pass) {
+    /// The reductions: plan node, op and dtype.
+    fn reductions(&self) -> impl Iterator<Item = (usize, RedOp, i32)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(j, n)| match n.op {
+                NodeOp::Reduce { op, dt } => Some((j, op, dt)),
+                NodeOp::Pointwise(_) => None,
+            })
+    }
+
+    /// The row-level elementwise node `j`, of op `op`.
+    fn emit_row_node(&self, s: &mut String, j: usize, op: &Op) {
+        let expr = self.node_expr(j, op);
+        let _ = writeln!(s, "    const {} v{j} = {expr};", reg_type(op.dt_out));
+    }
+
+    /// The value `v{j}` of reduction `j` from its accumulator `acc_{name}`.
+    fn emit_value(&self, s: &mut String, j: usize, op: RedOp, dt: i32, name: &str) {
+        let value = match op {
+            RedOp::Var { take_sqrt, .. } => {
+                format!("var_value(acc_{name}, nred, kdiv{j}, {take_sqrt})")
+            }
+            _ => {
+                let (_, finish) = fold_type(op, opmath(dt));
+                finish.replace("ACC", &format!("acc_{name}"))
+            }
+        };
+        let _ = writeln!(s, "    const {} v{j} = {value};", reg_type(dt));
+    }
+
+    /// A plan without a split: passes over the elements, each with the folds whose operands are
+    /// known by then, and between them the values of the reductions and the row-level nodes
+    /// that follow from them. A variance folds twice, as `deviations_kernel`: the sum, which it
+    /// shares with a sum or mean of the same operand, then the squared deviations from its mean.
+    /// An element-level store goes with the first fold that knows its value if the pass reads
+    /// its inputs anyway, or if no store has to wait for a later one; the others take a last
+    /// pass.
+    fn emit_whole(&self, s: &mut String) {
+        let mut known = vec![false; self.nodes.len()];
+        // The variances whose first fold is done, and the folds done.
+        let mut centered = vec![false; self.nodes.len()];
+        let mut folded: Vec<Fold> = Vec::new();
+        let mut pending = self.stores_at(Level::Element);
+        for pass in 0.. {
+            for (j, n) in self.nodes.iter().enumerate() {
+                let NodeOp::Pointwise(op) = n.op else {
+                    continue;
+                };
+                let ready = |a: &Arg| !matches!(*a, Arg::Node(p) if !known[p as usize]);
+                if n.level == Level::Row
+                    && !known[j]
+                    && n.args[..n.nargs as usize].iter().all(ready)
+                {
+                    self.emit_row_node(s, j, &op);
+                    known[j] = true;
+                }
+            }
+            let computable = |targets: &[usize], operands: &[Arg]| {
+                let used = self.used(targets, operands);
+                (0..self.nodes.len())
+                    .all(|p| !used.nodes[p] || self.nodes[p].level == Level::Element || known[p])
+            };
+            // The folds of this pass, each once, and the accumulator every reduction gets.
+            let mut folds: Vec<Fold> = Vec::new();
+            let mut results = Vec::new();
+            for (j, op, dt) in self.reductions() {
+                let arg = self.nodes[j].args[0];
+                if known[j] || !computable(&[], &[arg]) {
+                    continue;
+                }
+                let odt = opmath(dt);
+                let (ty, init, name) = if centered[j] {
+                    let sum = folded
+                        .iter()
+                        .find(|f| f.arg == arg && f.ty == fold_type(op, odt).0)
+                        .expect("a variance's sum");
+                    (
+                        format!("SquaredDeviations<{odt}>"),
+                        format!("{{nullptr, mean_of_sum(acc_{}, nred)}}", sum.name),
+                        format!("dev{j}"),
+                    )
+                } else {
+                    (fold_type(op, odt).0, "{}".to_string(), format!("op{j}"))
+                };
+                let same = |f: &&Fold| f.arg == arg && f.ty == ty && f.init == init;
+                let shared = folded.iter().chain(&folds).find(same);
+                let acc = match shared {
+                    Some(f) => f.name.clone(),
+                    None => {
+                        folds.push(Fold {
+                            ty,
+                            init,
+                            arg,
+                            name: name.clone(),
+                        });
+                        name
+                    }
+                };
+                results.push((j, op, dt, acc));
+            }
+            // The stores of this pass.
+            let value = |k: usize| self.stores[k].0 as usize;
+            let ready: Vec<usize> = pending
+                .iter()
+                .copied()
+                .filter(|&k| computable(&[value(k)], &[]))
+                .collect();
+            if results.is_empty() {
+                debug_assert_eq!(ready.len(), pending.len());
+                if !ready.is_empty() {
+                    self.emit_store_pass(s, &ready);
+                }
+                return;
+            }
+            let args: Vec<Arg> = folds.iter().map(|f| f.arg).collect();
+            let read = self.used(&[], &args).ext;
+            let with: Vec<usize> = if folds.is_empty() {
+                Vec::new()
+            } else if ready.len() == pending.len() {
+                ready
+            } else {
+                let reads = |k: usize| self.used(&[value(k)], &[]).ext;
+                let read_anyway = |k: &usize| reads(*k).iter().zip(&read).all(|(a, b)| !a || *b);
+                ready.into_iter().filter(read_anyway).collect()
+            };
+            pending.retain(|k| !with.contains(k));
+            if !folds.is_empty() {
+                self.emit_fold_pass(s, &format!("f{pass}"), &folds, &with, "0, nred");
+            }
+            folded.append(&mut folds);
+            for (j, op, dt, acc) in results {
+                if matches!(op, RedOp::Var { .. }) && !centered[j] {
+                    centered[j] = true;
+                } else {
+                    self.emit_value(s, j, op, dt, &acc);
+                    known[j] = true;
+                }
+            }
+        }
+    }
+
+    /// The pass over the elements that computes and writes the stores `list`.
+    fn emit_store_pass(&self, s: &mut String, list: &[usize]) {
+        let targets: Vec<usize> = list.iter().map(|&k| self.stores[k].0 as usize).collect();
+        let used = self.emit_reader(s, "store", &targets, &[]);
+        s.push_str("    auto store = [&](const In_store &in, long jj) {\n");
+        self.emit_inputs(s, "      ", &used);
+        self.emit_chain(s, "      ", &used);
+        self.emit_stores(s, "      ", list);
+        let ahead = read_ahead(self.registers(&used, list.len()));
+        let _ = writeln!(
+            s,
+            "    }};\n    if (valid) each_element<G, {ahead}>(lane, nred, read_store, store);"
+        );
+    }
+
+    /// One pass over the elements `range` of each output: every fold of `folds` in
+    /// `fold_lane`'s order, computing and writing the stores `list` on the way, then combined
+    /// over the group. `acc_{name}` is the accumulator of the fold `name`.
+    fn emit_fold_pass(
+        &self,
+        s: &mut String,
+        pass: &str,
+        folds: &[Fold],
+        list: &[usize],
+        range: &str,
+    ) {
+        // `Both<A, Both<B, C>>`, and the members of fold `i` in it and in its accumulator.
+        let (mut ty, mut init, last) = {
+            let f = folds.last().expect("a fold");
+            (f.ty.clone(), f.init.clone(), folds.len() - 1)
+        };
+        for f in folds[..last].iter().rev() {
+            init = format!("{{{}{}, {ty}{init}}}", f.ty, f.init);
+            ty = format!("Both<{}, {ty}>", f.ty);
+        }
+        let member = |i: usize| ".b".repeat(i) + if i < last { ".a" } else { "" };
+        let _ = writeln!(s, "    {ty} {pass}{init};");
+        let targets: Vec<usize> = list.iter().map(|&k| self.stores[k].0 as usize).collect();
+        let args: Vec<Arg> = folds.iter().map(|f| f.arg).collect();
+        let used = self.emit_reader(s, pass, &targets, &args);
+        let _ = writeln!(
+            s,
+            "    auto at_{pass} = [&](const In_{pass} &in, long jj) {{"
+        );
+        self.emit_inputs(s, "      ", &used);
+        self.emit_chain(s, "      ", &used);
+        self.emit_stores(s, "      ", list);
+        let mut value = String::new();
+        for (i, f) in folds.iter().enumerate().rev() {
+            let load = format!("{pass}{}.load({}, o, jj)", member(i), arg_expr(f.arg));
+            value = if i == last {
+                load
+            } else {
+                format!("{{{load}, {value}}}")
+            };
+        }
+        if last > 0 {
+            value = format!("typename {ty}::Acc{value}");
+        }
+        let ahead = read_ahead(self.registers(&used, list.len()));
+        let _ = writeln!(
+            s,
+            "      return {value};\n    }};\n    auto all_{pass} = valid ? fold_lane<G, {ahead}>({pass}, row, {range}, lane, row_start, read_{pass}_at, at_{pass}) : {pass}.init();\n    all_{pass} = group_combine<G>({pass}, all_{pass});"
+        );
+        for (i, f) in folds.iter().enumerate() {
+            let _ = writeln!(
+                s,
+                "    [[maybe_unused]] const auto acc_{} = all_{pass}{};",
+                f.name,
+                member(i)
+            );
+        }
+    }
+
+    /// A split plan's chunk kernel: the folds of chunk `c` of its reductions in one pass,
+    /// computing and storing the element-level nodes, each into its reduction's workspace.
+    fn emit_chunk_fold(&self, s: &mut String) {
+        let folds: Vec<Fold> = self
+            .reductions()
+            .map(|(j, op, dt)| Fold {
+                ty: fold_type(op, opmath(dt)).0,
+                init: "{}".to_string(),
+                arg: self.nodes[j].args[0],
+                name: format!("op{j}"),
+            })
+            .collect();
+        let stores = self.stores_at(Level::Element);
+        self.emit_fold_pass(s, "f0", &folds, &stores, "j0, j1");
+        s.push_str("    if (lane == 0 && valid) {\n");
+        for ((j, ..), f) in self.reductions().zip(&folds) {
+            let _ = writeln!(
+                s,
+                "      static_cast<{}::Acc *>(part{j})[c * nout + o] = acc_{};",
+                f.ty, f.name
+            );
+        }
+        s.push_str("    }\n");
+    }
+
+    /// A split plan's combine kernel: the chunks of its reductions combined in order, the
+    /// row-level nodes and their stores.
+    fn emit_combine(&self, s: &mut String) {
         for (j, n) in self.nodes.iter().enumerate() {
             match (n.level, n.op) {
                 (Level::Element, _) => {}
-                (Level::Row, NodeOp::Pointwise(op)) => {
-                    let expr = self.node_expr(j, &op);
-                    let _ = writeln!(s, "    const {} v{j} = {expr};", reg_type(op.dt_out));
+                (Level::Row, NodeOp::Pointwise(op)) => self.emit_row_node(s, j, &op),
+                (Level::Row, NodeOp::Reduce { op, dt }) => {
+                    let (ty, _) = fold_type(op, opmath(dt));
+                    let _ = writeln!(
+                        s,
+                        "    const auto acc_op{j} = combine_chunks({ty}{{}}, static_cast<const {ty}::Acc *>(part{j}), nout, splits, o);"
+                    );
+                    self.emit_value(s, j, op, dt, &format!("op{j}"));
                 }
-                (Level::Row, NodeOp::Reduce { op, dt }) => self.emit_reduction(s, j, op, dt, pass),
             }
         }
-        if pass == Pass::Combine {
-            self.emit_stores(s, "    ", true);
-        }
-    }
-
-    /// A split plan's chunk kernel: the fold of chunk `c` of its reduction, computing and
-    /// storing the element-level nodes as it goes, into the workspace.
-    fn emit_chunk_fold(&self, s: &mut String) {
-        let Some((j, op, dt)) = self.nodes.iter().enumerate().find_map(|(j, n)| match n.op {
-            NodeOp::Reduce { op, dt } => Some((j, op, dt)),
-            NodeOp::Pointwise(_) => None,
-        }) else {
-            return;
-        };
-        let arg = self.nodes[j].args[0];
-        let (ty, _) = fold_type(op, opmath(dt));
-        let element_stores: Vec<usize> = self
-            .stores
-            .iter()
-            .filter(|(_, t)| !t.row)
-            .map(|(p, _)| *p as usize)
-            .collect();
-        let _ = writeln!(s, "    {ty} op{j}{{}};");
-        let used = self.emit_reader(s, "fold", &element_stores, &[arg]);
-        s.push_str("    auto at = [&](const In_fold &in, long jj) {\n");
-        self.emit_inputs(s, "      ", &used);
-        self.emit_chain(s, "      ", &used);
-        self.emit_stores(s, "      ", false);
-        let _ = writeln!(
-            s,
-            "      return op{j}.load({}, o, jj);\n    }};",
-            arg_expr(arg)
-        );
-        let ahead = read_ahead(self.registers(&used, true));
-        let _ = writeln!(
-            s,
-            "    auto acc = valid ? fold_lane<G, {ahead}>(op{j}, row, j0, j1, lane, row_start, read_fold_at, at) : op{j}.init();\n    acc = group_combine<G>(op{j}, acc);\n    if (lane == 0 && valid) static_cast<decltype(acc) *>(partials)[c * nout + o] = acc;"
-        );
-    }
-
-    /// Reduction `j` of `op` over a source of dtype `dt`, then its value `v{j}` in every lane:
-    /// its folds (in `fold_lane`'s order and `group_combine`'s tree, as the precompiled kernel),
-    /// or a split plan's chunks combined in order.
-    fn emit_reduction(&self, s: &mut String, j: usize, op: RedOp, dt: i32, pass: Pass) {
-        let n = &self.nodes[j];
-        let odt = opmath(dt);
-        let c = reg_type(dt);
-        let name = format!("op{j}");
-        let (ty, finish) = fold_type(op, odt);
-        let _ = writeln!(s, "    {ty} {name}{{}};");
-        if pass == Pass::Combine {
-            let _ = writeln!(
-                s,
-                "    auto acc_{name} = combine_chunks({name}, static_cast<const {ty}::Acc *>(partials), nout, splits, o);"
-            );
-        } else {
-            self.emit_fold(s, &name, n.args[0]);
-        }
-        let value = match op {
-            RedOp::Var { take_sqrt, .. } => {
-                // `deviations_kernel`: the sum, its mean, then the squared deviations from it.
-                let dev = format!("dev{j}");
-                let _ = writeln!(
-                    s,
-                    "    SquaredDeviations<{odt}> {dev}{{nullptr, mean_of_sum(acc_{name}, nred)}};"
-                );
-                self.emit_fold(s, &dev, n.args[0]);
-                format!("var_value(acc_{dev}, nred, kdiv{j}, {take_sqrt})")
-            }
-            _ => finish.replace("ACC", &format!("acc_{name}")),
-        };
-        let _ = writeln!(s, "    const {c} v{j} = {value};");
-    }
-
-    /// The fold of op `name` over the whole reduced range of the operand `arg`, combined over
-    /// the group into `acc_{name}`.
-    fn emit_fold(&self, s: &mut String, name: &str, arg: Arg) {
-        let used = self.emit_reader(s, name, &[], &[arg]);
-        let _ = writeln!(
-            s,
-            "    auto at_{name} = [&](const In_{name} &in, long jj) {{"
-        );
-        self.emit_inputs(s, "      ", &used);
-        self.emit_chain(s, "      ", &used);
-        let _ = writeln!(
-            s,
-            "      return {name}.load({}, o, jj);\n    }};",
-            arg_expr(arg)
-        );
-        let ahead = read_ahead(self.registers(&used, false));
-        let _ = writeln!(
-            s,
-            "    auto acc_{name} = valid ? fold_lane<G, {ahead}>({name}, row, 0, nred, lane, row_start, read_{name}_at, at_{name}) : {name}.init();\n    acc_{name} = group_combine<G>({name}, acc_{name});"
-        );
+        self.emit_stores(s, "    ", &self.stores_at(Level::Row));
     }
 
     /// The softmax row: the prologue of its source in the element callback, the epilogue and
@@ -1001,8 +1169,8 @@ impl RedPlan {
         let stored: Vec<usize> = self.stores.iter().map(|(p, _)| *p as usize).collect();
         let used_out = self.used(&stored, &[]);
         let registers = self
-            .registers(&used, false)
-            .max(self.registers(&used_out, true));
+            .registers(&used, 0)
+            .max(self.registers(&used_out, self.stores.len()));
         // Without the cache the row passes read and compute the elements again: the same bits.
         let cache = match usize::from(self.cache) {
             c if c * registers <= SOFTMAX_CACHE_REGISTERS => c,
@@ -1023,7 +1191,7 @@ impl RedPlan {
         );
         self.emit_loads(s, "        ", &used_out);
         self.emit_chain(s, "        ", &used_out);
-        self.emit_stores(s, "        ", false);
+        self.emit_stores(s, "        ", &self.stores_at(Level::Element));
         s.push_str("      });\n");
     }
 
@@ -1080,17 +1248,14 @@ impl RedPlan {
         used
     }
 
-    /// The registers per element of a loop over the elements that needs `used` (and writes the
-    /// element-level stores): its inputs and the 64-bit address of every tensor it touches.
-    fn registers(&self, used: &Used, stores: bool) -> usize {
+    /// The registers per element of a loop over the elements that needs `used` and writes
+    /// `stores` tensors: its inputs and the 64-bit address of every tensor it touches.
+    fn registers(&self, used: &Used, stores: usize) -> usize {
         let mut n = 0;
         for (t, _) in self.ext.iter().zip(&used.ext).filter(|(_, u)| **u) {
             n += 2 + if reg_type(t.dtype) == "float" { 1 } else { 2 };
         }
-        if stores {
-            n += 2 * self.stores.iter().filter(|(_, t)| !t.row).count();
-        }
-        n
+        n + 2 * stores
     }
 
     /// The reduced coordinates of element `jj` and its element-level inputs `x{k}`.
@@ -1156,13 +1321,18 @@ impl RedPlan {
         format!("({})", terms.join(" + "))
     }
 
-    /// The stores of the row-level values (`row`) or of the element-level ones.
-    fn emit_stores(&self, s: &mut String, ind: &str, row: bool) {
-        for (k, (p, t)) in self.stores.iter().enumerate() {
-            if t.row != row {
-                continue;
-            }
-            let at = if row {
+    /// The stores of the values of `level`.
+    fn stores_at(&self, level: Level) -> Vec<usize> {
+        (0..self.stores.len())
+            .filter(|&k| self.stores[k].1.row == (level == Level::Row))
+            .collect()
+    }
+
+    /// The stores `list` of this element or, for row-level values, this output.
+    fn emit_stores(&self, s: &mut String, ind: &str, list: &[usize]) {
+        for &k in list {
+            let (p, t) = &self.stores[k];
+            let at = if t.row {
                 format!("bq{k}")
             } else {
                 format!("bq{k} + {}", self.red_offset(&format!("q{k}")))
@@ -1176,6 +1346,7 @@ impl RedPlan {
 mod tests {
     use super::super::Kind;
     use super::*;
+    use crate::backend::rocm::ffi;
 
     fn pw(kind: Kind, code: i32, dt_in: i32, dt_out: i32, imm: u64) -> NodeOp {
         NodeOp::Pointwise(Op {
@@ -1237,7 +1408,7 @@ mod tests {
             row: 64,
             splits: 1,
             chunk: 64,
-            partials: 0,
+            partials: vec![],
             sources: vec![],
             signature: Box::new([]),
             combine_signature: None,

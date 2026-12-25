@@ -256,6 +256,12 @@ impl CompactDesc {
         out
     }
 
+    /// The device address of the tensor's first element.
+    fn element_ptr(&self) -> *const c_void {
+        let bytes = self.offset as usize * super::fusion::elem_bytes(self.dtype) as usize;
+        self.data.cast::<u8>().wrapping_add(bytes).cast()
+    }
+
     #[allow(dead_code)]
     pub(crate) fn dtype_code(&self) -> i32 {
         self.dtype
@@ -351,6 +357,17 @@ pub(crate) enum FusibleOp {
     /// times on the recording path.
     Concat {
         parts: Box<InlineVec<ConcatPart, 4>>,
+    },
+    /// `out = x * alpha + beta` computed in opmath and rounded to `x`'s dtype, with one `alpha`
+    /// and `beta` (contiguous, in opmath) per index of dimension 1: a batch norm's output. One
+    /// node, so that no intermediate result has a buffer; a fused kernel computes it with the
+    /// conversions, the product and the sum it stands for (`fusion::expand`).
+    ChannelAffine {
+        out: CompactDesc,
+        x: CompactDesc,
+        alpha: CompactDesc,
+        beta: CompactDesc,
+        channels: i64,
     },
     Reduce {
         op: ReduceOp,
@@ -768,6 +785,19 @@ pub(super) fn submit_fusible(ctx: &Context, op: &FusibleOp) -> Result<(), super:
                 super::call(unsafe { ffi::hmr_copy(raw, &d, &s) })?;
             }
             ffi::HMR_OK
+        }
+        FusibleOp::ChannelAffine {
+            out,
+            x,
+            alpha,
+            beta,
+            channels,
+        } => {
+            let o = out.to_ffi();
+            let xd = x.to_ffi();
+            let (a, b) = (alpha.element_ptr(), beta.element_ptr());
+            // SAFETY: see above; `alpha` and `beta` hold `channels` contiguous opmath elements.
+            unsafe { ffi::hmr_batch_norm_apply(raw, &o, &xd, a, b, *channels) }
         }
         FusibleOp::Reduce {
             op_code,

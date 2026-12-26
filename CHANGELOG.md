@@ -71,10 +71,20 @@ All notable changes to this project are documented in this file. The format is b
 - `cross_entropy` of logits whose classes are next to each other in memory but not the last
   dimension, such as `logits.transpose(1, 2)` for `[batch, sequence, classes]`, computes its
   intermediate results and gradients in that layout instead of scattering them over memory. On
-  ROCm it now takes as long as with `logits.reshape([-1, classes])`, a sixth (F32) to a ninth (F16)
-  of the time before for `[8, 128, 32000]`; label smoothing and probability targets gain a factor
-  of about 3 or more. The gradient of the transposed tensor itself, as hooks and `autograd::grad`
-  see it, is no longer contiguous; `.grad` is.
+  ROCm it now takes as long as with `logits.reshape([-1, classes])`, a third (F32) to a quarter
+  (F16) of the time before for `[8, 128, 32000]`. The gradient of the transposed tensor itself, as hooks
+  and `autograd::grad` see it, is no longer contiguous; `.grad` is.
+- `cross_entropy` of such logits with label smoothing or probability targets multiplies and sums in
+  the logits' layout too, with the bits of the flattened form; F32 and F64 losses may differ from
+  0.5.x in the last bits, as the terms are added in another order. Probability targets laid out
+  otherwise are copied into that layout first.
+- **Numeric contract (ROCm):** an elementwise operation of a softmax's result and another tensor
+  laid out like it, such as `x.log_softmax(-1) * target`, runs in the kernel of the sum that follows
+  instead of the softmax's, and a cast to a wider dtype no longer runs in the kernel of a sum split
+  over several blocks. F32 and F64 results keep their bits; F16 and BF16 ones may change in the last
+  bits. With both changes a training step of `cross_entropy` with probability targets of
+  `[8, 128, 32000]` takes a fifth of the time before for transposed logits, and 15% less for
+  flattened ones; one with label smoothing and class targets less than a third for transposed ones.
 - On ROCm, operations that check positions (`nll_loss`, `cross_entropy`, `embedding`,
   `index_select`, `gather` and the other indexing) no longer wait for the device when the
   positions came from the host in an upload of up to 4 MiB and are known to be in range: homura

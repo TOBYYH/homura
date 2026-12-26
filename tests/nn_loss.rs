@@ -1568,8 +1568,9 @@ fn bool_operands_of_subtraction_are_rejected() {
 }
 
 /// Logits with the classes last, as models of sequences return them, transposed to the losses'
-/// `[N, C, d1, ...]`: the results of the contiguous input, the same graph, and gradients laid out
-/// like the logits, so that they aren't scattered over memory.
+/// `[N, C, d1, ...]`: the results of the contiguous input (for probability targets, whose products
+/// are summed in memory order, those of the flattened input), the same graph, and gradients laid
+/// out like the logits, so that they aren't scattered over memory.
 #[test]
 fn transposed_logits_keep_their_layout() {
     let shapes: [&[usize]; 4] = [&[3, 7, 5], &[1, 6, 4], &[2, 3, 4, 5], &[2, 3, 1, 2, 4]];
@@ -1589,6 +1590,10 @@ fn transposed_logits_keep_their_layout() {
             .softmax(-1)
             .permute(order.clone())
             .contiguous();
+        // The same probabilities laid out like the logits, and with gaps between the classes.
+        let p_in_order = p.permute(back.clone()).contiguous().permute(order.clone());
+        let p_gaps = homura::stack(&[&p_in_order, &p_in_order], -1).select(-1, 1);
+        let flat = |t: &Tensor| t.permute(back.clone()).reshape([-1, c as i64]);
         let w = weights(c);
         for dtype in [DType::F64, DType::F32, DType::BF16] {
             for (label_smoothing, reduction) in [
@@ -1603,15 +1608,20 @@ fn transposed_logits_keep_their_layout() {
                     reduction,
                     label_smoothing,
                 };
-                for target in [&target, &p.to(dtype)] {
-                    let what = format!("{shape:?} {dtype} {label_smoothing} {reduction:?}");
+                let targets = [&p, &p_in_order, &p_gaps].map(|p| p.to(dtype));
+                for (k, target) in std::iter::once(&target).chain(&targets).enumerate() {
+                    let what = format!("{shape:?} {dtype} {label_smoothing} {reduction:?} {k}");
                     let logits = var(shape, 1).to(dtype).detach();
                     logits.requires_grad_(true);
                     let x = logits.permute(order.clone());
                     let loss = cross_entropy(&x, target, options());
                     let y = x.detach().deep_clone();
                     y.requires_grad_(true);
-                    let expected = cross_entropy(&y, target, options());
+                    let expected = if target.is_floating_point() {
+                        cross_entropy(&flat(&y), &flat(target), options()).reshape(loss.shape())
+                    } else {
+                        cross_entropy(&y, target, options())
+                    };
                     assert_eq!(as_f64(&loss), as_f64(&expected), "{what}");
                     let g = constant(&loss.shape(), 2).to(dtype);
                     let gradient = |out: &Tensor, x: &Tensor| {
@@ -1624,11 +1634,9 @@ fn transposed_logits_keep_their_layout() {
                     };
                     let (dx, dy) = (gradient(&loss, &x), gradient(&expected, &y));
                     assert_eq!(as_f64(&dx), as_f64(&dy), "gradient of {what}");
-                    assert!(dy.is_contiguous());
+                    assert!(dy.is_contiguous() || target.is_floating_point());
                     assert!(!dx.is_contiguous(), "{what}");
-                    if label_smoothing == 0.0 && !target.is_floating_point() {
-                        assert!(dx.permute(back.clone()).is_contiguous(), "{what}");
-                    }
+                    assert!(dx.permute(back.clone()).is_contiguous(), "{what}");
                     loss.backward_with(&g);
                     assert!(logits.grad().unwrap().is_contiguous());
                     assert_eq!(
@@ -1658,6 +1666,29 @@ fn transposed_logits_keep_their_layout() {
         };
         let logits = var(shape, 1);
         gradcheck(f, &[&logits], GradcheckOptions::default()).unwrap();
+        // Probability targets of either layout and the weight get gradients too.
+        let options = |w: &Tensor| CrossEntropyOptions {
+            weight: Some(w.clone()),
+            label_smoothing: 0.1,
+            ..Default::default()
+        };
+        for in_order in [true, false] {
+            let f = |x: &[Tensor]| {
+                let target = match in_order {
+                    true => x[1].permute(order.clone()),
+                    false => x[1].reshape(p.shape()),
+                };
+                vec![cross_entropy(
+                    &x[0].permute(order.clone()),
+                    &target,
+                    options(&x[2]),
+                )]
+            };
+            let (t, w) = (var(shape, 3), var(&[c], 4));
+            let inputs = [&logits, &t, &w];
+            gradcheck(f, &inputs, GradcheckOptions::default()).unwrap();
+            gradgradcheck(f, &inputs, GradcheckOptions::default()).unwrap();
+        }
         gradgradcheck(f, &[&logits], GradcheckOptions::default()).unwrap();
     }
 }

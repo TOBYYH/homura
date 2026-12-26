@@ -498,9 +498,8 @@ fn cross_entropy_matches_the_cpu() {
 
 /// cross_entropy of logits with the classes last, transposed to `[N, C, d1, ...]`: the loss and the
 /// gradient have the bits of the flattened logits, on both sides of the fold plans of the rows (32
-/// and 256 lanes, rows split over several blocks) and of the loss (8192 positions). Smoothed and
-/// probability targets, whose sums may be folded in another order, are compared with contiguous
-/// logits.
+/// and 256 lanes, rows split over several blocks) and of the loss (8192 positions). So do
+/// smoothed and probability targets, laid out like the logits or not.
 #[test]
 fn transposed_logits_match_flattened_ones() {
     let cases: [(&[usize], usize); 8] = [
@@ -553,6 +552,57 @@ fn transposed_logits_match_flattened_ones() {
                     let expected = gradient(&expected, &x, &g.reshape(expected.shape()), false);
                     assert!(dx.is_contiguous(), "{what}");
                     assert_bitwise(&dx, &expected, &format!("gradient of {what}"));
+                }
+                if std::ptr::eq(logits, &part) && dtype != DType::F32 {
+                    continue;
+                }
+                let p = noise(&shape, dtype, seed + 7).softmax(-1);
+                let transposed = p.permute(order.clone());
+                for (what, target, flat_target) in [
+                    ("classes", &target, &target.reshape([-1])),
+                    (
+                        "probabilities",
+                        &transposed,
+                        &p.reshape([n as i64, c as i64]),
+                    ),
+                    (
+                        "contiguous probabilities",
+                        &transposed.contiguous(),
+                        &p.reshape([n as i64, c as i64]),
+                    ),
+                ] {
+                    for (label_smoothing, weight, reduction) in [
+                        (0.1, None, Reduction::Mean),
+                        (0.1, Some(&weight), Reduction::Sum),
+                        (0.0, Some(&weight), Reduction::None),
+                        (0.0, None, Reduction::Mean),
+                    ] {
+                        let what = format!(
+                            "{positions:?} {c} {dtype} {what} {label_smoothing} {reduction:?}"
+                        );
+                        let options = || F::CrossEntropyOptions {
+                            weight: weight.cloned(),
+                            reduction,
+                            label_smoothing,
+                            ..Default::default()
+                        };
+                        let run = |target: &Tensor, flat: bool| {
+                            let x = logits.detach();
+                            x.requires_grad_(true);
+                            let input = match flat {
+                                true => x.reshape([n as i64, c as i64]),
+                                false => x.permute(order.clone()),
+                            };
+                            let loss = F::cross_entropy(&input, target, options());
+                            let g = noise(&[loss.num_elements()], dtype, seed + 4);
+                            let dx = gradient(&loss, &x, &g.reshape(loss.shape()), false);
+                            (loss.detach().reshape([-1]), dx)
+                        };
+                        let ((loss, dx), (flat_loss, flat_dx)) =
+                            (run(target, false), run(flat_target, true));
+                        assert_bitwise(&loss, &flat_loss, &what);
+                        assert_bitwise(&dx, &flat_dx, &format!("gradient of {what}"));
+                    }
                 }
             }
         }

@@ -379,8 +379,9 @@ fn check_label_smoothing(label_smoothing: f64) {
 /// get gradients; class targets' weight can't require grad in grad mode.
 ///
 /// `[batch, sequence, classes]` logits can be passed as `logits.transpose(1, 2)` (or
-/// `permute([0, 3, 1, 2])` for `[N, H, W, C]`): everything is then computed in their layout, for
-/// class targets without smoothing as fast as for `logits.reshape([-1, classes])`. The gradient of
+/// `permute([0, 3, 1, 2])` for `[N, H, W, C]`): everything is then computed in their layout, as
+/// fast as for `logits.reshape([-1, classes])`. Probability targets are best transposed in the
+/// same way; targets laid out otherwise are copied into the logits' layout first. The gradient of
 /// the transposed tensor itself, which hooks and [`autograd::grad`](crate::autograd::grad) see,
 /// is laid out like it too, so it isn't contiguous (PyTorch's is): use
 /// [`reshape`](Tensor::reshape) rather than [`view`](Tensor::view) on it. The `.grad` of `logits`
@@ -423,14 +424,16 @@ pub fn cross_entropy(input: &Tensor, target: &Tensor, options: CrossEntropyOptio
         cross_entropy_probabilities(input, target, weight, reduction, label_smoothing)
     } else if label_smoothing > 0.0 {
         check_label_smoothing(label_smoothing);
-        let log_probs = input.log_softmax_in_order(class_dim);
-        let nll = nll_loss(&log_probs, target, weight, ignore_index, reduction);
-        let n_classes = log_probs.shape()[class_dim];
+        let (input, dim) = classes_in_order(input, class_dim);
+        let log_probs = input.log_softmax(dim as i64);
+        let by_class = move_dim(&log_probs, dim, class_dim);
+        let nll = nll_loss(&by_class, target, weight, ignore_index, reduction);
+        let n_classes = log_probs.shape()[dim];
         let smooth = match weight {
-            Some(w) => log_probs.mul(w.reshape(class_shape(input.num_dims(), class_dim, w))),
+            Some(w) => log_probs.mul(w.reshape(class_shape(input.num_dims(), dim, w))),
             None => log_probs,
         }
-        .sum_dim(class_dim as i64, false)
+        .sum_dim(dim as i64, false)
         .neg();
         let ignored = target.equal(ignore_index);
         let smooth = smooth.masked_fill(&ignored, 0.0);
@@ -460,6 +463,31 @@ pub fn cross_entropy(input: &Tensor, target: &Tensor, options: CrossEntropyOptio
     }
 }
 
+/// `t` with dimension `from` moved to position `to`, a recorded view of it if they differ.
+#[track_caller]
+fn move_dim(t: &Tensor, from: usize, to: usize) -> Tensor {
+    if from == to {
+        return t.clone();
+    }
+    let mut order: Vec<i64> = (0..t.num_dims() as i64).collect();
+    let dim = order.remove(from);
+    order.insert(to, dim);
+    t.permute(order)
+}
+
+/// `input` with the classes, its dimension `class_dim`, moved last if they are innermost in its
+/// memory (`Layout::is_innermost`), and their dimension: the products and sums over the classes
+/// then read and write whole lines, as if the logits had been passed as `[positions, classes]`.
+#[track_caller]
+fn classes_in_order(input: &Tensor, class_dim: usize) -> (Tensor, usize) {
+    let dim = if input.layout().is_innermost(class_dim) {
+        input.num_dims() - 1
+    } else {
+        class_dim
+    };
+    (move_dim(input, class_dim, dim), dim)
+}
+
 /// The shape `[1, C, 1, ...]` that broadcasts a weight `w` of `C` elements along the classes of
 /// a `dims`-dimensional input.
 fn class_shape(dims: usize, class_dim: usize, w: &Tensor) -> Shape {
@@ -478,8 +506,18 @@ fn cross_entropy_probabilities(
 ) -> Tensor {
     let dims = input.num_dims();
     let class_dim = if dims == 1 { 0 } else { 1 };
-    let log_probs = input.log_softmax_in_order(class_dim);
-    let n_classes = input.shape()[class_dim];
+    let (input, dim) = classes_in_order(input, class_dim);
+    // The target in the order of the logits: for transposed logits, one copy of a target laid out
+    // otherwise costs less than reading both, forward and backward, in different orders.
+    let in_order = dim == class_dim || target.layout().is_innermost(class_dim);
+    let target = move_dim(target, class_dim, dim);
+    let target = if in_order {
+        target
+    } else {
+        target.contiguous()
+    };
+    let log_probs = input.log_softmax(dim as i64);
+    let n_classes = input.shape()[dim];
     if let Some(w) = weight
         && (w.num_dims() != 1 || w.num_elements() != n_classes)
     {
@@ -495,15 +533,15 @@ fn cross_entropy_probabilities(
             .mul(1.0 - label_smoothing)
             .add(label_smoothing / n_classes as f64)
     } else {
-        target.clone()
+        target
     };
     let product = log_probs.mul(&target);
     let product = match weight {
-        Some(w) => product.mul(w.reshape(class_shape(dims, class_dim, w))),
+        Some(w) => product.mul(w.reshape(class_shape(dims, dim, w))),
         None => product,
     };
     match reduction {
-        Reduction::None => product.sum_dim(class_dim as i64, false).neg(),
+        Reduction::None => product.sum_dim(dim as i64, false).neg(),
         Reduction::Sum => product.sum().neg(),
         Reduction::Mean => {
             let numel = log_probs.num_elements();

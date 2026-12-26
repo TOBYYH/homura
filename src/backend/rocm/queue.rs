@@ -12,8 +12,8 @@ use std::thread::ThreadId;
 use super::context::{Context, context_ref, holds_exec, lock_queue, touch_tls, try_context_ref};
 use super::fusion::{
     ConcatInfo, MAX_FUSED_INPUTS, MAX_PW_INPUTS, MAX_REDUCTIONS, POINTWISE_KERNEL_NAME, Plan,
-    PwInfo, REDUCE_COMBINE_KERNEL_NAME, REDUCE_KERNEL_NAME, RedShape, is_costly, is_pointwise,
-    is_reduction, is_triangle, plan_group,
+    PwInfo, PwLayout, REDUCE_COMBINE_KERNEL_NAME, REDUCE_KERNEL_NAME, RedShape, elem_bytes,
+    is_costly, is_pointwise, is_reduction, is_triangle, plan_group,
 };
 use super::ir::{
     BufferAccess, FusibleOp, Group, GroupId, GroupKind, GroupState, InlineVec, IrNode, NodeId,
@@ -1337,6 +1337,36 @@ fn reduction_rules(g: &Group, n: &IrNode, view: &PwInfo) -> bool {
     true
 }
 
+/// Whether an elementwise node with layouts `view` should join reduction group `g` as far as
+/// speed goes (`review/M5.md` §39). Not if it
+/// - brings a new external input to a softmax, laid out like the node's result (or broadcast):
+///   the softmax makes two passes over its lines, and the node is better off in one kernel with
+///   what follows it and can't join the softmax, such as the sum of `log_probs * target`, which
+///   reads both in memory order. An input in another order is read by lines more cheaply;
+/// - widens an element in a group whose reductions split: a reduction of the wider values (the
+///   log-softmax or norm that backward goes through next) can't join it, and so would read them
+///   back from memory, where they take twice the space, instead of converting them itself.
+fn worth_joining(groups: &[Group], g: &Group, view: &PwInfo) -> bool {
+    let GroupKind::Reduction(s) = g.kind else {
+        return true;
+    };
+    if s.softmax {
+        let in_order = |x: &PwLayout| {
+            x.strides
+                .iter()
+                .zip(&view.out.strides)
+                .all(|(&a, &b)| a == b || a == 0)
+        };
+        return new_inputs(view, groups, &[], g.id) == 0
+            || !(0..MAX_PW_INPUTS).all(|k| view.input(k).is_none_or(in_order));
+    }
+    let widens = view.input(1).is_none()
+        && view
+            .input(0)
+            .is_some_and(|x| elem_bytes(x.dtype) < elem_bytes(view.out.dtype));
+    !(s.split && !view.row && widens)
+}
+
 /// Whether node `n`, with layouts `pw` in the open group `g` ([`join_view`]), may join it
 /// (§21.3, rules 3–5): every read of something `g` wrote has the exact layout of each such
 /// write (the value comes from a register of the same thread); every write overlapping an
@@ -1632,6 +1662,7 @@ fn record_node(
                     if can_join(g, n, &view)
                         && reduction_rules(g, n, &view)
                         && (!reduction || can_reduce_over(g))
+                        && (reduction || worth_joining(&q.groups, g, &view))
                         && fits(g, &view, &targets[..n_targets], nodes_total, ext_total)
                     {
                         targets[n_targets] = g.id;

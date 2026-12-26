@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 use homura::autograd::{self, GradOptions};
-use homura::nn::functional::{BatchNormOptions, batch_norm, layer_norm, rms_norm};
+use homura::nn::functional::{
+    BatchNormOptions, CrossEntropyOptions, batch_norm, cross_entropy, layer_norm, rms_norm,
+};
 use homura::{DType, Tensor};
 use rocm::{GPU, Words, bits};
 
@@ -207,6 +209,30 @@ fn cases() -> Vec<Case> {
             let w = leaf(smooth(&[96], d, 4));
             let y = rms_norm(&x, [96], Some(&w), Some(1e-6));
             grads(&y, &[&x, &w], &smooth(&[3, 5, 96], d, 5))
+        }),
+        // Losses against probabilities, whose sum is split: laid out like the logits, and not.
+        ("soft_cross_entropy", |d| {
+            let logits = leaf(smooth(&[8, 40, 100], d, 200));
+            let p = smooth(&[8, 40, 100], d, 201).softmax(-1);
+            let options = |label_smoothing| CrossEntropyOptions {
+                label_smoothing,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            for (target, smoothing) in [
+                (p.transpose(1, 2), 0.0),
+                (p.transpose(1, 2), 0.1),
+                (p.transpose(1, 2).contiguous(), 0.0),
+            ] {
+                let loss = cross_entropy(&logits.transpose(1, 2), &target, options(smoothing));
+                out.push(loss.detach());
+                out.extend(grads(&loss, &[&logits], &homura::ones_with([], (d, GPU))));
+            }
+            let x = leaf(logits.detach().transpose(1, 2).contiguous());
+            let loss = cross_entropy(&x, &p.transpose(1, 2), options(0.0));
+            out.push(loss.detach());
+            out.extend(grads(&loss, &[&x], &homura::ones_with([], (d, GPU))));
+            out
         }),
         // The weight's gradient sums 8192 rows into 8 outputs: a split plan.
         ("rms_bwd_tall", |d| {
@@ -1110,6 +1136,104 @@ fn norms_and_attention_take_few_kernels() {
         drop(bits(&t));
     }
     eprintln!("homura-test: case end");
+}
+
+/// What reads a softmax and another tensor in its order runs with the sum that follows instead of
+/// in the softmax's kernel, and a cast of what a split sum adds runs with the reduction that reads
+/// it (`worth_joining` in `queue.rs`).
+#[test]
+fn soft_losses_fuse_with_their_sums() {
+    const NAME: &str = "soft_losses_fuse_with_their_sums";
+    if !is_child() {
+        let (_, err) = child(NAME, &[("HOMURA_JIT", "1"), ("HOMURA_FUSION_LOG", "1")]);
+        let by_case = closes_by_case(&err);
+        // Whether something runs in the kernel of the case's softmax.
+        let softmax = |case: &str| by_case[case].iter().any(|l| l.contains("Softmax"));
+        let sum = |case: &str, ops: &str| {
+            let n = by_case[case].iter().filter(|l| l.contains(ops)).count();
+            assert_eq!(n, 1, "{case}: {ops}\n{err}");
+        };
+        // A new operand in the softmax's order, whole or broadcast: with the sum.
+        for case in ["in order", "broadcast", "strided"] {
+            assert!(!softmax(case), "{case}: {err}");
+            sum(case, " reduce Binary#2,rSum ");
+        }
+        // A target in another order than transposed logits is copied into theirs.
+        assert!(!softmax("copied target"), "{err}");
+        // One in another order, and one the softmax reads itself: with the softmax.
+        for case in ["another order", "own input"] {
+            assert!(softmax(case), "{case}: {err}");
+            sum(case, ",Binary#2 ");
+        }
+        // F16 backward: the gradient of the product is written in F16 by the kernel of the split
+        // sum, and converted by that of the log-softmax's gradient.
+        let split: Vec<_> = by_case["training"]
+            .iter()
+            .filter(|l| l.contains(" reduce ") && !l.contains("splits=1 "))
+            .collect();
+        assert!(
+            split.len() == 1 && split[0].contains("rSum") && !split[0].contains("Cast"),
+            "{err}"
+        );
+        sum("training", " reduce Cast#0,");
+        // Other casts stay in the reduction's kernel: of its result, to a narrower dtype, and of
+        // elements of a group whose reduction isn't split.
+        for case in ["cast sum", "narrowed", "cast centered"] {
+            assert_eq!(by_case[case].len(), 1, "{case}: {err}");
+        }
+        return;
+    }
+    let d = DType::F32;
+    let x = smooth(&[64, 1000], d, 210);
+    let p = smooth(&[64, 1000], d, 211);
+    let w = smooth(&[1000], d, 212);
+    let x4 = smooth(&[16, 21, 512], d, 213);
+    let p4 = smooth(&[16, 21, 512], d, 214);
+    let q4 = smooth(&[16, 512, 21], d, 215);
+    let logits = leaf(smooth(&[64, 1000], DType::F16, 216));
+    let target = smooth(&[64, 1000], DType::F16, 217);
+    // Inputs are uploaded before the first marker.
+    for t in [&x, &p, &w, &x4, &p4, &q4, &logits.detach(), &target] {
+        drop(bits(&t.add(0.0)));
+    }
+    GPU.synchronize();
+    let run_all = |case: &str, f: &dyn Fn() -> Vec<Tensor>| {
+        eprintln!("homura-test: case {case}");
+        let out = f();
+        GPU.synchronize();
+        eprintln!("homura-test: case between");
+        for t in &out {
+            drop(bits(t));
+        }
+    };
+    let run = |case: &str, f: &dyn Fn() -> Tensor| run_all(case, &|| vec![f()]);
+    run("in order", &|| x.log_softmax(-1).mul(&p).sum());
+    run("broadcast", &|| x.log_softmax(-1).mul(&w).sum());
+    run("strided", &|| x4.log_softmax(1).mul(&p4).sum());
+    run("another order", &|| {
+        x4.log_softmax(1).mul(q4.transpose(1, 2)).sum()
+    });
+    run("own input", &|| x.log_softmax(-1).mul(&x));
+    run("copied target", &|| {
+        cross_entropy(&q4.transpose(1, 2), &p4, CrossEntropyOptions::default())
+    });
+    run("training", &|| {
+        let options = CrossEntropyOptions {
+            label_smoothing: 0.1,
+            ..Default::default()
+        };
+        let loss = cross_entropy(&logits, &target, options);
+        grads(&loss, &[&logits], &homura::ones_with([], (DType::F16, GPU))).remove(0)
+    });
+    let h = logits.detach();
+    run("cast sum", &|| h.mul(2.0).sum().to(DType::F32));
+    run_all("narrowed", &|| {
+        let y = x.mul(2.0);
+        vec![y.sum(), y.to(DType::F16)]
+    });
+    run("cast centered", &|| {
+        h.sub(h.mean_dim(-1, true)).to(DType::F32)
+    });
 }
 
 #[test]
